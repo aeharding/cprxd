@@ -546,9 +546,9 @@ fn main() -> ExitCode {
     }
 
     cprx_life!("DAEMON_SHUTDOWN", "reason=signal");
+    stop.store(true, Ordering::SeqCst);
     session_ctl.disconnect_active();
     state.restore_bt_coex("shutdown");
-    stop.store(true, Ordering::SeqCst);
     std::thread::sleep(std::time::Duration::from_millis(200));
     ExitCode::SUCCESS
 }

@@ -68,11 +68,177 @@ impl ContinuityOutbox {
 
 type InfoCacheEntry = ((bool, String, String, String, usize), Vec<u8>);
 
-#[cfg(target_os = "linux")]
 #[derive(Default)]
-struct BtCoexState {
+struct BtCoexInner {
     path: Option<std::path::PathBuf>,
     off: bool,
+    gen_id: u32,
+}
+
+/// Lock-serialized controller for WL12xx Wi-Fi/BT TDM coex (`/sys/.../wl12xx*/bt_coex_state`).
+/// Keeping `(path, off, gen_id)` behind one `Mutex` eliminates every watchdog/session_live/shutdown
+/// TOCTOU race and guarantees `bt_coex_state=1` is always restored on disconnect, timeout, or exit.
+pub(crate) struct BtCoexController {
+    inner: Mutex<BtCoexInner>,
+}
+
+impl BtCoexController {
+    fn new_auto() -> Self {
+        Self {
+            inner: Mutex::new(BtCoexInner {
+                path: discover_wl12xx_bt_coex_path(),
+                off: false,
+                gen_id: 0,
+            }),
+        }
+    }
+
+    #[cfg(test)]
+    fn with_path(path: std::path::PathBuf) -> Self {
+        Self {
+            inner: Mutex::new(BtCoexInner {
+                path: Some(path),
+                off: false,
+                gen_id: 0,
+            }),
+        }
+    }
+
+    fn current_gen(&self) -> u32 {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .gen_id
+    }
+
+    fn allocate_handoff_gen(&self) -> u32 {
+        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        st.gen_id = st.gen_id.wrapping_add(1);
+        st.gen_id
+    }
+
+    /// Sets `bt_coex_state=0` under `expected_gen`. Returns `true` whenever `st.off` is now `true`
+    /// under `expected_gen` (including if it was already `true`), signaling the caller MUST run the
+    /// 8 s connect watchdog so an already-off transition never orphans `bt_coex_state=0`.
+    fn set_off_for_handoff(
+        &self,
+        expected_gen: u32,
+        reason: &str,
+        stop: &AtomicBool,
+        is_active: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if stop.load(Ordering::SeqCst) || st.gen_id != expected_gen || is_active() {
+            return false;
+        }
+        if st.off {
+            return true;
+        }
+        if st.path.is_none() {
+            st.path = discover_wl12xx_bt_coex_path();
+        }
+        let Some(path) = st.path.as_ref() else {
+            return false;
+        };
+        if std::fs::write(path, "0\n").is_ok() {
+            cprx_life!("BT_COEX", "state=0 reason={reason} path={}", path.display());
+            st.off = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Immediately sets `bt_coex_state=0` ONLY on an actual `1 -> 0` transition (never disturbing an
+    /// active connect watchdog if already `0`). Returns `Some(my_gen)` when the caller must arm a
+    /// connect watchdog.
+    fn enter_off_if_needed(
+        &self,
+        reason: &str,
+        stop: &AtomicBool,
+        is_active: impl FnOnce() -> bool,
+    ) -> Option<u32> {
+        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if stop.load(Ordering::SeqCst) || st.off {
+            return None;
+        }
+        if st.path.is_none() {
+            st.path = discover_wl12xx_bt_coex_path();
+        }
+        let path = st.path.as_ref()?;
+        if std::fs::write(path, "0\n").is_ok() {
+            cprx_life!("BT_COEX", "state=0 reason={reason} path={}", path.display());
+            st.off = true;
+            st.gen_id = st.gen_id.wrapping_add(1);
+            if is_active() {
+                None
+            } else {
+                Some(st.gen_id)
+            }
+        } else {
+            None
+        }
+    }
+
+    /// Atomically supersedes every pending connect watchdog and ensures `bt_coex_state=0` for a
+    /// live CarPlay session (strictly serialized against `restore_if_gen` under the same mutex).
+    fn enter_session_live(&self, stop: &AtomicBool) {
+        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        st.gen_id = st.gen_id.wrapping_add(1);
+        if stop.load(Ordering::SeqCst) || st.off {
+            return;
+        }
+        if st.path.is_none() {
+            st.path = discover_wl12xx_bt_coex_path();
+        }
+        if let Some(ref path) = st.path
+            && std::fs::write(path, "0\n").is_ok()
+        {
+            cprx_life!("BT_COEX", "state=0 reason=session_live path={}", path.display());
+            st.off = true;
+        }
+    }
+
+    /// Restores `bt_coex_state=1` ONLY if `expected_gen` is still current AND no CarPlay session
+    /// is active — checked atomically inside the mutex with zero TOCTOU window.
+    fn restore_if_gen(
+        &self,
+        expected_gen: u32,
+        reason: &str,
+        is_active: impl FnOnce() -> bool,
+    ) -> bool {
+        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if st.gen_id != expected_gen || is_active() {
+            return false;
+        }
+        if st.off {
+            st.off = false;
+            st.gen_id = st.gen_id.wrapping_add(1);
+            if let Some(ref p) = st.path {
+                let _ = std::fs::write(p, "1\n");
+            }
+            cprx_life!("BT_COEX", "state=1 reason={reason}");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Unconditionally cancels all pending watchdogs and restores `bt_coex_state=1` if disabled.
+    fn restore_unconditional(&self, reason: &str) -> bool {
+        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        st.gen_id = st.gen_id.wrapping_add(1);
+        if st.off {
+            st.off = false;
+            if let Some(ref p) = st.path {
+                let _ = std::fs::write(p, "1\n");
+            }
+            cprx_life!("BT_COEX", "state=1 reason={reason}");
+            true
+        } else {
+            false
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -108,6 +274,11 @@ fn discover_wl12xx_bt_coex_path() -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg(not(target_os = "linux"))]
+fn discover_wl12xx_bt_coex_path() -> Option<std::path::PathBuf> {
+    None
+}
+
 pub struct SharedRuntimeState {
     pub cfg: EnvConfig,
     #[allow(dead_code)]
@@ -134,10 +305,7 @@ pub struct SharedRuntimeState {
     pub store: Arc<Mutex<PairingStore>>,
     #[cfg(target_os = "linux")]
     pub mdns_ctl: Mutex<Option<cprx_rtsp::mdns::MdnsControl>>,
-    #[cfg(target_os = "linux")]
-    bt_coex: Mutex<BtCoexState>,
-    #[cfg(target_os = "linux")]
-    coex_gen: AtomicU32,
+    bt_coex: BtCoexController,
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
     pub bt_ctl: Mutex<Option<cprx_iap2::bluez::dbus_impl::BluezControl>>,
 }
@@ -181,13 +349,7 @@ impl SharedRuntimeState {
             store,
             #[cfg(target_os = "linux")]
             mdns_ctl: Mutex::new(None),
-            #[cfg(target_os = "linux")]
-            bt_coex: Mutex::new(BtCoexState {
-                path: discover_wl12xx_bt_coex_path(),
-                off: false,
-            }),
-            #[cfg(target_os = "linux")]
-            coex_gen: AtomicU32::new(0),
+            bt_coex: BtCoexController::new_auto(),
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             bt_ctl: Mutex::new(None),
         })
@@ -250,148 +412,104 @@ impl SharedRuntimeState {
         }
     }
 
-    /// Disables WL12xx Wi-Fi/BT TDM coex (`bt_coex_state=0`) so 2.4 GHz `wlan0` gets 100% airtime
-    /// during Wi-Fi join, mDNS, RTSP, and active CarPlay. Returns `Some(new_gen)` ONLY on an actual
-    /// `1 -> 0` transition (never disturbing an active connect watchdog if already `0`).
-    #[cfg(target_os = "linux")]
-    fn set_bt_coex_off_inner(&self, reason: &str, expected_gen: Option<u32>) -> Option<u32> {
-        let mut st = self.bt_coex.lock().ok()?;
-        if let Some(eg) = expected_gen
-            && self.coex_gen.load(Ordering::SeqCst) != eg
-        {
-            return None;
-        }
-        if st.off {
-            return None;
-        }
-        if st.path.is_none() {
-            st.path = discover_wl12xx_bt_coex_path();
-        }
-        let path = st.path.as_ref()?;
-        if std::fs::write(path, "0\n").is_ok() {
-            cprx_life!("BT_COEX", "state=0 reason={reason} path={}", path.display());
-            st.off = true;
-            let new_gen = if let Some(eg) = expected_gen {
-                eg
-            } else {
-                self.coex_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
-            };
-            return Some(new_gen);
-        }
-        None
-    }
-
     /// Always restores WL12xx `bt_coex_state=1` (if we disabled it) and cancels any pending handoff
     /// delay or 8 s connect watchdog. Safe to call from any lifecycle exit or shutdown path.
     pub fn restore_bt_coex(&self, reason: &str) {
-        #[cfg(target_os = "linux")]
-        {
-            self.coex_gen.fetch_add(1, Ordering::SeqCst);
-            if let Ok(mut st) = self.bt_coex.lock()
-                && st.off
-            {
-                st.off = false;
-                if let Some(ref p) = st.path {
-                    let _ = std::fs::write(p, "1\n");
-                }
-                cprx_life!("BT_COEX", "state=1 reason={reason}");
-            }
-        }
-        #[cfg(not(target_os = "linux"))]
-        let _ = reason;
+        let _ = self.bt_coex.restore_unconditional(reason);
     }
 
     /// Immediately sets `bt_coex_state=0` (if not already off) and arms an 8 s connect watchdog
     /// that automatically restores `1` if RTSP never reaches `RECORD`.
     pub fn enter_wifi_coex_off(self: &Arc<Self>, reason: &str) {
-        #[cfg(target_os = "linux")]
-        {
-            let Some(my_gen) = self.set_bt_coex_off_inner(reason, None) else {
-                return;
-            };
-            if self.session_ctl.is_active() {
-                return;
-            }
-            let st_wd = Arc::clone(self);
-            if thread::Builder::new()
-                .name("cprx-coex-wd".into())
-                .spawn(move || {
-                    for _ in 0..40 {
-                        thread::sleep(Duration::from_millis(200));
-                        if st_wd.stop.load(Ordering::Relaxed)
-                            || st_wd.coex_gen.load(Ordering::SeqCst) != my_gen
-                            || st_wd.session_ctl.is_active()
-                        {
-                            return;
-                        }
-                    }
-                    if st_wd.coex_gen.load(Ordering::SeqCst) == my_gen
-                        && !st_wd.session_ctl.is_active()
+        let Some(my_gen) =
+            self.bt_coex
+                .enter_off_if_needed(reason, &self.stop, || self.session_ctl.is_active())
+        else {
+            return;
+        };
+        let st_wd = Arc::clone(self);
+        if thread::Builder::new()
+            .name("cprx-coex-wd".into())
+            .spawn(move || {
+                for _ in 0..40 {
+                    thread::sleep(Duration::from_millis(200));
+                    if st_wd.stop.load(Ordering::SeqCst)
+                        || st_wd.bt_coex.current_gen() != my_gen
+                        || st_wd.session_ctl.is_active()
                     {
-                        st_wd.restore_bt_coex("connect_watchdog");
+                        return;
                     }
-                })
-                .is_err()
-            {
-                self.restore_bt_coex("watchdog_spawn_failed");
-            }
+                }
+                let _ = st_wd.bt_coex.restore_if_gen(my_gen, "connect_watchdog", || {
+                    st_wd.session_ctl.is_active()
+                });
+            })
+            .is_err()
+        {
+            let _ = self.bt_coex.restore_if_gen(my_gen, "watchdog_spawn_failed", || {
+                self.session_ctl.is_active()
+            });
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = reason;
     }
 
     /// Scheduled right after BT iAP2 `WifiCredentialsSent`:
     /// 1) Immediately pauses BT paging 8 s + boosts mDNS discovery.
     /// 2) After 280 ms (once iOS `carkitd` finishes absorbing `0x5703`), disconnects BT ACL cleanly
     ///    (preserving `bt-last.txt`) and sets `bt_coex_state=0` BEFORE Wi-Fi join / DHCP / mDNS / RTSP.
-    /// 3) Guards with an 8 s connect watchdog restoring `bt_coex_state=1` if RTSP never opens.
+    /// 3) Guards with an 8 s connect watchdog restoring `bt_coex_state=1` if RTSP never opens
+    ///    (including if `bt_coex_state` was already `0` or if thread spawn fails).
     #[allow(dead_code)]
     pub fn schedule_post_creds_handoff(self: &Arc<Self>) {
         self.pause_bt_paging(Duration::from_secs(8));
         #[cfg(target_os = "linux")]
-        {
-            self.boost_mdns_discovery();
-            let my_gen = self.coex_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-            let st = Arc::clone(self);
-            let _ = thread::Builder::new()
-                .name("cprx-coex-handoff".into())
-                .spawn(move || {
-                    for _ in 0..7 {
-                        thread::sleep(Duration::from_millis(40));
-                        if st.stop.load(Ordering::Relaxed)
-                            || st.coex_gen.load(Ordering::SeqCst) != my_gen
-                            || st.session_ctl.is_active()
-                        {
-                            return;
-                        }
-                    }
-                    if st.stop.load(Ordering::Relaxed)
-                        || st.coex_gen.load(Ordering::SeqCst) != my_gen
+        self.boost_mdns_discovery();
+        let my_gen = self.bt_coex.allocate_handoff_gen();
+        let st = Arc::clone(self);
+        if thread::Builder::new()
+            .name("cprx-coex-handoff".into())
+            .spawn(move || {
+                for _ in 0..7 {
+                    thread::sleep(Duration::from_millis(40));
+                    if st.stop.load(Ordering::SeqCst)
+                        || st.bt_coex.current_gen() != my_gen
+                        || st.session_ctl.is_active()
                     {
                         return;
                     }
-                    st.disconnect_bt_acl_keep_cache();
-                    let off_now = st
-                        .set_bt_coex_off_inner("post_wifi_creds", Some(my_gen))
-                        .is_some();
-                    if !off_now {
+                }
+                if st.stop.load(Ordering::SeqCst)
+                    || st.bt_coex.current_gen() != my_gen
+                    || st.session_ctl.is_active()
+                {
+                    return;
+                }
+                st.disconnect_bt_acl_keep_cache();
+                if !st.bt_coex.set_off_for_handoff(
+                    my_gen,
+                    "post_wifi_creds",
+                    &st.stop,
+                    || st.session_ctl.is_active(),
+                ) {
+                    return;
+                }
+                for _ in 0..40 {
+                    thread::sleep(Duration::from_millis(200));
+                    if st.stop.load(Ordering::SeqCst)
+                        || st.bt_coex.current_gen() != my_gen
+                        || st.session_ctl.is_active()
+                    {
                         return;
                     }
-                    for _ in 0..40 {
-                        thread::sleep(Duration::from_millis(200));
-                        if st.stop.load(Ordering::Relaxed)
-                            || st.coex_gen.load(Ordering::SeqCst) != my_gen
-                            || st.session_ctl.is_active()
-                        {
-                            return;
-                        }
-                    }
-                    if st.coex_gen.load(Ordering::SeqCst) == my_gen
-                        && !st.session_ctl.is_active()
-                    {
-                        st.restore_bt_coex("connect_watchdog");
-                    }
+                }
+                let _ = st.bt_coex.restore_if_gen(my_gen, "connect_watchdog", || {
+                    st.session_ctl.is_active()
                 });
+            })
+            .is_err()
+        {
+            let _ = self.bt_coex.restore_if_gen(my_gen, "handoff_spawn_failed", || {
+                self.session_ctl.is_active()
+            });
         }
     }
 
@@ -661,8 +779,8 @@ impl SharedRuntimeState {
                 {
                     ctl.request_disconnect(bt_mac, clear_flag);
                 }
-                self.restore_bt_coex("disconnect_cmd");
                 self.session_ctl.disconnect_active();
+                self.restore_bt_coex("disconnect_cmd");
             }
         }
     }
@@ -850,12 +968,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             "device={device_name:?} wireless=true"
         );
         self.state.hid_session_reset.store(true, Ordering::Release);
-        #[cfg(target_os = "linux")]
-        {
-            // Cancel any pending connect watchdog and ensure coex stays off for the live session.
-            self.state.coex_gen.fetch_add(1, Ordering::SeqCst);
-            let _ = self.state.set_bt_coex_off_inner("session_live", None);
-        }
+        self.state.bt_coex.enter_session_live(&self.state.stop);
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
             && let Some(ref ctl) = *g
@@ -1442,5 +1555,75 @@ impl MixerCallbacks for DaemonMixerCallbacks {
 
     fn on_audio_error(&self, msg: &str) {
         cprx_err!("{msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bt_coex_controller_prevents_orphaned_watchdog_toctou_and_shutdown_races() {
+        let dir = std::env::temp_dir().join(format!(
+            "cprx-coex-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let coex_path = dir.join("bt_coex_state");
+        std::fs::write(&coex_path, "1\n").unwrap();
+
+        let stop = AtomicBool::new(false);
+        let ctl = BtCoexController::with_path(coex_path.clone());
+
+        // 1) Overlapping enter_off_if_needed + handoff must never drop the watchdog!
+        let g1 = ctl
+            .enter_off_if_needed("mdns_ctrl_found", &stop, || false)
+            .expect("1->0 transition must return watchdog gen");
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
+
+        // Second enter_off_if_needed while already off must NOT disturb g1
+        assert_eq!(
+            ctl.enter_off_if_needed("rtsp_accept", &stop, || false),
+            None
+        );
+        assert_eq!(ctl.current_gen(), g1);
+
+        // Overlapping post-creds handoff allocates g2 and STILL returns true so it owns the watchdog
+        let g2 = ctl.allocate_handoff_gen();
+        assert_ne!(g1, g2);
+        assert!(ctl.set_off_for_handoff(g2, "post_wifi_creds", &stop, || false));
+        // Stale g1 watchdog is a no-op; live g2 watchdog restores "1\n"
+        assert!(!ctl.restore_if_gen(g1, "stale_wd", || false));
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
+        assert!(ctl.restore_if_gen(g2, "connect_watchdog", || false));
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
+
+        // 2) Stale-gen watchdog after enter_session_live (or when is_active=true) is a no-op
+        let g3 = ctl
+            .enter_off_if_needed("rtsp_accept", &stop, || false)
+            .expect("must transition 1->0");
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
+        // Active session check blocks restore even for matching gen
+        assert!(!ctl.restore_if_gen(g3, "connect_watchdog", || true));
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
+        // enter_session_live supersedes g3 atomically under the mutex
+        ctl.enter_session_live(&stop);
+        assert!(!ctl.restore_if_gen(g3, "connect_watchdog", || false));
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
+
+        // 3) Shutdown sets stop=true BEFORE restore_unconditional; subsequent set_off is blocked
+        stop.store(true, Ordering::SeqCst);
+        assert!(ctl.restore_unconditional("shutdown"));
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
+        assert_eq!(
+            ctl.enter_off_if_needed("late_mdns", &stop, || false),
+            None
+        );
+        let g4 = ctl.allocate_handoff_gen();
+        assert!(!ctl.set_off_for_handoff(g4, "late_handoff", &stop, || false));
+        ctl.enter_session_live(&stop);
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
