@@ -147,7 +147,12 @@ where
     sock.set_read_timeout(Some(Duration::from_millis(50)))?;
 
     let target = match peer_ip {
-        IpAddr::V4(v4) => SocketAddr::V6(SocketAddrV6::new(v4.to_ipv6_mapped(), peer_timing_port, 0, 0)),
+        IpAddr::V4(v4) => SocketAddr::V6(SocketAddrV6::new(
+            v4.to_ipv6_mapped(),
+            peer_timing_port,
+            0,
+            0,
+        )),
         IpAddr::V6(v6) => SocketAddr::V6(SocketAddrV6::new(v6, peer_timing_port, 0, peer_scope_id)),
     };
 
@@ -210,7 +215,11 @@ where
                                 // Answer peer TimeSync probes cleanly too.
                                 last_rx = Instant::now();
                                 let t1 = u64::from_be_bytes(buf[8..16].try_into().unwrap());
-                                let resp = encode_timesync_response(t1, t_now, mono_ns_to_ntp(now_mono_ns()));
+                                let resp = encode_timesync_response(
+                                    t1,
+                                    t_now,
+                                    mono_ns_to_ntp(now_mono_ns()),
+                                );
                                 let _ = sock.send_to(&resp, src);
                             }
                             _ => {}
@@ -261,10 +270,9 @@ mod tests {
         assert_eq!(mono_ns_to_ntp(10_500_000_000), t1);
         let pkt = encode_timesync_request(t1);
         let expected: [u8; 32] = [
-            0x80, 0xD2, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x0A, 0x80, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x80, 0xD2, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x80, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00,
         ];
         assert_eq!(pkt, expected);
     }

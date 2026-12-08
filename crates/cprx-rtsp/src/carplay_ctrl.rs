@@ -52,7 +52,9 @@ pub fn prioritized_peer_addrs(peer: &CarPlayCtrlPeer, if_index: u32) -> Vec<Sock
         match ip {
             IpAddr::V6(v6) => {
                 if (v6.segments()[0] & 0xFFC0) == 0xFE80 {
-                    link_local.push(SocketAddr::V6(SocketAddrV6::new(v6, peer.port, 0, if_index)));
+                    link_local.push(SocketAddr::V6(SocketAddrV6::new(
+                        v6, peer.port, 0, if_index,
+                    )));
                 } else {
                     other_v6.push(SocketAddr::V6(SocketAddrV6::new(v6, peer.port, 0, 0)));
                 }
@@ -305,7 +307,9 @@ mod tests {
             port: 50867,
             addrs: vec![
                 IpAddr::V4(Ipv4Addr::new(192, 168, 100, 103)),
-                IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0xcd7, 0x26a8, 0x647a, 0xec6f)),
+                IpAddr::V6(Ipv6Addr::new(
+                    0xfe80, 0, 0, 0, 0xcd7, 0x26a8, 0x647a, 0xec6f,
+                )),
             ],
         };
         let ordered = prioritized_peer_addrs(&peer, 3);

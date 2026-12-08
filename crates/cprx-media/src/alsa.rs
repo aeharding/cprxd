@@ -128,20 +128,31 @@ pub mod linux {
     }
 
     const fn ioc(dir: u32, ty: u8, nr: u8, sz: usize) -> libc::c_ulong {
-        ((dir << 30) | ((sz as u32) << 16) | ((ty as u32) << 8) | (nr as u32))
-            as libc::c_ulong
+        ((dir << 30) | ((sz as u32) << 16) | ((ty as u32) << 8) | (nr as u32)) as libc::c_ulong
     }
 
     const IOC_NONE: u32 = 0;
     const IOC_WRITE: u32 = 1;
     const IOC_READ: u32 = 2;
 
-    const SNDRV_PCM_IOCTL_HW_REFINE: libc::c_ulong =
-        ioc(IOC_READ | IOC_WRITE, b'A', 0x10, size_of::<SndPcmHwParams>());
-    const SNDRV_PCM_IOCTL_HW_PARAMS: libc::c_ulong =
-        ioc(IOC_READ | IOC_WRITE, b'A', 0x11, size_of::<SndPcmHwParams>());
-    const SNDRV_PCM_IOCTL_SW_PARAMS: libc::c_ulong =
-        ioc(IOC_READ | IOC_WRITE, b'A', 0x13, size_of::<SndPcmSwParams>());
+    const SNDRV_PCM_IOCTL_HW_REFINE: libc::c_ulong = ioc(
+        IOC_READ | IOC_WRITE,
+        b'A',
+        0x10,
+        size_of::<SndPcmHwParams>(),
+    );
+    const SNDRV_PCM_IOCTL_HW_PARAMS: libc::c_ulong = ioc(
+        IOC_READ | IOC_WRITE,
+        b'A',
+        0x11,
+        size_of::<SndPcmHwParams>(),
+    );
+    const SNDRV_PCM_IOCTL_SW_PARAMS: libc::c_ulong = ioc(
+        IOC_READ | IOC_WRITE,
+        b'A',
+        0x13,
+        size_of::<SndPcmSwParams>(),
+    );
     const SNDRV_PCM_IOCTL_DELAY: libc::c_ulong =
         ioc(IOC_READ, b'A', 0x21, size_of::<libc::c_long>());
     const SNDRV_PCM_IOCTL_PREPARE: libc::c_ulong = ioc(IOC_NONE, b'A', 0x40, 0);
@@ -218,7 +229,14 @@ pub mod linux {
             periods: u32,
         ) -> io::Result<Self> {
             let path = format!("/dev/snd/pcmC{card}D{dev}p");
-            Self::open_path(&path, true, target_rate, target_channels, period_frames, periods)
+            Self::open_path(
+                &path,
+                true,
+                target_rate,
+                target_channels,
+                period_frames,
+                periods,
+            )
         }
 
         pub fn open_capture(
@@ -230,7 +248,14 @@ pub mod linux {
             periods: u32,
         ) -> io::Result<Self> {
             let path = format!("/dev/snd/pcmC{card}D{dev}c");
-            Self::open_path(&path, false, target_rate, target_channels, period_frames, periods)
+            Self::open_path(
+                &path,
+                false,
+                target_rate,
+                target_channels,
+                period_frames,
+                periods,
+            )
         }
 
         fn open_path(
@@ -276,9 +301,8 @@ pub mod linux {
                 set_interval_exact(&mut hw_exact, HW_PARAM_PERIOD_SIZE, period_frames);
                 set_interval_exact(&mut hw_exact, HW_PARAM_BUFFER_SIZE, target_buf);
 
-                let ok_exact = unsafe {
-                    libc::ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS as _, &mut hw_exact) == 0
-                };
+                let ok_exact =
+                    unsafe { libc::ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS as _, &mut hw_exact) == 0 };
                 if ok_exact {
                     chosen = Some(hw_exact);
                     break;
@@ -292,8 +316,7 @@ pub mod linux {
                     period_frames.saturating_mul(2).max(1024),
                 );
                 set_interval_range(&mut hw, HW_PARAM_PERIODS, 2, 8);
-                let rc_ref =
-                    unsafe { libc::ioctl(fd, SNDRV_PCM_IOCTL_HW_REFINE as _, &mut hw) };
+                let rc_ref = unsafe { libc::ioctl(fd, SNDRV_PCM_IOCTL_HW_REFINE as _, &mut hw) };
                 if rc_ref == 0 {
                     // Pick minimum valid period_size near target and 4 periods
                     let p_lo = hw.intervals[HW_PARAM_PERIOD_SIZE].min;

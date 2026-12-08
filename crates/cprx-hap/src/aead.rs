@@ -577,7 +577,9 @@ pub fn self_test() -> Result<(), &'static str> {
     // Cross-check active backend against scalar across all edge lengths (0..=520 bytes)
     let mut a = [0u8; 520];
     let mut b = [0u8; 520];
-    for len in [0usize, 1, 15, 16, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 383, 520] {
+    for len in [
+        0usize, 1, 15, 16, 63, 64, 65, 127, 128, 129, 191, 192, 255, 256, 383, 520,
+    ] {
         for i in 0..len {
             let v = (i.wrapping_mul(73).wrapping_add(19)) as u8;
             a[i] = v;
@@ -602,8 +604,14 @@ mod tests {
         let nonce: [u8; 12] = [0, 0, 0, 0x09, 0, 0, 0, 0x4a, 0, 0, 0, 0];
         let mut block = [0u8; 64];
         chacha20_block_bytes(&key, 1, &nonce, &mut block);
-        assert_eq!(&block[0..8], &[0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15]);
-        assert_eq!(&block[56..64], &[0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e]);
+        assert_eq!(
+            &block[0..8],
+            &[0x10, 0xf1, 0xe7, 0xe4, 0xd1, 0x3b, 0x59, 0x15]
+        );
+        assert_eq!(
+            &block[56..64],
+            &[0xcb, 0xd0, 0x83, 0xe8, 0xa2, 0x50, 0x3c, 0x4e]
+        );
 
         self_test().expect("RFC 8439 self_test");
     }

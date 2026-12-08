@@ -27,43 +27,95 @@ impl AudioFormatSpec {
     pub fn from_airplay_mask(mask: u64) -> Option<Self> {
         // Check Opus first, then AAC-LC, then L16 PCM
         if (mask & (1 << 30)) != 0 {
-            return Some(Self { codec: AudioCodecKind::Opus, sample_rate: 48_000, channels: 1 });
+            return Some(Self {
+                codec: AudioCodecKind::Opus,
+                sample_rate: 48_000,
+                channels: 1,
+            });
         }
         if (mask & (1 << 29)) != 0 {
-            return Some(Self { codec: AudioCodecKind::Opus, sample_rate: 24_000, channels: 1 });
+            return Some(Self {
+                codec: AudioCodecKind::Opus,
+                sample_rate: 24_000,
+                channels: 1,
+            });
         }
         if (mask & (1 << 28)) != 0 {
-            return Some(Self { codec: AudioCodecKind::Opus, sample_rate: 16_000, channels: 1 });
+            return Some(Self {
+                codec: AudioCodecKind::Opus,
+                sample_rate: 16_000,
+                channels: 1,
+            });
         }
         if (mask & (1 << 23)) != 0 {
-            return Some(Self { codec: AudioCodecKind::AacLc, sample_rate: 48_000, channels: 2 });
+            return Some(Self {
+                codec: AudioCodecKind::AacLc,
+                sample_rate: 48_000,
+                channels: 2,
+            });
         }
         if (mask & (1 << 22)) != 0 {
-            return Some(Self { codec: AudioCodecKind::AacLc, sample_rate: 44_100, channels: 2 });
+            return Some(Self {
+                codec: AudioCodecKind::AacLc,
+                sample_rate: 44_100,
+                channels: 2,
+            });
         }
         if (mask & (1 << 15)) != 0 {
-            return Some(Self { codec: AudioCodecKind::L16Be, sample_rate: 48_000, channels: 2 });
+            return Some(Self {
+                codec: AudioCodecKind::L16Be,
+                sample_rate: 48_000,
+                channels: 2,
+            });
         }
         if (mask & (1 << 14)) != 0 {
-            return Some(Self { codec: AudioCodecKind::L16Be, sample_rate: 48_000, channels: 1 });
+            return Some(Self {
+                codec: AudioCodecKind::L16Be,
+                sample_rate: 48_000,
+                channels: 1,
+            });
         }
         if (mask & (1 << 11)) != 0 {
-            return Some(Self { codec: AudioCodecKind::L16Be, sample_rate: 44_100, channels: 2 });
+            return Some(Self {
+                codec: AudioCodecKind::L16Be,
+                sample_rate: 44_100,
+                channels: 2,
+            });
         }
         if (mask & (1 << 10)) != 0 {
-            return Some(Self { codec: AudioCodecKind::L16Be, sample_rate: 44_100, channels: 1 });
+            return Some(Self {
+                codec: AudioCodecKind::L16Be,
+                sample_rate: 44_100,
+                channels: 1,
+            });
         }
         if (mask & (1 << 8)) != 0 {
-            return Some(Self { codec: AudioCodecKind::L16Be, sample_rate: 32_000, channels: 1 });
+            return Some(Self {
+                codec: AudioCodecKind::L16Be,
+                sample_rate: 32_000,
+                channels: 1,
+            });
         }
         if (mask & (1 << 6)) != 0 {
-            return Some(Self { codec: AudioCodecKind::L16Be, sample_rate: 24_000, channels: 1 });
+            return Some(Self {
+                codec: AudioCodecKind::L16Be,
+                sample_rate: 24_000,
+                channels: 1,
+            });
         }
         if (mask & (1 << 4)) != 0 {
-            return Some(Self { codec: AudioCodecKind::L16Be, sample_rate: 16_000, channels: 1 });
+            return Some(Self {
+                codec: AudioCodecKind::L16Be,
+                sample_rate: 16_000,
+                channels: 1,
+            });
         }
         if (mask & (1 << 2)) != 0 {
-            return Some(Self { codec: AudioCodecKind::L16Be, sample_rate: 8_000, channels: 1 });
+            return Some(Self {
+                codec: AudioCodecKind::L16Be,
+                sample_rate: 8_000,
+                channels: 1,
+            });
         }
         None
     }

@@ -293,14 +293,14 @@ mod tests {
 
     #[test]
     fn srp6a_roundtrip_and_rejections() {
-        let srv = SrpServerState::from_entropy(
-            [0x11; 16],
-            &[0x22; 64],
-            SRP_USERNAME,
+        let srv =
+            SrpServerState::from_entropy([0x11; 16], &[0x22; 64], SRP_USERNAME, CARPLAY_SETUP_PIN);
+        let (a_pub, m1, exp_m2, cli_k) = test_client::client_exchange(
+            srv.salt(),
+            &srv.public_b_bytes(),
             CARPLAY_SETUP_PIN,
+            &[0x33; 64],
         );
-        let (a_pub, m1, exp_m2, cli_k) =
-            test_client::client_exchange(srv.salt(), &srv.public_b_bytes(), CARPLAY_SETUP_PIN, &[0x33; 64]);
         let (srv_k, srv_m2) = srv.verify_client(&a_pub, &m1).expect("valid SRP proof");
         assert_eq!(srv_k, cli_k);
         assert_eq!(srv_m2, exp_m2);
@@ -323,7 +323,13 @@ mod tests {
         padded_b[0] = 0x00;
         let key = [0x56u8; 64];
         let m1_padded = compute_m1(&[0x11; 16], SRP_USERNAME, &padded_a, &padded_b, &key);
-        let m1_stripped = compute_m1(&[0x11; 16], SRP_USERNAME, &padded_a[1..], &padded_b[1..], &key);
+        let m1_stripped = compute_m1(
+            &[0x11; 16],
+            SRP_USERNAME,
+            &padded_a[1..],
+            &padded_b[1..],
+            &key,
+        );
         assert_ne!(m1_padded, m1_stripped);
         let m2_padded = compute_m2(&padded_a, &m1_padded, &key);
         let m2_stripped = compute_m2(&padded_a[1..], &m1_padded, &key);

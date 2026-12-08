@@ -77,7 +77,10 @@ impl fmt::Display for MfiError {
                 )
             }
             Self::SignTimeout { last_status } => {
-                write!(f, "MFi signature timed out (last_status=0x{last_status:02x})")
+                write!(
+                    f,
+                    "MFi signature timed out (last_status=0x{last_status:02x})"
+                )
             }
         }
     }
@@ -201,7 +204,9 @@ impl LazyMfiProvider {
             done = cv.wait(done).unwrap_or_else(|p| p.into_inner());
         }
         // Guaranteed set before `*done = true`
-        self.ready.get().expect("LazyMfiProvider signaled without value")
+        self.ready
+            .get()
+            .expect("LazyMfiProvider signaled without value")
     }
 }
 

@@ -62,10 +62,7 @@ pub fn derive_event_keys(shared_secret: &[u8; 32]) -> ChannelKeys {
 ///
 /// - `server_read_key` = `DataStream-Output-Encryption-Key` (iPhone -> Accessory)
 /// - `server_write_key` = `DataStream-Input-Encryption-Key` (Accessory -> iPhone mic)
-pub fn derive_data_stream_keys(
-    shared_secret: &[u8; 32],
-    stream_connection_id: u64,
-) -> ChannelKeys {
+pub fn derive_data_stream_keys(shared_secret: &[u8; 32], stream_connection_id: u64) -> ChannelKeys {
     let salt = format!("DataStream-Salt{stream_connection_id}");
     ChannelKeys {
         server_read_key: hkdf_sha512_32(

@@ -103,7 +103,10 @@ pub fn decode(data: &[u8]) -> Result<Vec<TlvItem>, HapError> {
 }
 
 pub fn find(items: &[TlvItem], tag: u8) -> Option<&[u8]> {
-    items.iter().find(|it| it.tag == tag).map(|it| it.value.as_slice())
+    items
+        .iter()
+        .find(|it| it.tag == tag)
+        .map(|it| it.value.as_slice())
 }
 
 pub fn find_u8(items: &[TlvItem], tag: u8) -> Option<u8> {

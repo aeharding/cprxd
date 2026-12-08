@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! HAP `POST /pair-verify` (M1..M4) session key establishment (`docs/WIRE_SPEC.md` §6.3).
 
+use crate::HapError;
 use crate::aead::{self, hap_label_nonce};
 use crate::hkdf::hkdf_sha512_32;
 use crate::store::PairingStore;
@@ -8,7 +9,6 @@ use crate::tlv8::{
     self, ERR_AUTHENTICATION, ERR_UNKNOWN, TAG_ENCRYPTED_DATA, TAG_IDENTIFIER, TAG_PUBLIC_KEY,
     TAG_SIGNATURE, TAG_STATE,
 };
-use crate::HapError;
 use ed25519_dalek::{Signature, Signer, Verifier};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, ZeroizeOnDrop};
@@ -58,7 +58,8 @@ impl PairVerifySession {
         store: &PairingStore,
     ) -> Result<(Vec<u8>, Option<PairVerifyResult>), HapError> {
         let items = tlv8::decode(req_tlv)?;
-        let state = tlv8::find_u8(&items, TAG_STATE).ok_or(HapError::Tlv("missing kTLVType_State"))?;
+        let state =
+            tlv8::find_u8(&items, TAG_STATE).ok_or(HapError::Tlv("missing kTLVType_State"))?;
         match state {
             1 => self.handle_m1(&items, store),
             3 => self.handle_m3(&items, store),
@@ -249,7 +250,10 @@ mod tests {
             tlv8::find(&sub_m2, TAG_IDENTIFIER),
             Some(store.device_id().as_bytes())
         );
-        let acc_sig: [u8; 64] = tlv8::find(&sub_m2, TAG_SIGNATURE).unwrap().try_into().unwrap();
+        let acc_sig: [u8; 64] = tlv8::find(&sub_m2, TAG_SIGNATURE)
+            .unwrap()
+            .try_into()
+            .unwrap();
         let mut acc_info = Vec::new();
         acc_info.extend_from_slice(&b_pub);
         acc_info.extend_from_slice(store.device_id().as_bytes());
@@ -265,7 +269,10 @@ mod tests {
         ios_info.extend_from_slice(ios_id.as_bytes());
         ios_info.extend_from_slice(&b_pub);
         let ios_sig = ios_sk.sign(&ios_info).to_bytes();
-        let sub_m3 = tlv8::encode(&[(TAG_IDENTIFIER, ios_id.as_bytes()), (TAG_SIGNATURE, &ios_sig)]);
+        let sub_m3 = tlv8::encode(&[
+            (TAG_IDENTIFIER, ios_id.as_bytes()),
+            (TAG_SIGNATURE, &ios_sig),
+        ]);
         let enc_m3 = aead::seal_vec(&sess_key, &hap_label_nonce(b"PV-Msg03"), &[], &sub_m3);
         let m3 = tlv8::encode(&[(TAG_STATE, &[3]), (TAG_ENCRYPTED_DATA, &enc_m3)]);
 
@@ -282,9 +289,16 @@ mod tests {
         let mut sess2 = PairVerifySession::new();
         let (m2b_wire, _) = sess2.handle(&m1, &store).unwrap();
         let m2b = tlv8::decode(&m2b_wire).unwrap();
-        let b_pub2: [u8; 32] = tlv8::find(&m2b, TAG_PUBLIC_KEY).unwrap().try_into().unwrap();
+        let b_pub2: [u8; 32] = tlv8::find(&m2b, TAG_PUBLIC_KEY)
+            .unwrap()
+            .try_into()
+            .unwrap();
         let sh2 = *a_sec.diffie_hellman(&PublicKey::from(b_pub2)).as_bytes();
-        let sk2 = hkdf_sha512_32(&sh2, b"Pair-Verify-Encrypt-Salt", b"Pair-Verify-Encrypt-Info");
+        let sk2 = hkdf_sha512_32(
+            &sh2,
+            b"Pair-Verify-Encrypt-Salt",
+            b"Pair-Verify-Encrypt-Info",
+        );
         let mut info2 = Vec::new();
         info2.extend_from_slice(&a_pub);
         info2.extend_from_slice(ios_id.as_bytes());
@@ -296,7 +310,10 @@ mod tests {
         let (m4b_wire, res2) = sess2.handle(&m3b, &store).unwrap();
         assert!(res2.is_none());
         let m4b = tlv8::decode(&m4b_wire).unwrap();
-        assert_eq!(tlv8::find_u8(&m4b, tlv8::TAG_ERROR), Some(ERR_AUTHENTICATION));
+        assert_eq!(
+            tlv8::find_u8(&m4b, tlv8::TAG_ERROR),
+            Some(ERR_AUTHENTICATION)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

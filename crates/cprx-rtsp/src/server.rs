@@ -72,7 +72,10 @@ impl WireModesState {
         if let Some(resources) = params.get("resources").and_then(Plist::as_array) {
             for r in resources {
                 let rid = r.get("resourceID").and_then(Plist::as_u64).unwrap_or(0);
-                let tt = r.get("transferType").and_then(Plist::as_u64).map(|v| v as u8);
+                let tt = r
+                    .get("transferType")
+                    .and_then(Plist::as_u64)
+                    .map(|v| v as u8);
                 let ent = r.get("entity").and_then(Plist::as_u64).map(|v| v as u8);
                 let perm = r
                     .get("permanentEntity")
@@ -150,7 +153,10 @@ impl WireModesState {
                     Plist::dict(vec![
                         ("resourceID", Plist::UInt(1)),
                         ("entity", Plist::UInt(u64::from(self.screen_entity))),
-                        ("permanentEntity", Plist::UInt(u64::from(self.screen_permanent))),
+                        (
+                            "permanentEntity",
+                            Plist::UInt(u64::from(self.screen_permanent)),
+                        ),
                     ]),
                     Plist::dict(vec![
                         ("resourceID", Plist::UInt(2)),
@@ -344,9 +350,7 @@ impl ActiveSessionControl {
 
     fn clear_if_same(&self, stop: &Arc<AtomicBool>) -> bool {
         if let Ok(mut guard) = self.inner.lock()
-            && guard
-                .as_ref()
-                .is_some_and(|a| Arc::ptr_eq(&a.stop, stop))
+            && guard.as_ref().is_some_and(|a| Arc::ptr_eq(&a.stop, stop))
         {
             *guard = None;
             return true;
@@ -390,22 +394,23 @@ pub fn spawn_rtsp_server(
                         let ctl_c = session_ctl.clone();
                         let dstop_c = Arc::clone(&daemon_stop);
 
-                        let _ = thread::Builder::new()
-                            .name("cprx-rtsp-sess".into())
-                            .spawn(move || {
-                                handle_rtsp_connection(
-                                    stream,
-                                    peer_addr,
-                                    iface_index,
-                                    store_c,
-                                    mfi_c,
-                                    cb_c,
-                                    ctl_c,
-                                    wifi_link,
-                                    sess_stop,
-                                    dstop_c,
-                                );
-                            });
+                        let _ =
+                            thread::Builder::new()
+                                .name("cprx-rtsp-sess".into())
+                                .spawn(move || {
+                                    handle_rtsp_connection(
+                                        stream,
+                                        peer_addr,
+                                        iface_index,
+                                        store_c,
+                                        mfi_c,
+                                        cb_c,
+                                        ctl_c,
+                                        wifi_link,
+                                        sess_stop,
+                                        dstop_c,
+                                    );
+                                });
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(20));
@@ -474,9 +479,8 @@ fn handle_rtsp_connection(
     let mut session_live = false;
     let mut last_activity = Instant::now();
     let mut wifi_iap2_parser = LinkStreamParser::default();
-    let mut wifi_iap2_ctrl: Option<Iap2ControlSession> = cb
-        .wifi_iap2_config()
-        .map(Iap2ControlSession::new);
+    let mut wifi_iap2_ctrl: Option<Iap2ControlSession> =
+        cb.wifi_iap2_config().map(Iap2ControlSession::new);
 
     let mut disconnect_reason = "eof";
 
@@ -679,10 +683,7 @@ fn handle_rtsp_connection(
                     && bplist::decode(&req.body).ok().is_some_and(|pl| {
                         pl.get("qualifier")
                             .and_then(Plist::as_array)
-                            .is_some_and(|arr| {
-                                arr.iter()
-                                    .any(|v| v.as_str() == Some("txtAirPlay"))
-                            })
+                            .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("txtAirPlay")))
                     });
                 let body = if wants_txt_airplay {
                     let txt = encode_airplay_txt_record(&cb.info_config());
@@ -692,11 +693,7 @@ fn handle_rtsp_connection(
                     cb.info_bplist_bytes()
                 };
                 let body_len = body.len();
-                let resp = RtspResponse::ok(
-                    &cseq,
-                    Some("application/x-apple-binary-plist"),
-                    body,
-                );
+                let resp = RtspResponse::ok(&cseq, Some("application/x-apple-binary-plist"), body);
                 if conn.write_all_rtsp(&resp.encode()).is_err() {
                     break;
                 }
@@ -704,16 +701,16 @@ fn handle_rtsp_connection(
             }
             ("SETUP", _) => {
                 let Some(secret) = shared_secret.filter(|_| conn.is_encrypted()) else {
-                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    let resp =
+                        RtspResponse::status(470, "Connection Authorization Required", &cseq);
                     if conn.write_all_rtsp(&resp.encode()).is_err() {
                         break;
                     }
                     continue;
                 };
                 let Ok(req_pl) = bplist::decode(&req.body) else {
-                    let _ = conn.write_all_rtsp(
-                        &RtspResponse::status(400, "Bad Request", &cseq).encode(),
-                    );
+                    let _ = conn
+                        .write_all_rtsp(&RtspResponse::status(400, "Bad Request", &cseq).encode());
                     continue;
                 };
                 let resp_pl = handle_setup(
@@ -728,18 +725,15 @@ fn handle_rtsp_connection(
                     cb.as_ref(),
                 );
                 let body = bplist::encode(&resp_pl).unwrap_or_default();
-                let resp = RtspResponse::ok(
-                    &cseq,
-                    Some("application/x-apple-binary-plist"),
-                    body,
-                );
+                let resp = RtspResponse::ok(&cseq, Some("application/x-apple-binary-plist"), body);
                 if conn.write_all_rtsp(&resp.encode()).is_err() {
                     break;
                 }
             }
             ("RECORD", _) => {
                 if !conn.is_encrypted() || shared_secret.is_none() {
-                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    let resp =
+                        RtspResponse::status(470, "Connection Authorization Required", &cseq);
                     if conn.write_all_rtsp(&resp.encode()).is_err() {
                         break;
                     }
@@ -760,7 +754,8 @@ fn handle_rtsp_connection(
             }
             ("FLUSH" | "FLUSHBUFFERED", _) => {
                 if !conn.is_encrypted() || shared_secret.is_none() {
-                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    let resp =
+                        RtspResponse::status(470, "Connection Authorization Required", &cseq);
                     if conn.write_all_rtsp(&resp.encode()).is_err() {
                         break;
                     }
@@ -774,7 +769,8 @@ fn handle_rtsp_connection(
             }
             ("PAUSE", _) => {
                 if !conn.is_encrypted() || shared_secret.is_none() {
-                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    let resp =
+                        RtspResponse::status(470, "Connection Authorization Required", &cseq);
                     if conn.write_all_rtsp(&resp.encode()).is_err() {
                         break;
                     }
@@ -787,7 +783,8 @@ fn handle_rtsp_connection(
             }
             ("POST", "/feedback") => {
                 if !conn.is_encrypted() || shared_secret.is_none() {
-                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    let resp =
+                        RtspResponse::status(470, "Connection Authorization Required", &cseq);
                     if conn.write_all_rtsp(&resp.encode()).is_err() {
                         break;
                     }
@@ -800,7 +797,8 @@ fn handle_rtsp_connection(
             }
             ("POST", "/command") => {
                 if !conn.is_encrypted() || shared_secret.is_none() {
-                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    let resp =
+                        RtspResponse::status(470, "Connection Authorization Required", &cseq);
                     if conn.write_all_rtsp(&resp.encode()).is_err() {
                         break;
                     }
@@ -817,18 +815,15 @@ fn handle_rtsp_connection(
                     cb.as_ref(),
                 );
                 let body = bplist::encode(&resp_pl).unwrap_or_default();
-                let resp = RtspResponse::ok(
-                    &cseq,
-                    Some("application/x-apple-binary-plist"),
-                    body,
-                );
+                let resp = RtspResponse::ok(&cseq, Some("application/x-apple-binary-plist"), body);
                 if conn.write_all_rtsp(&resp.encode()).is_err() {
                     break;
                 }
             }
             ("TEARDOWN", _) => {
                 if !conn.is_encrypted() || shared_secret.is_none() {
-                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    let resp =
+                        RtspResponse::status(470, "Connection Authorization Required", &cseq);
                     if conn.write_all_rtsp(&resp.encode()).is_err() {
                         break;
                     }
@@ -859,7 +854,8 @@ fn handle_rtsp_connection(
             }
             ("GET_PARAMETER", _) => {
                 if !conn.is_encrypted() || shared_secret.is_none() {
-                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    let resp =
+                        RtspResponse::status(470, "Connection Authorization Required", &cseq);
                     if conn.write_all_rtsp(&resp.encode()).is_err() {
                         break;
                     }
@@ -884,7 +880,8 @@ fn handle_rtsp_connection(
             }
             ("SET_PARAMETER" | "POST", _) => {
                 if !conn.is_encrypted() || shared_secret.is_none() {
-                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    let resp =
+                        RtspResponse::status(470, "Connection Authorization Required", &cseq);
                     if conn.write_all_rtsp(&resp.encode()).is_err() {
                         break;
                     }
@@ -974,10 +971,7 @@ fn handle_setup(
                         spf: s.get("spf").and_then(Plist::as_u64).unwrap_or(0) as u32,
                         peer_ip,
                         peer_scope_id: peer_scope,
-                        peer_data_port: s
-                            .get("dataPort")
-                            .and_then(Plist::as_u64)
-                            .map(|p| p as u16),
+                        peer_data_port: s.get("dataPort").and_then(Plist::as_u64).map(|p| p as u16),
                         peer_control_port: s
                             .get("controlPort")
                             .and_then(Plist::as_u64)
@@ -1013,21 +1007,17 @@ fn handle_setup(
         .unwrap_or(0) as u16;
 
     let stop_for_ev = Arc::clone(sess_stop);
-    let event_port = match spawn_reverse_event_channel(
-        secret,
-        cb.ev_ac_vo(),
-        Arc::clone(sess_stop),
-        move || {
+    let event_port =
+        match spawn_reverse_event_channel(secret, cb.ev_ac_vo(), Arc::clone(sess_stop), move || {
             stop_for_ev.store(true, Ordering::SeqCst);
-        },
-    ) {
-        Ok((p, tx)) => {
-            session_ctl.set_event_tx(tx.clone());
-            *event_tx = Some(tx);
-            p
-        }
-        Err(_) => 0,
-    };
+        }) {
+            Ok((p, tx)) => {
+                session_ctl.set_event_tx(tx.clone());
+                *event_tx = Some(tx);
+                p
+            }
+            Err(_) => 0,
+        };
 
     let stop_for_ts = Arc::clone(sess_stop);
     let timing_port = spawn_timesync(
@@ -1122,10 +1112,7 @@ fn handle_command(
         "hidSetInputMode" => {
             if let Some(p) = params {
                 let uuid = p.get("uuid").and_then(Plist::as_str).unwrap_or("");
-                let mode = p
-                    .get("hidInputMode")
-                    .and_then(Plist::as_u64)
-                    .unwrap_or(0) as u8;
+                let mode = p.get("hidInputMode").and_then(Plist::as_u64).unwrap_or(0) as u8;
                 cb.on_hid_set_input_mode(uuid, mode);
             }
             Plist::dict(vec![("status", Plist::Int(0))])

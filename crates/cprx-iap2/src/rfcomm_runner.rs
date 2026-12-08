@@ -35,10 +35,8 @@ fn write_all_fd(fd: RawFd, mut data: &[u8], stop: &AtomicBool) -> io::Result<()>
                         "RFCOMM write deadline exceeded",
                     ));
                 }
-                let rem_ms = deadline
-                    .saturating_duration_since(now)
-                    .as_millis()
-                    .min(250) as libc::c_int;
+                let rem_ms =
+                    deadline.saturating_duration_since(now).as_millis().min(250) as libc::c_int;
                 let mut pfd = libc::pollfd {
                     fd,
                     events: libc::POLLOUT,
@@ -137,8 +135,7 @@ where
                 break;
             }
             if (pfd.revents & libc::POLLIN) != 0 {
-                let n =
-                    unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
                 if n == 0 {
                     break;
                 }
@@ -158,7 +155,8 @@ where
                                 .map_err(|e| format!("RFCOMM link tx: {e}"))?;
                         }
                         if let Some(csm_bytes) = csm_opt {
-                            let (csm_replies, events) = ctrl.handle_message(&csm_bytes, mfi.as_ref())?;
+                            let (csm_replies, events) =
+                                ctrl.handle_message(&csm_bytes, mfi.as_ref())?;
                             for reply in csm_replies {
                                 let framed = link.send_control_payload(&reply);
                                 write_all_fd(fd, &framed, &stop)

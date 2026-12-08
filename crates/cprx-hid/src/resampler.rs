@@ -410,13 +410,29 @@ mod tests {
 
         // Down at t=0 -> immediate 0 ms emit
         let r0 = rs
-            .feed(&[TouchContact { slot: 0, down: true, x: 100, y: 200 }], 0)
+            .feed(
+                &[TouchContact {
+                    slot: 0,
+                    down: true,
+                    x: 100,
+                    y: 200,
+                }],
+                0,
+            )
             .expect("immediate down report");
         assert_eq!(decode_slot0_xy(&r0), (true, 100, 200));
 
         // First move at t=20ms -> immediate 0 ms drag-start emit
         let r1 = rs
-            .feed(&[TouchContact { slot: 0, down: true, x: 140, y: 200 }], 20_000)
+            .feed(
+                &[TouchContact {
+                    slot: 0,
+                    down: true,
+                    x: 140,
+                    y: 200,
+                }],
+                20_000,
+            )
             .expect("immediate first-move report");
         assert_eq!(decode_slot0_xy(&r1), (true, 140, 200));
 
@@ -425,7 +441,15 @@ mod tests {
         for step in 2..=5u64 {
             let hw_t = step * 20_000;
             let hw_x = 100 + (step as u16) * 40;
-            let _ = rs.feed(&[TouchContact { slot: 0, down: true, x: hw_x, y: 200 }], hw_t);
+            let _ = rs.feed(
+                &[TouchContact {
+                    slot: 0,
+                    down: true,
+                    x: hw_x,
+                    y: 200,
+                }],
+                hw_t,
+            );
             for sub in [hw_t + 6_000, hw_t + 16_667] {
                 if let Some(rep) = rs.tick(sub) {
                     let (down, x, y) = decode_slot0_xy(&rep);
@@ -442,7 +466,15 @@ mod tests {
 
         // Lift at t=110ms -> immediate lift report
         let up = rs
-            .feed(&[TouchContact { slot: 0, down: false, x: 300, y: 200 }], 110_000)
+            .feed(
+                &[TouchContact {
+                    slot: 0,
+                    down: false,
+                    x: 300,
+                    y: 200,
+                }],
+                110_000,
+            )
             .expect("immediate up report");
         let (down, x, _) = decode_slot0_xy(&up);
         assert!(!down);

@@ -376,8 +376,9 @@ impl Iap2Link {
                             self.control_session_id = cid;
                         }
                         self.max_outstanding = peer_lsp.max_outstanding.clamp(1, 32);
-                        self.retransmit_timeout =
-                            Duration::from_millis(u64::from(peer_lsp.retransmit_timeout_ms.max(250)));
+                        self.retransmit_timeout = Duration::from_millis(u64::from(
+                            peer_lsp.retransmit_timeout_ms.max(250),
+                        ));
                         self.max_retransmissions = peer_lsp.max_retransmissions.clamp(2, 15);
                     }
                     self.last_rx_seq = pkt.seq;

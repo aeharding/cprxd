@@ -235,7 +235,12 @@ impl MixerCore {
         self.recompute_edges(now_ms)
     }
 
-    pub fn on_duck_audio(&mut self, volume_db: f64, duration_ms: f64, now_ms: u64) -> MixerEdgeEvents {
+    pub fn on_duck_audio(
+        &mut self,
+        volume_db: f64,
+        duration_ms: f64,
+        now_ms: u64,
+    ) -> MixerEdgeEvents {
         if !volume_db.is_finite() {
             return MixerEdgeEvents::default();
         }
@@ -324,7 +329,12 @@ impl MixerCore {
         self.recompute_edges(now_ms)
     }
 
-    pub fn push_pcm(&mut self, lane: MixerLane, stereo_48k: &[i16], now_ms: u64) -> MixerEdgeEvents {
+    pub fn push_pcm(
+        &mut self,
+        lane: MixerLane,
+        stereo_48k: &[i16],
+        now_ms: u64,
+    ) -> MixerEdgeEvents {
         if stereo_48k.len() < 2 {
             return MixerEdgeEvents::default();
         }
@@ -572,10 +582,7 @@ impl AudioMixerHandle {
                 while !stop.load(Ordering::Relaxed) {
                     let now = mono_ms();
                     if flush_t.swap(false, Ordering::AcqRel) {
-                        let can_drop = core_t
-                            .lock()
-                            .map(|mut c| c.flush_media())
-                            .unwrap_or(false);
+                        let can_drop = core_t.lock().map(|mut c| c.flush_media()).unwrap_or(false);
                         if can_drop {
                             sink.drop_and_prepare();
                         }
@@ -820,8 +827,14 @@ mod tests {
         let split_l = out[(PERIOD_FRAMES - 1) * 2];
         let split_r = out[(PERIOD_FRAMES - 1) * 2 + 1];
         // Left = nav_mono (8000), Right = ducked media_mono (0.5 * (5000 + 1000) = 3000)
-        assert!((split_l - 8000).abs() <= 10, "expected nav L=8000, got {split_l}");
-        assert!((split_r - 3000).abs() <= 10, "expected media mono R=3000, got {split_r}");
+        assert!(
+            (split_l - 8000).abs() <= 10,
+            "expected nav L=8000, got {split_l}"
+        );
+        assert!(
+            (split_r - 3000).abs() <= 10,
+            "expected media mono R=3000, got {split_r}"
+        );
     }
 
     #[test]

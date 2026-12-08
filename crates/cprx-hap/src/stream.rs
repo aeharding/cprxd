@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Encrypted HAP TCP record framing (`<= 1024`-byte chunks, `docs/WIRE_SPEC.md` §6.4).
 
+use crate::HapError;
 use crate::aead::{self, TAG_LEN, hap_counter_nonce};
 use crate::hkdf::ChannelKeys;
-use crate::HapError;
 use std::io::{self, Read, Write};
 
 pub const HAP_MAX_CHUNK_BYTES: usize = 1024;
@@ -41,7 +41,11 @@ impl HapStreamCipher {
     /// Encrypts `plaintext` into one or more `<= 1024`-byte HAP TCP records and writes them in a
     /// single `write_all` call so `TCP_NODELAY` never splits large payloads like `GET /info` into
     /// dozens of sub-MSS Wi-Fi frames.
-    pub fn write_encrypted<W: Write>(&mut self, w: &mut W, plaintext: &[u8]) -> Result<(), HapError> {
+    pub fn write_encrypted<W: Write>(
+        &mut self,
+        w: &mut W,
+        plaintext: &[u8],
+    ) -> Result<(), HapError> {
         if plaintext.is_empty() {
             return Ok(());
         }
@@ -175,7 +179,9 @@ mod tests {
         assert_eq!(&wire[0..2], &[0x05, 0x00]);
 
         let mut dec = Vec::new();
-        let n = client.read_frame_into(&mut Cursor::new(&wire), &mut dec).unwrap();
+        let n = client
+            .read_frame_into(&mut Cursor::new(&wire), &mut dec)
+            .unwrap();
         assert_eq!(n, 5);
         assert_eq!(dec, b"hello");
 
@@ -200,7 +206,10 @@ mod tests {
             writes: 0,
         };
         client.write_encrypted(&mut cw, &big).unwrap();
-        assert_eq!(cw.writes, 1, "multi-chunk HAP payload must batch into one write");
+        assert_eq!(
+            cw.writes, 1,
+            "multi-chunk HAP payload must batch into one write"
+        );
         assert_eq!(cw.buf.len(), 2500 + 3 * (2 + TAG_LEN));
 
         let mut cursor = Cursor::new(&cw.buf);

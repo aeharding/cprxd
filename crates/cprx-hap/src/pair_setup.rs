@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! HAP `POST /pair-setup` (M1..M6) server state machine (`docs/WIRE_SPEC.md` §6.2).
 
+use crate::HapError;
 use crate::aead::{self, hap_label_nonce};
 use crate::hkdf::hkdf_sha512_32;
 use crate::srp::{CARPLAY_SETUP_PIN, SrpServerState};
@@ -9,7 +10,6 @@ use crate::tlv8::{
     self, ERR_AUTHENTICATION, ERR_UNAVAILABLE, ERR_UNKNOWN, TAG_ENCRYPTED_DATA, TAG_IDENTIFIER,
     TAG_METHOD, TAG_PROOF, TAG_PUBLIC_KEY, TAG_SALT, TAG_SIGNATURE, TAG_STATE,
 };
-use crate::HapError;
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
 use zeroize::Zeroize;
 
@@ -54,7 +54,8 @@ impl PairSetupSession {
         store: &mut PairingStore,
     ) -> Result<(Vec<u8>, bool), HapError> {
         let items = tlv8::decode(req_tlv)?;
-        let state = tlv8::find_u8(&items, TAG_STATE).ok_or(HapError::Tlv("missing kTLVType_State"))?;
+        let state =
+            tlv8::find_u8(&items, TAG_STATE).ok_or(HapError::Tlv("missing kTLVType_State"))?;
         match state {
             1 => self.handle_m1(&items),
             3 => self.handle_m3(&items),
@@ -140,8 +141,10 @@ impl PairSetupSession {
             return Ok((tlv8::encode_error(6, ERR_AUTHENTICATION), false));
         };
 
-        let mut enc_key = hkdf_sha512_32(&k, b"Pair-Setup-Encrypt-Salt", b"Pair-Setup-Encrypt-Info");
-        let plaintext = match aead::open_vec(&enc_key, &hap_label_nonce(b"PS-Msg05"), &[], enc_data) {
+        let mut enc_key =
+            hkdf_sha512_32(&k, b"Pair-Setup-Encrypt-Salt", b"Pair-Setup-Encrypt-Info");
+        let plaintext = match aead::open_vec(&enc_key, &hap_label_nonce(b"PS-Msg05"), &[], enc_data)
+        {
             Ok(p) => p,
             Err(_) => {
                 enc_key.zeroize();
@@ -309,7 +312,11 @@ mod tests {
             (TAG_PUBLIC_KEY, &ios_pk),
             (TAG_SIGNATURE, &ios_sig),
         ]);
-        let enc_key = hkdf_sha512_32(&cli_k, b"Pair-Setup-Encrypt-Salt", b"Pair-Setup-Encrypt-Info");
+        let enc_key = hkdf_sha512_32(
+            &cli_k,
+            b"Pair-Setup-Encrypt-Salt",
+            b"Pair-Setup-Encrypt-Info",
+        );
         let enc_m5 = aead::seal_vec(&enc_key, &hap_label_nonce(b"PS-Msg05"), &[], &sub_m5);
         let m5 = tlv8::encode(&[(TAG_STATE, &[5]), (TAG_ENCRYPTED_DATA, &enc_m5)]);
 
@@ -331,18 +338,26 @@ mod tests {
 
         // Verify persisted on disk
         let reloaded = PairingStore::load_or_init(&path).unwrap();
-        assert!(reloaded
-            .find_controller("12345678-1234-4123-8123-1234567890ab")
-            .is_some());
+        assert!(
+            reloaded
+                .find_controller("12345678-1234-4123-8123-1234567890ab")
+                .is_some()
+        );
 
         // Method=1 (Pair-Setup with MFi in M4) must return State=2, Error=ERR_UNAVAILABLE (0x06)
         let mut sess_m1 = PairSetupSession::new();
-        let m1_auth = tlv8::encode(&[(TAG_STATE, &[1]), (TAG_METHOD, &[tlv8::METHOD_PAIR_SETUP_AUTH])]);
+        let m1_auth = tlv8::encode(&[
+            (TAG_STATE, &[1]),
+            (TAG_METHOD, &[tlv8::METHOD_PAIR_SETUP_AUTH]),
+        ]);
         let (m2_err_wire, done_err) = sess_m1.handle(&m1_auth, &mut store).unwrap();
         assert!(!done_err);
         let m2_err = tlv8::decode(&m2_err_wire).unwrap();
         assert_eq!(tlv8::find_u8(&m2_err, TAG_STATE), Some(2));
-        assert_eq!(tlv8::find_u8(&m2_err, tlv8::TAG_ERROR), Some(ERR_UNAVAILABLE));
+        assert_eq!(
+            tlv8::find_u8(&m2_err, tlv8::TAG_ERROR),
+            Some(ERR_UNAVAILABLE)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
