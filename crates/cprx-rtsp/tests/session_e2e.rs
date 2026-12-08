@@ -33,6 +33,8 @@ struct MockCallbacks {
     pk_bytes: [u8; 32],
     session_live: AtomicBool,
     session_ended: AtomicBool,
+    screen_teardowns: AtomicU32,
+    audio_teardowns: AtomicU32,
     oem_return_taps: AtomicU32,
     duck_events: AtomicU32,
     unduck_events: AtomicU32,
@@ -93,12 +95,16 @@ impl RtspCallbacks for MockCallbacks {
     fn on_setup_screen(&self, _shared_secret: [u8; 32], _stream_conn_id: u64) -> io::Result<u16> {
         Ok(51001)
     }
-    fn on_teardown_screen(&self) {}
+    fn on_teardown_screen(&self) {
+        self.screen_teardowns.fetch_add(1, Ordering::SeqCst);
+    }
 
     fn on_setup_audio(&self, _setup: AudioStreamSetup) -> io::Result<u16> {
         Ok(51002)
     }
-    fn on_teardown_audio(&self, _stream_type: u8) {}
+    fn on_teardown_audio(&self, _stream_type: u8) {
+        self.audio_teardowns.fetch_add(1, Ordering::SeqCst);
+    }
     fn on_flush_audio(&self) {}
 
     fn on_duck_audio(&self, _volume: f64, _duration_ms: f64) {
@@ -151,6 +157,8 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
         pk_bytes: store.public_key_bytes(),
         session_live: AtomicBool::new(false),
         session_ended: AtomicBool::new(false),
+        screen_teardowns: AtomicU32::new(0),
+        audio_teardowns: AtomicU32::new(0),
         oem_return_taps: AtomicU32::new(0),
         duck_events: AtomicU32::new(0),
         unduck_events: AtomicU32::new(0),
@@ -406,6 +414,8 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     }
     std::thread::sleep(Duration::from_millis(50));
     assert!(!cb.session_ended.load(Ordering::SeqCst));
+    assert_eq!(cb.screen_teardowns.load(Ordering::SeqCst), 0);
+    assert_eq!(cb.audio_teardowns.load(Ordering::SeqCst), 0);
     conn.write_all_rtsp(&encode_rtsp_request("POST", "/feedback", 8, None, &[]))
         .unwrap();
     assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
@@ -428,6 +438,126 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(cb.session_ended.load(Ordering::SeqCst));
+    assert_eq!(cb.screen_teardowns.load(Ordering::SeqCst), 1);
+    assert_eq!(cb.audio_teardowns.load(Ordering::SeqCst), 3);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn disconnect_active_triggers_full_screen_audio_and_session_teardown() {
+    let tmp = std::env::temp_dir().join(format!("cprxd-e2e-disc-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut store = PairingStore::load_or_init(&tmp).unwrap();
+    let ctrl_id = "11111111-2222-3333-4444-555555555555";
+    let ctrl_sk = SigningKey::from_bytes(&[0x44u8; 32]);
+    store
+        .upsert_controller(ctrl_id.to_string(), ctrl_sk.verifying_key().to_bytes())
+        .unwrap();
+
+    let cb = Arc::new(MockCallbacks {
+        pi_uuid: store.device_id().to_string(),
+        pk_bytes: store.public_key_bytes(),
+        session_live: AtomicBool::new(false),
+        session_ended: AtomicBool::new(false),
+        screen_teardowns: AtomicU32::new(0),
+        audio_teardowns: AtomicU32::new(0),
+        oem_return_taps: AtomicU32::new(0),
+        duck_events: AtomicU32::new(0),
+        unduck_events: AtomicU32::new(0),
+        event_tx: Mutex::new(None),
+        last_modes: Mutex::new(None),
+    });
+
+    let port = free_tcp_port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let session_ctl = ActiveSessionControl::new();
+    spawn_rtsp_server(
+        port,
+        0,
+        Arc::new(Mutex::new(store)),
+        None,
+        cb.clone(),
+        session_ctl.clone(),
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    // Complete Pair-Verify M1..M4 + RECORD
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut conn = RtspConn::new(stream);
+    let a_sec = StaticSecret::from([0x22u8; 32]);
+    let a_pub = PublicKey::from(&a_sec).to_bytes();
+    let m1 = tlv8::encode(&[(tlv8::TAG_STATE, &[1]), (tlv8::TAG_PUBLIC_KEY, &a_pub)]);
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/pair-verify",
+        1,
+        Some("application/octet-stream"),
+        &m1,
+    ))
+    .unwrap();
+    let r_m2 = conn.read_response().unwrap().unwrap();
+    assert_eq!(r_m2.status_code, 200);
+    let m2_items = tlv8::decode(&r_m2.body).unwrap();
+    let b_pub: [u8; 32] = tlv8::find(&m2_items, tlv8::TAG_PUBLIC_KEY)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let shared = *a_sec.diffie_hellman(&PublicKey::from(b_pub)).as_bytes();
+    let sess_key = hkdf_sha512_32(
+        &shared,
+        b"Pair-Verify-Encrypt-Salt",
+        b"Pair-Verify-Encrypt-Info",
+    );
+    let mut ctrl_info = Vec::new();
+    ctrl_info.extend_from_slice(&a_pub);
+    ctrl_info.extend_from_slice(ctrl_id.as_bytes());
+    ctrl_info.extend_from_slice(&b_pub);
+    let sig = ctrl_sk.sign(&ctrl_info).to_bytes();
+    let sub_m3 = tlv8::encode(&[
+        (tlv8::TAG_IDENTIFIER, ctrl_id.as_bytes()),
+        (tlv8::TAG_SIGNATURE, &sig),
+    ]);
+    let enc_m3 = aead::seal_vec(&sess_key, &hap_label_nonce(b"PV-Msg03"), &[], &sub_m3);
+    let m3 = tlv8::encode(&[
+        (tlv8::TAG_STATE, &[3]),
+        (tlv8::TAG_ENCRYPTED_DATA, &enc_m3),
+    ]);
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/pair-verify",
+        2,
+        Some("application/octet-stream"),
+        &m3,
+    ))
+    .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+    conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_control_keys(&shared))));
+
+    conn.write_all_rtsp(&encode_rtsp_request("RECORD", "rtsp://127.0.0.1/1", 3, None, &[]))
+        .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+    assert!(session_ctl.is_active());
+
+    // Invoke IPC DisconnectSession path (`disconnect_active()`):
+    // must immediately mark `is_active() == false` AND run full screen/audio/session teardown!
+    session_ctl.disconnect_active();
+    assert!(!session_ctl.is_active());
+
+    for _ in 0..50 {
+        if cb.session_ended.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(cb.session_ended.load(Ordering::SeqCst));
+    assert_eq!(cb.screen_teardowns.load(Ordering::SeqCst), 1);
+    assert_eq!(cb.audio_teardowns.load(Ordering::SeqCst), 3);
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_file(&tmp);

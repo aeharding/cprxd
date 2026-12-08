@@ -228,15 +228,20 @@ impl ActiveSessionControl {
     }
 
     pub fn is_active(&self) -> bool {
-        self.inner.lock().map(|g| g.is_some()).unwrap_or(false)
+        self.inner
+            .lock()
+            .map(|g| g.as_ref().is_some_and(|a| !a.stop.load(Ordering::Relaxed)))
+            .unwrap_or(false)
     }
 
     pub fn disconnect_active(&self) {
         if let Ok(mut guard) = self.inner.lock()
-            && let Some(active) = guard.take()
+            && let Some(ref mut active) = *guard
         {
+            // Keep `inner` populated until the session thread wins `clear_if_same(&sess_stop)`
+            // so `handle_rtsp_connection` executes full screen/audio/session teardown cleanly.
             active.stop.store(true, Ordering::SeqCst);
-            if let Some(tx) = active.event_tx {
+            if let Some(tx) = active.event_tx.take() {
                 tx.close();
             }
         }
