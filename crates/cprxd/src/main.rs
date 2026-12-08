@@ -291,7 +291,6 @@ fn main() -> ExitCode {
         Arc::clone(&store),
         session_ctl.clone(),
     );
-    state.prewarm_info_cache();
 
     // 1. Start Continuity NDJSON IPC client loop (/run/greenlight/carplay-continuity.sock)
     spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop));
@@ -540,6 +539,10 @@ fn main() -> ExitCode {
             *g = Some(ctl);
         }
     }
+
+    // 5. Load OEM icons + pre-warm GET /info bplist AFTER BlueZ/mDNS/RTSP are already running
+    //    so cold-boot BT paging fires in ~25 ms with zero disk/CPU contention!
+    state.prewarm_info_cache();
 
     while !SHUTDOWN.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(100));

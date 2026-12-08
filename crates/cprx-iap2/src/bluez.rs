@@ -593,9 +593,13 @@ pub mod dbus_impl {
                 // 1) Try primary (last_connected_mac / bt-last.txt / explicit_bt_mac) for 2 fast bursts
                 // 2) Then round-robin across ALL bonded peers so a 2nd paired phone connects cleanly!
                 let mut candidates: Vec<String> = Vec::new();
+                let adapter_upper = adapter_mac.to_ascii_uppercase();
                 let mut push_unique = |mac: String| {
                     let up = mac.to_ascii_uppercase();
-                    if parse_mac(&up).is_some() && !candidates.iter().any(|m| m == &up) {
+                    if parse_mac(&up).is_some()
+                        && up != adapter_upper
+                        && !candidates.iter().any(|m| m == &up)
+                    {
                         candidates.push(up);
                     }
                 };

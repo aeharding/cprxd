@@ -322,7 +322,6 @@ impl SharedRuntimeState {
         store: Arc<Mutex<PairingStore>>,
         session_ctl: ActiveSessionControl,
     ) -> Arc<Self> {
-        let icons = load_oem_icons_from_dir(&cfg.oem_icon_dir);
         let oem_label = cfg.oem_icon_label.clone();
         Arc::new(Self {
             cfg,
@@ -334,7 +333,7 @@ impl SharedRuntimeState {
             night_mode: AtomicBool::new(false),
             nav_gain_db: Mutex::new(0.0),
             oem_label: Mutex::new(oem_label),
-            oem_icons: Mutex::new(icons),
+            oem_icons: Mutex::new(Vec::new()),
             info_cache: Mutex::new(None),
             location_active: AtomicBool::new(false),
             location_mask: Mutex::new(LocationMask::default()),
@@ -610,13 +609,33 @@ impl SharedRuntimeState {
         encoded
     }
 
+    fn load_oem_icons_if_empty(&self) {
+        let icons = load_oem_icons_from_dir(&self.cfg.oem_icon_dir);
+        if !icons.is_empty()
+            && let Ok(mut g) = self.oem_icons.lock()
+            && g.is_empty()
+        {
+            *g = icons;
+            drop(g);
+            if let Ok(mut c) = self.info_cache.lock() {
+                *c = None;
+            }
+        }
+    }
+
     pub fn prewarm_info_cache(self: &Arc<Self>) {
         let st = Arc::clone(self);
-        let _ = thread::Builder::new()
+        if thread::Builder::new()
             .name("cprx-info-warm".into())
             .spawn(move || {
+                st.load_oem_icons_if_empty();
                 let _ = st.cached_info_bplist_bytes();
-            });
+            })
+            .is_err()
+        {
+            self.load_oem_icons_if_empty();
+            let _ = self.cached_info_bplist_bytes();
+        }
     }
 
     pub fn set_audio_mixer(&self, mixer: AudioMixerHandle) {
