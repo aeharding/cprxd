@@ -323,7 +323,7 @@ Exact `"action"` tagged union (`"kind"`, `camelCase`):
 ```json
 {"v":1,"ts_ms":8500,"event":{"type":"alt_audio_state","active":true}}
 ```
-- Emitted on every edge transition of the spoken navigation / alert classifier (`WIRE_SPEC.md §10.2`), causing `greenlightd` to switch the vehicle Bose/audio bus between `Media` and `Navigation` so the physical volume knob adjusts Navigation volume independently while maps are speaking!
+- Emitted on every edge transition of the spoken navigation / alert classifier (`WIRE_SPEC.md §11.2`), causing `greenlightd` to switch the vehicle Bose/audio bus between `Media` and `Navigation` so the physical volume knob adjusts Navigation volume independently while maps are speaking!
 
 ---
 
@@ -334,7 +334,7 @@ Exact `"action"` tagged union (`"kind"`, `camelCase`):
 | Prefix | Exact ASCII Wire Grammar | Semantics & Bounds |
 |---|---|---|
 | `T` | `T <down:0\|1> <x:0..=800> <y:0..=480>` | Single-finger primary slot (`0`) touch event. `down=1` press/move, `down=0` lift. Clamped to `0..=800`, `0..=480`. Fed into 50→60 Hz PWL-EMA touch resampler (§5). |
-| `MT` | `MT <count:1..=4> <slot0:0..=3> <down0:0\|1> <x0> <y0> [...]` | 1..4 simultaneous multi-touch contacts (pinch/zoom/pan). Each contact tuple is 4 whitespace-separated integers (`slot`, `down`, `x`, `y`). Encodes the 24-byte 4-finger Multi-Touch HID report (`WIRE_SPEC.md §8.1`). |
+| `MT` | `MT <count:1..=4> <slot0:0..=3> <down0:0\|1> <x0> <y0> [...]` | 1..4 simultaneous multi-touch contacts (pinch/zoom/pan). Each contact tuple is 4 whitespace-separated integers (`slot`, `down`, `x`, `y`). Encodes the 24-byte 4-finger Multi-Touch HID report (`WIRE_SPEC.md §9.1`). |
 | `K` | `K <sel:0\|1> <back:0\|1> <home:0\|1> <dx:i8> <dy:i8> <wheel:i8>` | Commander Knob state: `sel` (Button 1), `back` (AC Back), `home` (AC Home), `dx/dy` (`-127..=127` or `-1..=1`), `wheel` (`-127..=127`). Routed through Commander Knob Coalescer (§6.1). Neutral release is `K 0 0 0 0 0 0`. |
 | `G` | `G <action>` *(optional diagnostic/gesture alias)* | Reserved for optional gesture/control helpers; ignore unrecognized `G` tokens gracefully without erroring. |
 | `M` | `M take` \| `M untake` \| `M keyframe` | Legacy mode/keyframe commands: `take` = AirPlay `changeModes(Take MainScreen, UserInitiated)`; `untake` = AirPlay `Untake MainScreen` + `requestUI("")`; `keyframe` = AirPlay `forceKeyFrame` (`SPS+PPS+IDR`). |
@@ -446,7 +446,7 @@ Because Reverse Events are stop-and-wait (`1` in-flight `POST /command`), rapid 
 | Variable | Default | Semantics |
 |---|---|---|
 | `GL_VPU_STREAM_SOCK` | `/run/greenlight/vpu-stream.sock` | Direct pre-warmed CODA960 VPU Unix stream socket path |
-| `GL_HOMEKIT` | `/var/lib/greenlight/carplay/homekit.json` | Persistent JSON HAP identity & paired controllers file (`0600`) |
+| `GL_HOMEKIT` | `/var/lib/greenlight/carplay/homekit.bin` | Persistent HAP identity & paired controllers file (`0600`); auto-detects both drop-in 151-byte binary `homekit.bin` (§7.3) and JSON (`WIRE_SPEC.md §7.5`) |
 | `GL_BT_CACHE` | `/var/lib/greenlight/carplay/bt-last.txt` | Cached last-paired phone Bluetooth MAC for fast active reconnect (`0600`) |
 | `GL_HCI` | `hci0` | Local BlueZ Bluetooth HCI adapter name |
 | `GL_BT_MAC` | *(auto-read from `hci0`)* | Local Bluetooth adapter MAC (`AA:BB:CC:DD:EE:FF`) |
@@ -478,6 +478,36 @@ Because Reverse Events are stop-and-wait (`1` in-flight `POST /command`), rapid 
 | `GL_CONTINUITY_CMD_UDP` | `127.0.0.1:49877` | Fallback Continuity command UDP listen address |
 | `GL_CONTINUITY_EVT_UDP` | `127.0.0.1:49878` | Fallback Continuity event UDP target address |
 | `GL_VERBOSE` | `0` | `1` = enable info-level diagnostic logs; `0` = quiet production mode (only errors + always-on `LIFE` stderr lines) |
+
+### 7.3 Drop-In On-Disk Pairing Files (`homekit.bin` & `bt-last.txt`)
+
+To operate as a **100% drop-in, zero-re-pair replacement** on existing car vaults and bench rigs, `cprxd` MUST read and write `/var/lib/greenlight/carplay/homekit.bin` (default `GL_HOMEKIT`, mode `0600`) AND `/var/lib/greenlight/carplay/bt-last.txt` (default `GL_BT_CACHE`, mode `0600`):
+
+#### Exact Binary Layout of `homekit.bin` (`102 + 49 * N` bytes; **`151` bytes for `N = 1` controller**)
+
+Pure cryptographic key-material wire layout (unsigned varint length prefixes, compatible with existing vaults):
+
+| Byte Offset | Size (B) | Field | Exact Encoding / Notes |
+|---:|---:|---|---|
+| `0` | `1` | `pkcs8_len` | `0x53` (`83` decimal — length of RFC 8410 PKCS#8v2 Ed25519 DER) |
+| `1..84` | `83` | `accessory_pkcs8_der` | Standard 83-byte PKCS#8v2 (`OneAsymmetricKey`) Ed25519 DER:<br>• Bytes `1..17` (16 B): fixed DER header `30 51 02 01 01 30 05 06 03 2B 65 70 04 22 04 20`<br>• Bytes **`17..49`** (32 B): raw Accessory Ed25519 private seed (**LTSK** — **NEVER log!**)<br>• Bytes `49..52` (3 B): fixed DER tag `81 21 00`<br>• Bytes **`52..84`** (32 B): raw Accessory Ed25519 public key (**LTPK**, advertised in mDNS `pk`) |
+| `84` | `1` | `acc_uuid_len` | `0x10` (`16` decimal) |
+| `85..101` | `16` | `accessory_uuid` | 16 raw big-endian RFC 4122 UUID bytes (advertised in mDNS `pi` and Pair-Setup/Verify `Identifier`) |
+| `101` | `1` | `controller_count` | `N` (`0..=127` as single-byte varint; `0x01` for 1 paired phone → `151` bytes total) |
+| `102 + 49*i` | `1` | `ctrl[i].uuid_len` | `0x10` (`16` decimal) |
+| `103 + 49*i` | `16` | `ctrl[i].uuid` | 16 raw big-endian RFC 4122 Controller Pairing UUID bytes (`iOSDevicePairingID`) |
+| `119 + 49*i` | `32` | `ctrl[i].ltpk` | 32 raw bytes of Controller Ed25519 Long-Term Public Key (`iOSDeviceLTPK`) |
+
+**Format Auto-Detection & Atomic Persistence Rules:**
+1. **Auto-detect on load:** Peek the first non-whitespace byte of `GL_HOMEKIT`:
+   - `'{'` → parse UTF-8 JSON schema (`WIRE_SPEC.md §7.5`).
+   - `0x53` → parse binary `homekit.bin` layout above (verify fixed DER prefix bytes `1..17` and `49..52`, verify `acc_uuid_len == 0x10`, verify every `ctrl[i].uuid_len == 0x10`, and verify derived Ed25519 public key from `bytes[17..49]` matches `bytes[52..84]`).
+2. **Preserve format on write:** Save in binary `homekit.bin` format whenever `GL_HOMEKIT` ends in `.bin` (or was loaded from binary), and JSON whenever `GL_HOMEKIT` ends in `.json` (or was loaded from JSON).
+3. **Atomic write-temp-fsync-rename (`0600`):** Serialize in full to memory, write `<path>.tmp` (`0600`), `fsync()`, `rename(<path>.tmp, <path>)`, `fsync(parent_dir)`. Never truncate the existing file in place.
+
+#### Exact Format of `bt-last.txt` (`/var/lib/greenlight/carplay/bt-last.txt`, mode `0600`)
+
+Single ASCII line containing the uppercase colon-separated Bluetooth MAC of the last connected phone followed by `\n` (e.g. `AA:BB:CC:DD:EE:FF\n`). Trim whitespace and validate exact 6 hex octets separated by `:` before initiating BlueZ reconnect; remove atomically on `DisconnectSession { clear_bt_last: true, .. }`.
 
 ---
 
@@ -527,11 +557,11 @@ Key stages emitted by `cprxd`:
 
 ## 9. ARMv7 Target Build, Dynamic ABI & Conformance Gate
 
-Any production `cprxd` binary deployed to the ARMv7-A automotive head unit MUST satisfy ALL build and conformance gates:
+Any production `cprxd` binary deployed to the dual-core ARMv7-A Cortex-A9 head unit MUST satisfy ALL build, footprint, and conformance gates:
 
-1. **Target Triple & CPU:** `armv7-unknown-linux-gnueabihf` (hard-float, ARMv7-A + NEON SIMD, stripped release binary).
+1. **Target Triple, SIMD & Footprint:** `armv7-unknown-linux-gnueabihf` (hard-float, `-C target-feature=+neon`, VFPv3-D16, `opt-level = 3` on crypto/media hot loops, stripped release binary). Target **`< 2 MB` stripped binary** and **`< 6 MB` steady-state `VmRSS`** with zero per-frame heap allocations on Screen/Audio hot loops and zero busy-spin threads.
 2. **glibc Symbol Ceiling:** Maximum dynamic `GLIBC_*` version **`<= 2.34`** (verify via `readelf -V`).
 3. **Zero 64-bit `libatomic` Imports:** MUST NOT depend on `libatomic.so.1` or emit undefined `__atomic_load_8` / `__atomic_store_8` / `__atomic_fetch_add_8` symbols (verify via `readelf -d` & `nm -u`). Use 32-bit atomics / seqlocks where lock-free 64-bit values are needed.
-4. **Minimal `DT_NEEDED` Set:** Link only standard target-present system libraries (e.g. `libc.so.6`, `libm.so.6`, `libdl.so.2`, `libpthread.so.0`, `libasound.so.2`, `libdbus-1.so.3` if using libdbus — or pure-Rust D-Bus over `/run/dbus/system_bus_socket` with zero `libdbus` dependency!). Statically link audio codecs (AAC-LC / AAC-ELD) and cryptography (SRP-6a / Ed25519 / X25519 / ChaCha20-Poly1305 / SHA-512) with zero OpenSSL runtime dependency if feasible.
+4. **Minimal `DT_NEEDED` Set & Strict GPL-3.0 Licensing:** Link ONLY standard target-present system libraries (`libdbus-1.so.3` or pure-Rust D-Bus over `/run/dbus/system_bus_socket`, `libasound.so.2`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`). Use **100% GPL-3.0-compatible audio codecs** (native L16 BE PCM + BSD-3-Clause `libopus` + pure-Rust MPL-2.0 `symphonia-codec-aac`) — **NEVER link GPL-incompatible `fdk-aac`**.
 5. **Drop-In Conformance Verification:**
    - Must interoperate cleanly with Greenlight OS's automated receiver conformance harness (`cargo test --locked -p greenlight-carplay --test receiver_conformance`), satisfying all 9 safety & behavioral invariants (NightMode sync, 0/6 return-icon bounce under 1500 ms focus grace, `>= 100 ms` `AC Home` pulse, FMVSS 111 Reverse preemption, bounded frames, walk-away hygiene, crash-restart idempotency, and fail-closed GNSS).

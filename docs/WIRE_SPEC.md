@@ -8,22 +8,40 @@
 
 ## Table of Contents
 
-1. [End-to-End Connection Lifecycle](#1-end-to-end-connection-lifecycle)
-2. [Hardware MFi 2.0C Coprocessor (`/dev/i2c-2 @ 0x10`)](#2-hardware-mfi-20c-coprocessor-devi2c-2--0x10)
-3. [802.11 Wireless AP Vendor Information Element](#3-80211-wireless-ap-vendor-information-element)
-4. [Bluetooth (BlueZ D-Bus) & iAP2 Bootstrap + Control Session](#4-bluetooth-bluez-dbus--iap2-bootstrap--control-session)
-5. [mDNS / DNS-SD Service Discovery (RFC 6762 / RFC 6763)](#5-mdns--dns-sd-service-discovery-rfc-6762--rfc-6763)
-6. [HAP Pairing, Session Verification, Stream Encryption & Key Storage](#6-hap-pairing-session-verification-stream-encryption--key-storage)
-7. [AirPlay CarPlay RTSP Control Channel & Reverse Event Channel](#7-airplay-carplay-rtsp-control-channel--reverse-event-channel)
-8. [USB HID Report Descriptors & Input Report Layouts](#8-usb-hid-report-descriptors--input-report-layouts)
-9. [Screen Video TCP Stream (H.264 AVCC → Annex-B)](#9-screen-video-tcp-stream-h264-avcc--annex-b)
-10. [RTP Audio Streams, Spoken Nav Classification, Bose L/R Split & ALSA Mixer](#10-rtp-audio-streams-spoken-nav-classification-bose-lr-split--alsa-mixer)
-11. [Timing Synchronization (Apple RTCP TimeSync / NTP)](#11-timing-synchronization-apple-rtcp-timesync--ntp)
-12. [Wire Test Vectors](#12-wire-test-vectors)
+1. [Target Hardware & Performance Optimization Profile](#1-target-hardware--performance-optimization-profile)
+2. [End-to-End Connection Lifecycle](#2-end-to-end-connection-lifecycle)
+3. [Hardware MFi 2.0C Coprocessor (`/dev/i2c-2 @ 0x10`)](#3-hardware-mfi-20c-coprocessor-devi2c-2--0x10)
+4. [802.11 Wireless AP Vendor Information Element](#4-80211-wireless-ap-vendor-information-element)
+5. [Bluetooth (BlueZ D-Bus) & iAP2 Bootstrap + Control Session](#5-bluetooth-bluez-dbus--iap2-bootstrap--control-session)
+6. [mDNS / DNS-SD Service Discovery (RFC 6762 / RFC 6763)](#6-mdns--dns-sd-service-discovery-rfc-6762--rfc-6763)
+7. [HAP Pairing, Session Verification, Stream Encryption & Key Storage](#7-hap-pairing-session-verification-stream-encryption--key-storage)
+8. [AirPlay CarPlay RTSP Control Channel & Reverse Event Channel](#8-airplay-carplay-rtsp-control-channel--reverse-event-channel)
+9. [USB HID Report Descriptors & Input Report Layouts](#9-usb-hid-report-descriptors--input-report-layouts)
+10. [Screen Video TCP Stream (H.264 AVCC → Annex-B)](#10-screen-video-tcp-stream-h264-avcc--annex-b)
+11. [RTP Audio Streams, GPL-3.0 Codecs, Spoken Nav Classification, Bose L/R Split & ALSA Mixer](#11-rtp-audio-streams-gpl-30-codecs-spoken-nav-classification-bose-lr-split--alsa-mixer)
+12. [Timing Synchronization (Apple RTCP TimeSync / NTP)](#12-timing-synchronization-apple-rtcp-timesync--ntp)
+13. [Wire Test Vectors](#13-wire-test-vectors)
 
 ---
 
-## 1. End-to-End Connection Lifecycle
+## 1. Target Hardware & Performance Optimization Profile
+
+`cprxd` MUST be architected and optimized from line 1 for the target automotive embedded silicon:
+
+| Subsystem | Target Hardware Specification | Mandatory `cprxd` Optimization & Design Rule |
+|---|---|---|
+| **CPU** | Dual-core ARMv7-A Cortex-A9 (i.MX6D / i.MX6Q, `-C target-feature=+neon`, VFPv3-D16, **NO AES-NI / NO ARMv8 crypto extensions**) | Use **ARMv7 NEON-accelerated ChaCha20-Poly1305** (and NEON `vrev16q_u8` L16 byte-swap where applicable), in-place zero-allocation packet decryption on Screen and Audio hot loops, `opt-level = 3` on crypto/media hot paths, and strict 2-core thread discipline (minimal worker threads, event-driven I/O, **zero busy-spin loops**). |
+| **RAM & Bus** | 1 GiB DDR3 with shared AXI bus (contended concurrently by Vivante GC2000 3D GPU + CODA960 VPU + IPU2 camera capture) | Minimize DDR buffer copies: decrypt Screen/Audio frames **in-place** directly inside pre-allocated ring/socket write buffers. Target **`< 2 MB` stripped release binary** and **`< 6 MB` steady-state `VmRSS`**. |
+| **Wi-Fi / BT Radio** | TI WL1285Q / WL1837MOD 2.4 GHz-only 1×1 combo Wi-Fi + BT (`beacon_int=40`, `uapsd=0`, AP EDCA `BE CWmax=63`, `VO/VI AIFS=1`) | Set `IP_TOS` / `IPV6_TCLASS = 0xC0` (**WMM `AC_VO`**) on Reverse Event / HID TCP sockets, apply one-shot `TCP_QUICKACK` on Event & Screen sockets, **do NOT clamp Screen TCP `SO_RCVBUF`** (let Linux TCP DRS scale naturally), and bound uplink Siri/call mic UDP `SO_SNDBUF = 32 KiB` (`64 KiB` kernel effective, `AC_BE = 0x00`). Disconnect Bluetooth ACL after Wi-Fi CarPlay is online (`disableBluetooth`). |
+| **Video Hardware** | Chips&Media CODA960 VPU via `/run/greenlight/vpu-stream.sock` (`800×480 @ 60 fps`, Annex-B H.264) | **Zero software H.264 decoding inside `cprxd`!** Perform fast in-place AVCC→Annex-B start-code rewriting, prepend cached `SPS+PPS` on keyframes/reconnects, and write `[u32_le len][Annex-B]` straight to `/run/greenlight/vpu-stream.sock` (`SO_SNDBUF = 1 MiB`). |
+| **Display & Input** | `800×480 @ 60 Hz` (`156×93 mm`) panel + `50 Hz` LVDS UART1 capacitive touch + rotary Commander knob | Run the fixed-point **50→60 Hz PWL-EMA touch resampler** + wait-free ARMv7 32-bit seqlock Video-Frame PLL, coalesce rotary knob wheel detents ahead of button/tilt edges, and keep Screen TCP hot in the background (`GL_OEM_RETURN_TAKE_SCREEN=0`) for `< 16 ms` Home↔CarPlay return transitions. |
+| **Audio Hardware** | TI TLV320AIC3106 I2S via ALSA (`hw:0,0`, `48 kHz` / `44.1 kHz` stereo) → Bose / non-Bose TAU amplifier | Shared real-time `48 kHz` `S16_LE` stereo ALSA mixer; **100% GPL-3.0 compatible codecs** (`L16 PCM` + BSD-3-Clause `Opus` + pure-Rust MPL-2.0 `AAC-LC` — **NEVER link GPL-incompatible `fdk-aac`**); apply 20 ms smooth Bose L/R channel split **ONLY** when a live spoken navigation (`is_alt`) stream is active. |
+| **MFi Auth HW** | Apple MFi 2.0C coprocessor on `/dev/i2c-2 @ 0x10` (`100 kHz` I2C bus, `GPIO1_IO16` wake) | Read and cache the ~900 B X.509 device certificate **once at daemon startup** (saves ~150 ms of 100 kHz I2C traffic on every Bluetooth/Wi-Fi session!). |
+| **ABI & Toolchain** | `armv7-unknown-linux-gnueabihf`, max symbol version **`GLIBC_2.34`** | Minimal `DT_NEEDED` (`libdbus-1.so.3` if using libdbus or pure-Rust D-Bus, `libasound.so.2`, `libgcc_s.so.1`, `libm.so.6`, `libc.so.6`) and **ZERO `libatomic` 64-bit helper symbols** (`__atomic_*_8`). |
+
+---
+
+## 2. End-to-End Connection Lifecycle
 
 A Wireless CarPlay session progresses through five ordered phases:
 
@@ -83,9 +101,9 @@ Phase 5: Active Session & Clean Teardown
 
 ---
 
-## 2. Hardware MFi 2.0C Coprocessor (`/dev/i2c-2 @ 0x10`)
+## 3. Hardware MFi 2.0C Coprocessor (`/dev/i2c-2 @ 0x10`)
 
-### 2.1 Bus, Address & Reset GPIO
+### 3.1 Bus, Address & Reset GPIO
 
 | Parameter | Value | Notes |
 |---|---|---|
@@ -94,7 +112,7 @@ Phase 5: Active Session & Clean Teardown
 | Reset / Wake GPIO | `GPIO1_IO16` (Linux GPIO `16`) | Export `/sys/class/gpio/gpio16`, direction `out` |
 | Wake Sequence | Drive `0` for `30 ms`, then `1` for `35 ms` | Holds CP 2.0C awake for session; keep `1` while active, optionally `0` on shutdown |
 
-### 2.2 Register Map (`0x00..0x3A`)
+### 3.2 Register Map (`0x00..0x3A`)
 
 Multi-byte integers are **big-endian**.
 
@@ -114,7 +132,7 @@ Multi-byte integers are **big-endian**.
 | `0x30` | `CERT_DATA_LEN` | 2 | R | 16-bit BE total byte length of the DER X.509 accessory certificate (valid range `64..=1280`, typically ~`900..1000` bytes) |
 | `0x31..0x3A` | `CERT_DATA_PAGES` | 128/page | R | Up to 10 consecutive 128-byte pages (`0x31` = bytes `0..127`, `0x32` = `128..255`, ..., up to `CERT_DATA_LEN`) |
 
-### 2.3 Transaction Framing, NACK Retry & Caching Rules
+### 3.3 Transaction Framing, NACK Retry & Caching Rules
 
 1. **Separate STOP-START transactions (CRITICAL on i.MX6 `i2c-imx`):**
    - Do **NOT** use combined repeated-START (`nmsgs=2`) `I2C_RDWR` calls. CP 2.0C sleeps between I2C transactions and NACKs the first address phase while waking.
@@ -137,7 +155,7 @@ Multi-byte integers are **big-endian**.
 
 ---
 
-## 3. 802.11 Wireless AP Vendor Information Element
+## 4. 802.11 Wireless AP Vendor Information Element
 
 Although `hostapd` manages the 2.4 GHz AP outside `cprxd`, Wireless CarPlay iOS discovery (`wifid`) requires the AP's Beacon and Association Response frames to contain Apple's `0xDD` Vendor-Specific Information Element under OUI `00:A0:40`. Receivers generating or validating `hostapd.conf` MUST verify this exact TLV format:
 
@@ -164,9 +182,9 @@ Offset  Size  Value / Format
 
 ---
 
-## 4. Bluetooth (BlueZ D-Bus) & iAP2 Bootstrap + Control Session
+## 5. Bluetooth (BlueZ D-Bus) & iAP2 Bootstrap + Control Session
 
-### 4.1 BlueZ D-Bus Profile, SDP Record & EIR Constants
+### 5.1 BlueZ D-Bus Profile, SDP Record & EIR Constants
 
 | Constant | Value | Purpose |
 |---|---|---|
@@ -189,11 +207,11 @@ Offset  Size  Value / Format
 - On startup (and after disconnect), if `GL_BT_CACHE` holds a bonded BlueZ peer (verify `/var/lib/bluetooth/<adapter>/<peer>/info` contains `[LinkKey]`), initiate BlueZ `Device1.Connect()` / `ConnectProfile(IAP_CLIENT_UUID)` with bounded exponential backoff (`1 s -> 2 s -> 4 s`, capped at `5 s`), while always keeping the RFCOMM server listener open for incoming connections.
 - Once Wi-Fi CarPlay RTSP + Wi-Fi iAP2 is established, honor AirPlay `/command disableBluetooth` (disconnect BT ACL to free 2.4 GHz radio airtime on combo Wi-Fi/BT chips).
 
-### 4.2 iAP2 Link Layer Framing (`0xFF 0x5A`)
+### 5.2 iAP2 Link Layer Framing (`0xFF 0x5A`)
 
 Used identically on both **Bluetooth RFCOMM** (stream transport) and **Wi-Fi AirPlay `iAPSendMessage`** (message transport).
 
-#### 4.2.1 Detection Handshake
+#### 5.2.1 Detection Handshake
 
 Immediately upon RFCOMM connection (or Wi-Fi iAP2 init), the accessory sends the 6-byte iAP2 detection sequence:
 
@@ -204,7 +222,7 @@ RX (iPhone -> Accessory): FF 55 02 00 EE 10   (iAP2 confirmed)
 
 *(If the peer replies `FF 55 02 00 EE 10`, proceed immediately to `SYN`.)*
 
-#### 4.2.2 Link Packet Header (9 bytes, Big-Endian)
+#### 5.2.2 Link Packet Header (9 bytes, Big-Endian)
 
 ```text
 Byte  Field           Type    Description
@@ -234,7 +252,7 @@ checksum(bytes) = (-(sum(bytes) mod 256)) mod 256
 Verification: (sum(bytes_including_checksum) mod 256) == 0
 ```
 
-#### 4.2.3 Link Synchronization Payload (LSP, carried in `SYN` and `SYN|ACK`)
+#### 5.2.3 Link Synchronization Payload (LSP, carried in `SYN` and `SYN|ACK`)
 
 Minimum 10 bytes + `3 * N` session descriptor bytes (Big-Endian):
 
@@ -262,7 +280,7 @@ Minimum 10 bytes + `3 * N` session descriptor bytes (Big-Endian):
 - Retransmit unacknowledged packets after `RetransmissionTimeoutMs`; abort/reset link (`RST`, `ctrl=0x10`) after `MaxRetransmissions`.
 - If `EAK` (`ctrl=0x60`) is received, its payload is a list of out-of-order received `u8` sequence numbers; retransmit missing sequence numbers between `AckNumber + 1` and max EAK entry.
 
-### 4.3 iAP2 Control Session Messages (`0x40 0x40`)
+### 5.3 iAP2 Control Session Messages (`0x40 0x40`)
 
 Every Control Session packet payload begins with a 6-byte Big-Endian header followed by zero or more TLV parameters:
 
@@ -282,7 +300,7 @@ Control Session Parameter TLV (repeated until MessageLength):
           - Empty/boolean-flag presence params: `ParamLength = 4` (zero value bytes)
 ```
 
-#### 4.3.1 Required Message IDs & Exact Flow
+#### 5.3.1 Required Message IDs & Exact Flow
 
 | Msg ID | Name | Direction | Purpose & Key Parameter IDs |
 |---:|---|---|---|
@@ -293,10 +311,10 @@ Control Session Parameter TLV (repeated until MessageLength):
 | `0xAA04` | `AuthenticationFailed` | iOS → Acc | Fatal auth failure; tear down link |
 | `0xAA05` | `AuthenticationSucceeded` | iOS → Acc | Auth passed; await `StartIdentification` |
 | `0x1D00` | `StartIdentification` | iOS → Acc | Requests accessory `IdentificationInformation` |
-| `0x1D01` | `IdentificationInformation` | Acc → iOS | Complete accessory & Wireless CarPlay capability declaration (see §4.3.2) |
+| `0x1D01` | `IdentificationInformation` | Acc → iOS | Complete accessory & Wireless CarPlay capability declaration (see §5.3.2) |
 | `0x1D02` | `IdentificationAccepted` | iOS → Acc | Identification accepted; iOS proceeds to Wi-Fi credential request / subscriptions |
 | `0x5702` | `RequestAccessoryWiFiConfigurationInformation` | iOS → Acc | Requests head unit's Wi-Fi AP credentials (sent over BT iAP2!) |
-| `0x5703` | `AccessoryWiFiConfigurationInformation` | Acc → iOS | Wi-Fi AP credentials (see §4.3.3) |
+| `0x5703` | `AccessoryWiFiConfigurationInformation` | Acc → iOS | Wi-Fi AP credentials (see §5.3.3) |
 | `0x4E03` | `StartBluetoothConnectionUpdates` | Acc → iOS | Subscribe to BT transport availability / CarPlay handoff status |
 | `0x4E04` | `BluetoothConnectionUpdate` | iOS → Acc | BT transport status update |
 | `0xFFFA` | `StartLocationInformation` | iOS → Acc | iPhone subscribes to NMEA sentences (Param `0x0001`=GGA, `0x0002`=RMC, `0x0003`=GSV, `0x0007`=HDT; optional min-interval ms `32769..32775`) |
@@ -310,7 +328,7 @@ Control Session Parameter TLV (repeated until MessageLength):
 | `0x4155` | `CallStateUpdate` | iOS → Acc | Param `0x0000`=remoteID, `0x0001`=displayName, `0x0002`=status (`u8`: 0=Disconnected, 1=Sending/Dialing, 2=Ringing/Incoming, 3=Connecting, 4=Active, 5=Held, 6=Disconnecting), `0x0003`=direction (`0`=Incoming, `1`=Outgoing), `0x0004`=callUUID |
 | `0x4156` | `StopCallStateUpdates` | Acc → iOS | Unsubscribe call state updates |
 
-#### 4.3.2 `IdentificationInformation` (`0x1D01`) Parameters for Wireless CarPlay
+#### 5.3.2 `IdentificationInformation` (`0x1D01`) Parameters for Wireless CarPlay
 
 | Param ID | Name | Type | Exact Value for Wireless CarPlay Head Unit |
 |---:|---|---|---|
@@ -333,7 +351,7 @@ Control Session Parameter TLV (repeated until MessageLength):
 
 > **Critical Wireless Bootstrap Rule:** On the initial **Bluetooth RFCOMM** iAP2 session, advertising `WirelessCarPlayTransportComponent` (`0x001B` with sub-param `0x0003` `SupportsCarPlay`) + `0x5702`/`0x5703` in `MessagesReceivedFromDevice`/`MessagesSentByAccessory` is what triggers iOS to immediately send `RequestAccessoryWiFiConfigurationInformation` (`0x5702`) right after `IdentificationAccepted` (`0x1D02`)! Do NOT subscribe to NowPlaying/RouteGuidance/CallState on the temporary Bluetooth bootstrap session — wait for the post-RTSP Wi-Fi iAP2 session (`iAPSendMessage`).
 
-#### 4.3.3 `AccessoryWiFiConfigurationInformation` (`0x5703`) Parameters
+#### 5.3.3 `AccessoryWiFiConfigurationInformation` (`0x5703`) Parameters
 
 | Param ID | Name | Type | Exact Value |
 |---:|---|---|---|
@@ -345,11 +363,11 @@ Control Session Parameter TLV (repeated until MessageLength):
 
 ---
 
-## 5. mDNS / DNS-SD Service Discovery (RFC 6762 / RFC 6763)
+## 6. mDNS / DNS-SD Service Discovery (RFC 6762 / RFC 6763)
 
 Bind UDP port `5353` on multicast `224.0.0.251` (IPv4) and `ff02::fb` (IPv6) bound specifically to `GL_IFACE` (`wlan0`). Wait for `wlan0` to hold a valid IPv4 address AND a non-tentative IPv6 link-local `fe80::/64` address (`IFA_F_TENTATIVE` cleared) before announcing.
 
-### 5.1 Published Service: `_airplay._tcp.local.`
+### 6.1 Published Service: `_airplay._tcp.local.`
 
 - **Instance Name:** `<AccessoryName>._airplay._tcp.local.`
 - **SRV Target:** `<Hostname>.local.`, Port `7000` (or bound RTSP port), priority `0`, weight `0`.
@@ -377,9 +395,9 @@ Bind UDP port `5353` on multicast `224.0.0.251` (IPv4) and `ff02::fb` (IPv6) bou
 | 9 | `1 << 9` | `AUDIO` | Yes |
 | 11 | `1 << 11` | `REDUNDANT_AUDIO` | Optional |
 | 15..17 | `0x7 << 15` | `AUDIO_METADATA_{ARTWORK,PROGRESS,TEXT}` | Yes |
-| 18 | `1 << 18` | `AUDIO_PCM` | Yes |
-| 20 | `1 << 20` | `AUDIO_AAC_LC` | Yes (mandatory for `MainHighAudio` 102!) |
-| 21 | `1 << 21` | `AUDIO_AAC_ELD` | Yes (mandatory for `AltAudio` 101 / Siri!) |
+| 18 | `1 << 18` | `AUDIO_PCM` | Yes (mandatory for L16 PCM bring-up & fallback) |
+| 20 | `1 << 20` | `AUDIO_AAC_LC` | Yes (recommended for efficient `MainHighAudio` 102 media via MPL-2.0 `symphonia`) |
+| 21 | `1 << 21` | `AUDIO_AAC_ELD` | **Optional — DO NOT set unless a GPL-compatible AAC-ELD codec exists** (use **Opus** + **L16 PCM** instead; NEVER link `fdk-aac`!) |
 | 26 | `1 << 26` | `AUDIO_AES_128_MFI_SAP_V1` | Optional (legacy `/auth-setup` fallback) |
 | 27 | `1 << 27` | `PAIRING` | Yes |
 | 29 | `1 << 29` | `UNIFIED_METADATA` | Yes |
@@ -393,7 +411,7 @@ Bind UDP port `5353` on multicast `224.0.0.251` (IPv4) and `ff02::fb` (IPv6) bou
 
 *(Do **NOT** set bit 42 `SUPPORTS_SCREEN_MULTI_CODEC`/HEVC on i.MX6 CODA960 — hardware VPU supports H.264 only.)*
 
-### 5.2 Secondary Service: `_carplay-ctrl._tcp.local.` (Browsed by Receiver)
+### 6.2 Secondary Service: `_carplay-ctrl._tcp.local.` (Browsed by Receiver)
 
 When an iPhone joins the head unit's Wi-Fi AP, iOS advertises `_carplay-ctrl._tcp.local.` with TXT keys:
 - `id` = Phone's Bluetooth MAC address (`AA:BB:CC:DD:EE:FF`)
@@ -407,11 +425,11 @@ The receiver MAY actively browse `_carplay-ctrl._tcp.local.` on `wlan0` and, upo
 
 ---
 
-## 6. HAP Pairing, Session Verification, Stream Encryption & Key Storage
+## 7. HAP Pairing, Session Verification, Stream Encryption & Key Storage
 
 All HAP pairing endpoints use **RTSP `POST`** with `Content-Type: application/octet-stream` carrying **TLV8** payloads per the Apple Public HomeKit Accessory Protocol (Non-Commercial Specification, Chapter 4 & 12).
 
-### 6.1 TLV8 Wire Encoding & Tag Table
+### 7.1 TLV8 Wire Encoding & Tag Table
 
 Each TLV item is `[Type: u8][Length: u8][Value: Length bytes]`. Values longer than `255` bytes (such as 384-byte SRP public keys or encrypted sub-TLVs) are **fragmented across consecutive TLV items with the identical `Type` byte** (each chunk `<= 255` bytes); decoders MUST concatenate contiguous same-type items.
 
@@ -434,7 +452,7 @@ Each TLV item is `[Type: u8][Length: u8][Value: Length bytes]`. Values longer th
 **ChaCha20-Poly1305 Nonce Rule (IETF RFC 8439, 12 bytes):**
 - All HAP 8-byte ASCII labels (`"PS-Msg05"`, `"PS-Msg06"`, `"PV-Msg02"`, `"PV-Msg03"`) and all 64-bit little-endian stream counters are formatted as **`[0x00, 0x00, 0x00, 0x00] || 8_byte_nonce`**.
 
-### 6.2 `POST /pair-setup` (M1..M6 — First-Time Pairing)
+### 7.2 `POST /pair-setup` (M1..M6 — First-Time Pairing)
 
 CarPlay uses **SRP-6a** with the **RFC 5054 3072-bit prime group (`N` = 384 bytes, `g = 5`)**, hash **`SHA-512`**, username **`I = "Pair-Setup"`**, and the fixed CarPlay setup code **`P = "3939"`**:
 - `k = SHA-512(N || pad_384(g))`
@@ -458,7 +476,7 @@ CarPlay uses **SRP-6a** with the **RFC 5054 3072-bit prime group (`N` = 384 byte
 | **M5** | iOS → Acc | `State=5`, `EncryptedData` | Derive `enc_key = HKDF-SHA-512(ikm=K, salt="Pair-Setup-Encrypt-Salt", info="Pair-Setup-Encrypt-Info", len=32)`. Decrypt with ChaCha20-Poly1305 (`nonce = 00000000 || "PS-Msg05"`, AAD empty). Parse sub-TLV: `Identifier` (`iOSDevicePairingID`), `PublicKey` (`iOSDeviceLTPK`, 32 B), `Signature` (64 B). Derive `iOSDeviceX = HKDF-SHA-512(ikm=K, salt="Pair-Setup-Controller-Sign-Salt", info="Pair-Setup-Controller-Sign-Info", len=32)`. Verify Ed25519 signature over `iOSDeviceX || iOSDevicePairingID || iOSDeviceLTPK`. Persist `(iOSDevicePairingID, iOSDeviceLTPK)` atomically to key file! |
 | **M6** | Acc → iOS | `State=6`, `EncryptedData` | Derive `AccessoryX = HKDF-SHA-512(ikm=K, salt="Pair-Setup-Accessory-Sign-Salt", info="Pair-Setup-Accessory-Sign-Info", len=32)`. Compute Ed25519 signature over `AccessoryX || AccessoryPairingID || AccessoryLTPK`. Encode sub-TLV `[Identifier(AccessoryPairingID), PublicKey(AccessoryLTPK), Signature]`. Encrypt with `enc_key` (`nonce = 00000000 || "PS-Msg06"`, AAD empty) and append 16-byte Poly1305 tag. |
 
-### 6.3 `POST /pair-verify` (M1..M4 — Session Key Establishment)
+### 7.3 `POST /pair-verify` (M1..M4 — Session Key Establishment)
 
 Executed on **every** CarPlay session to establish the 32-byte X25519 `shared_secret`:
 
@@ -467,7 +485,7 @@ Executed on **every** CarPlay session to establish the 32-byte X25519 `shared_se
 | **M1** | iOS → Acc | `State=1`, `PublicKey` (`A_pub`, 32 B X25519) | Accessory generates ephemeral X25519 keypair `(B_priv, B_pub)`. Computes `shared_secret = X25519(B_priv, A_pub)` (32 B; reject all-zero). |
 | **M2** | Acc → iOS | `State=2`, `PublicKey` (`B_pub`, 32 B), `EncryptedData` | Compute `AccessoryInfo = B_pub || AccessoryPairingID || A_pub`. Sign with accessory Ed25519 secret key -> `AccessorySig` (64 B). Encode sub-TLV `[Identifier(AccessoryPairingID), Signature(AccessorySig)]`. Derive `session_key = HKDF-SHA-512(ikm=shared_secret, salt="Pair-Verify-Encrypt-Salt", info="Pair-Verify-Encrypt-Info", len=32)`. Encrypt sub-TLV with ChaCha20-Poly1305 (`nonce = 00000000 || "PV-Msg02"`, AAD empty) + 16 B tag. |
 | **M3** | iOS → Acc | `State=3`, `EncryptedData` | Decrypt `EncryptedData` with `session_key` (`nonce = 00000000 || "PV-Msg03"`, AAD empty). Extract `Identifier` (`iOSDevicePairingID`) & `Signature`. Look up `iOSDeviceLTPK` in key store (if missing -> return `State=4, Error=0x02 Authentication`). Verify Ed25519 signature over `A_pub || iOSDevicePairingID || B_pub`. |
-| **M4** | Acc → iOS | `State=4` | Send `200 OK` **in plaintext**, then IMMEDIATELY switch the RTSP TCP socket to HAP encrypted stream framing (§6.4) using `Control` keys derived from `shared_secret`! |
+| **M4** | Acc → iOS | `State=4` | Send `200 OK` **in plaintext**, then IMMEDIATELY switch the RTSP TCP socket to HAP encrypted stream framing (§7.4) using `Control` keys derived from `shared_secret`! |
 
 #### Legacy Optional `POST /auth-setup` (MFi-SAP v1)
 
@@ -478,7 +496,7 @@ If an older controller sends `POST /auth-setup` with a 33-byte body `[version: u
 4. Sign digest via hardware MFi 2.0C (`sign_challenge`), then XOR-encrypt the signature bytes with `AES-128-CTR(key, iv)`.
 5. Reply `200 OK` with `[server_pub: 32 B][cert_len: u32 BE][cert][enc_sig_len: u32 BE][enc_sig]`.
 
-### 6.4 Encrypted Session Framing & HKDF Key Derivations
+### 7.4 Encrypted Session Framing & HKDF Key Derivations
 
 After `POST /pair-verify` M4 completes, **Control RTSP TCP**, **Reverse Event TCP**, **Screen TCP**, and **RTP Audio UDP** derive 32-byte ChaCha20-Poly1305 keys via **HKDF-SHA-512** from the 32-byte Pair-Verify `shared_secret`:
 
@@ -504,9 +522,9 @@ After `POST /pair-verify` M4 completes, **Control RTSP TCP**, **Reverse Event TC
 
 *(Legacy AES-128-CTR fallback for non-HAP streams, only when `et` / `ekey` / `eiv` are used without Pair-Verify: `key = SHA-512("AirPlayStreamKey" || decimal(streamConnectionID) || session_key)[0..16]`, `iv = SHA-512("AirPlayStreamIV" || decimal(streamConnectionID) || session_key)[0..16]`.)*
 
-### 6.5 Persistent Pairing Key-File Format (JSON, `0600`)
+### 7.5 Persistent Pairing Key-File Formats (JSON & Drop-In 151-Byte Binary `homekit.bin`, `0600`)
 
-To support zero-tap reconnects AND straightforward key import/export for bench testing, `cprxd` persists its HAP identity and paired controllers as a clean UTF-8 **JSON** file (path from `GL_HOMEKIT`, default `/var/lib/greenlight/carplay/homekit.json`, permissions `0600`):
+`cprxd` supports BOTH a clean UTF-8 **JSON** key file AND the drop-in **151-byte binary `homekit.bin`** format (specified byte-for-byte in `GREENLIGHT_IPC_ABI.md §7.3`) auto-detected by first byte (`'{'` = JSON, `0x53` = binary `homekit.bin`), ensuring zero-re-pair drop-in compatibility with existing car vaults and bench test rigs. Default JSON schema (`0600`):
 
 ```json
 {
@@ -534,9 +552,9 @@ To support zero-tap reconnects AND straightforward key import/export for bench t
 
 ---
 
-## 7. AirPlay CarPlay RTSP Control Channel & Reverse Event Channel
+## 8. AirPlay CarPlay RTSP Control Channel & Reverse Event Channel
 
-### 7.1 RTSP Framing & Endpoints (TCP Port `7000`)
+### 8.1 RTSP Framing & Endpoints (TCP Port `7000`)
 
 Standard RTSP/1.0 framing (`\r\n`-delimited headers, `CSeq` echoed identically in responses, `Content-Length`, binary plist `Content-Type: application/x-apple-binary-plist` or `application/octet-stream` for HAP TLV8).
 
@@ -546,15 +564,15 @@ Standard RTSP/1.0 framing (`\r\n`-delimited headers, `CSeq` echoed identically i
 | `POST /pair-verify` | Plaintext (switches after M4!) | HAP TLV8 (M1/M3) | HAP TLV8 (M2/M4) |
 | `POST /auth-setup` | Plaintext (optional legacy) | 33 B MFi-SAP v1 | MFi-SAP v1 response |
 | `OPTIONS *` | Either | Empty | `Public: ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, OPTIONS, POST, GET, PUT, GET_PARAMETER, SET_PARAMETER` |
-| `GET /info` (or `POST /info`) | Encrypted | Optional qualifier bplist | Full Receiver Capability Binary Plist (§7.2) |
-| `SETUP rtsp://...` | Encrypted | Initial Setup or Stream Setup bplist (§7.3) | `eventPort`, `timingPort`, or `streams[]` response bplist |
+| `GET /info` (or `POST /info`) | Encrypted | Optional qualifier bplist | Full Receiver Capability Binary Plist (§8.2) |
+| `SETUP rtsp://...` | Encrypted | Initial Setup or Stream Setup bplist (§8.3) | `eventPort`, `timingPort`, or `streams[]` response bplist |
 | `RECORD rtsp://...` | Encrypted | Empty | `200 OK` — session becomes live |
 | `FLUSH rtsp://...` | Encrypted | Empty (headers `RTP-Info`) | `200 OK` — flush audio jitter ring |
 | `TEARDOWN rtsp://...` | Encrypted | Optional `streams[]` bplist (per-stream or full session if empty) | `200 OK` — tear down specified stream(s) or entire session |
 | `POST /feedback` | Encrypted | Optional stats bplist | `200 OK` + optional empty bplist (resets keepalive watchdog) |
-| `POST /command` | Encrypted | `{ "type": "<cmd>", "params": { ... } }` bplist (§7.4) | `{ "status": 0, ... }` bplist |
+| `POST /command` | Encrypted | `{ "type": "<cmd>", "params": { ... } }` bplist (§8.4) | `{ "status": 0, ... }` bplist |
 
-### 7.2 `GET /info` Binary Plist Specification
+### 8.2 `GET /info` Binary Plist Specification
 
 Exact top-level binary plist keys returned by `cprxd` for the `800×480 @ 60 Hz` (`156×93 mm`) automotive head unit:
 
@@ -600,41 +618,60 @@ Exact top-level binary plist keys returned by `cprxd` for the `800×480 @ 60 Hz`
   ],
   "audioFormats": [ ... ],                       // See table below
   "audioLatencies": [ ... ],                     // See table below
-  "hidDevices": [ ... ],                         // 5 USB HID descriptors (see §8)
-  "modes": { ... }                               // Initial resource/appState mode table (see §7.5)
+  "hidDevices": [ ... ],                         // 5 USB HID descriptors (see §9)
+  "modes": { ... }                               // Initial resource/appState mode table (see §8.5)
 }
 ```
 
-#### `audioFormats` Array Entries (CRITICAL for Wireless CarPlay Audio!)
+#### `audioFormats` Array Entries & GPL-3.0 Codec Matrix (CRITICAL — ZERO `fdk-aac`!)
 
-Every entry is a dictionary `{ "type": <StreamType u8>, "audioInputFormats": <u64>, "audioOutputFormats": <u64> }`:
+**GPL-3.0 License Constraint:** Fraunhofer **`fdk-aac` is GPL-3.0 incompatible** and MUST NOT be linked into `cprxd`. Fortunately, **iOS Wireless CarPlay (`iOS 15.8.8` through `iOS 26`) works natively and completely cleanly WITHOUT `fdk-aac` or `AAC-ELD`** using a 100% GPL-3.0-compatible codec stack:
 
-| Stream `type` | Stream Name | `audioOutputFormats` (iPhone → Head Unit) | `audioInputFormats` (Head Unit → iPhone) |
+1. **L16 PCM (Zero dependencies — instant Phase 1 bring-up):** Supported by iOS for `MainAudio` (`100`: `media`, `alert`, `default`, `telephony`, `speechRecognition`) and `AltAudio` (`101`), at `44.1/48 kHz` stereo and `16/24/48 kHz` mono. Ideal for immediate bring-up; costs `1.536 Mbps` for uncompressed `48 kHz` stereo media over 2.4 GHz Wi-Fi.
+2. **Opus (BSD-3-Clause `libopus` — 100% GPL-3.0 compatible):** Apple's **preferred** low-latency Wireless CarPlay voice/prompt codec on iOS 15–26 (`16 kHz`, `24 kHz`, `48 kHz` mono, bits `28..30`) for `AltAudio` (`101`), Siri `speechRecognition` duplex (downlink + uplink mic!), `telephony` duplex, and `alert` prompts at ~24–48 kbps with built-in packet-loss concealment (PLC). Eliminates `AAC-ELD` / `fdk-aac` completely!
+3. **AAC-LC (Pure-Rust MPL-2.0 `symphonia-codec-aac` — 100% GPL-3.0 compatible):** Advertised on `MainHighAudio` (`102`, `44.1 kHz` / `48 kHz` stereo, bits `22..23`) so iOS streams wireless music at ~128–256 kbps instead of `1.536 Mbps` uncompressed PCM, freeing >1.2 Mbps of 2.4 GHz Wi-Fi airtime for 60 fps H.264 video!
+
+Every entry in `audioFormats[]` is a dictionary `{ "type": <StreamType u8>, "audioType"?: "<str>", "audioInputFormats"?: <u64>, "audioOutputFormats": <u64> }`. Advertise **ONLY** codec bits compiled into `cprxd` (never advertise `AAC_ELD` bits if no GPL-compatible AAC-ELD codec is present!):
+
+| Stream `type` | Stream Name | Phase 1 Bring-Up (`L16 PCM` Only) | Recommended Full GPL-3.0 Production (`PCM + Opus + AAC-LC`) |
 |---:|---|---|---|
-| `100` | `MainAudio` | `PCM_48000_STEREO \| PCM_44100_STEREO \| PCM_24000_MONO \| PCM_16000_MONO \| AAC_LC_48000_STEREO \| AAC_LC_44100_STEREO \| AAC_ELD_48000_STEREO \| AAC_ELD_24000_MONO \| AAC_ELD_16000_MONO` | `PCM_24000_MONO \| PCM_16000_MONO \| AAC_ELD_24000_MONO \| AAC_ELD_16000_MONO` |
-| `101` | `AltAudio` | `PCM_48000_STEREO \| PCM_44100_STEREO \| PCM_24000_MONO \| PCM_16000_MONO \| AAC_ELD_48000_STEREO \| AAC_ELD_24000_MONO \| AAC_ELD_16000_MONO` | `0` |
-| `102` | `MainHighAudio` | `PCM_48000_STEREO \| PCM_44100_STEREO \| AAC_LC_48000_STEREO \| AAC_LC_44100_STEREO` | `0` |
+| `100` | `MainAudio` (output) | `PCM_48000_STEREO \| PCM_44100_STEREO \| PCM_24000_MONO \| PCM_16000_MONO` (`0x8850`) | `PCM_48000_STEREO \| PCM_44100_STEREO \| PCM_24000_MONO \| PCM_16000_MONO \| OPUS_48000_MONO \| OPUS_24000_MONO \| OPUS_16000_MONO \| AAC_LC_48000_STEREO \| AAC_LC_44100_STEREO` (`0x70C08850`) |
+| `100` | `MainAudio` (input mic) | `PCM_24000_MONO \| PCM_16000_MONO` (`0x50`) | `PCM_24000_MONO \| PCM_16000_MONO \| OPUS_24000_MONO \| OPUS_16000_MONO` (`0x30000050`) |
+| `101` | `AltAudio` (output) | `PCM_48000_STEREO \| PCM_44100_STEREO \| PCM_24000_MONO \| PCM_16000_MONO` (`0x8850`) | `PCM_48000_STEREO \| PCM_44100_STEREO \| PCM_24000_MONO \| PCM_16000_MONO \| OPUS_48000_MONO \| OPUS_24000_MONO \| OPUS_16000_MONO` (`0x70008850`) |
+| `102` | `MainHighAudio` (output) | *(omit entry if AAC-LC not yet wired; iOS falls back to `MainAudio 100` PCM)* | `PCM_48000_STEREO \| PCM_44100_STEREO \| AAC_LC_48000_STEREO \| AAC_LC_44100_STEREO` (`0x00C08800`) |
 
-**Exact `AudioFormat` Bit Indices (`1 << bit`):**
+**Complete `AudioFormat` Wire Bitmask Reference (`1 << bit`):**
 
-| Bit | Format | Bit | Format |
-|---:|---|---:|---|
-| 2 | PCM 8000 Hz 16-bit Mono | 15 | PCM 48000 Hz 16-bit Stereo (`0x8000`) |
-| 4 | PCM 16000 Hz 16-bit Mono (`0x10`) | 22 | AAC-LC 44100 Hz Stereo (`0x400000`) |
-| 6 | PCM 24000 Hz 16-bit Mono (`0x40`) | 23 | AAC-LC 48000 Hz Stereo (`0x800000`) |
-| 10 | PCM 44100 Hz 16-bit Mono | 24 | AAC-ELD 44100 Hz Stereo (`0x1000000`) |
-| 11 | PCM 44100 Hz 16-bit Stereo (`0x800`) | 25 | AAC-ELD 48000 Hz Stereo (`0x2000000`) |
-| 14 | PCM 48000 Hz 16-bit Mono | 26 | AAC-ELD 16000 Hz Mono (`0x4000000`) |
-| | | 27 | AAC-ELD 24000 Hz Mono (`0x8000000`) |
+| Bit | Hex Value | Codec & Rate | GPL-3.0 Status in `cprxd` |
+|---:|---|---|---|
+| 2 | `0x0000_0004` | L16 PCM 8000 Hz 16-bit BE Mono | Supported (native) |
+| 4 | `0x0000_0010` | L16 PCM 16000 Hz 16-bit BE Mono | Supported (native) |
+| 6 | `0x0000_0040` | L16 PCM 24000 Hz 16-bit BE Mono | Supported (native) |
+| 8 | `0x0000_0100` | L16 PCM 32000 Hz 16-bit BE Mono | Supported (native) |
+| 10 | `0x0000_0400` | L16 PCM 44100 Hz 16-bit BE Mono | Supported (native) |
+| 11 | `0x0000_0800` | L16 PCM 44100 Hz 16-bit BE Stereo | Supported (native) |
+| 14 | `0x0000_4000` | L16 PCM 48000 Hz 16-bit BE Mono | Supported (native) |
+| 15 | `0x0000_8000` | L16 PCM 48000 Hz 16-bit BE Stereo | Supported (native) |
+| 22 | `0x0040_0000` | AAC-LC 44100 Hz Stereo | Supported (MPL-2.0 `symphonia-codec-aac`) |
+| 23 | `0x0080_0000` | AAC-LC 48000 Hz Stereo | Supported (MPL-2.0 `symphonia-codec-aac`) |
+| 24 | `0x0100_0000` | AAC-ELD 44100 Hz Stereo | Reference only (**DO NOT link `fdk-aac`**) |
+| 25 | `0x0200_0000` | AAC-ELD 48000 Hz Stereo | Reference only (**DO NOT link `fdk-aac`**) |
+| 26 | `0x0400_0000` | AAC-ELD 16000 Hz Mono | Reference only (**DO NOT link `fdk-aac`**) |
+| 27 | `0x0800_0000` | AAC-ELD 24000 Hz Mono | Reference only (**DO NOT link `fdk-aac`**) |
+| 28 | `0x1000_0000` | **Opus 16000 Hz Mono** | **Supported (BSD-3-Clause `libopus`)** |
+| 29 | `0x2000_0000` | **Opus 24000 Hz Mono** | **Supported (BSD-3-Clause `libopus`)** |
+| 30 | `0x4000_0000` | **Opus 48000 Hz Mono** | **Supported (BSD-3-Clause `libopus`)** |
+| 31 | `0x8000_0000` | AAC-ELD 44100 Hz Mono | Reference only (**DO NOT link `fdk-aac`**) |
+| 32 | `0x1_0000_0000` | AAC-ELD 48000 Hz Mono | Reference only (**DO NOT link `fdk-aac`**) |
 
-> **Wireless CarPlay Requirement:** iOS **requires** `MainHighAudio` (`102`) with `AAC-LC` (bits 22/23) for wireless music playback AND `AltAudio` (`101`) + `MainAudio` (`100`) with `AAC-ELD` (bits 25/26/27) for spoken navigation prompts and Siri/telephony duplex audio. Omitting `MainHighAudio` (102) or `AltAudio` (101) causes silent media or unroutable navigation prompts.
+*(Note: Ensure every `audioLatencies` entry references a `stream_type` present in `audioFormats[]` — prune any `type 102` latency entry whenever `type 102` is omitted from `audioFormats[]`!)*
 
 #### `audioLatencies` Array Entries
 
 Each entry is `{ "type": <u8>, "audioType": "<string>", "inputLatencyMicros": <u64>, "outputLatencyMicros": <u64> }`:
 - Advertise entries for `(100, "default")`, `(100, "media")`, `(100, "alert")`, `(100, "telephony")`, `(100, "speechRecognition")`, `(101, "default")`, `(102, "media")` with `outputLatencyMicros = 50000` (50 ms) and `inputLatencyMicros = 25000` (25 ms for `telephony`/`speechRecognition`, `0` otherwise).
 
-### 7.3 `SETUP` Requests & Responses
+### 8.3 `SETUP` Requests & Responses
 
 1. **Initial Session `SETUP`:**
    - Request keys: `deviceID`, `macAddress`, `model`, `name`, `osBuildVersion`, `sessionUUID`, `sourceVersion`, `timingPort` (`u16`), `keepAliveLowPower` (`bool`), `features` (`[String]`).
@@ -647,7 +684,7 @@ Each entry is `{ "type": <u8>, "audioType": "<string>", "inputLatencyMicros": <u
    - Bind UDP RTP data socket (and optional control socket). For duplex input (`input == true`), record iPhone's `dataPort` to transmit uplink mic RTP packets, set `SO_SNDBUF = 32768` (`GL_MIC_TX_SNDBUF`), and set `IP_TOS`/`IPV6_TCLASS = 0x00` (**WMM `AC_BE`**, strictly below Screen `AC_VI` and Events `AC_VO` so uplink mic traffic never starves video or touch!).
    - Response: `{ "streams": [{ "type": <type>, "dataPort": <u16>, "streamConnectionID": <i64> }] }`.
 
-### 7.4 `POST /command` Wire Schema (Bidirectional)
+### 8.4 `POST /command` Wire Schema (Bidirectional)
 
 Both RTSP Control (`iPhone -> Accessory`) and Reverse Events (`Accessory -> iPhone`) send `POST /command` with binary plist body:
 ```text
@@ -657,14 +694,14 @@ and expect `200 OK` with binary plist `{ "status": 0 }` (or `{ "status": 0, "par
 
 | `"type"` | Direction | `"params"` Keys | Semantics |
 |---|---|---|---|
-| `changeModes` | Both | `appStates[]`, `resources[]`, `reasonStr`, `initialPermanentEntity[]` | Request resource/app-state mode transfer (§7.5) |
-| `modesChanged` | Both | `appStates[]`, `resources[]` | Authoritative current mode snapshot (§7.5) |
+| `changeModes` | Both | `appStates[]`, `resources[]`, `reasonStr`, `initialPermanentEntity[]` | Request resource/app-state mode transfer (§8.5) |
+| `modesChanged` | Both | `appStates[]`, `resources[]` | Authoritative current mode snapshot (§8.5) |
 | `requestUI` | Both | `url` (`Option<String>`: `""`, `"maps:"`, `"nowplaying:"`, `"mobilephone:"`, `"sms:"`) | Acc → iOS: launch CarPlay app/surface. **iOS → Acc**: driver tapped the OEM Return Icon inside CarPlay! |
 | `setNightMode` | Acc → iOS | `nightMode` (`bool`) | Switch CarPlay light/dark appearance |
 | `setLimitedUI` | Acc → iOS | `limitedUI` (`bool`) | Toggle driving keyboard/list restrictions |
-| `hidSendReport` | Acc → iOS | `uuid` (`String`), `hidReport` (`Data`), `timestamp` (`Option<u64>` NTP) | Transmit raw USB HID input report (§8) |
+| `hidSendReport` | Acc → iOS | `uuid` (`String`), `hidReport` (`Data`), `timestamp` (`Option<u64>` NTP) | Transmit raw USB HID input report (§9) |
 | `hidSetInputMode` | iOS → Acc | `uuid` (`String`), `hidInputMode` (`u8`: `0`=Default, `1`=Character, `2`=Scrolling, `3`=ScrollingWithCharacters, `4`=DialPad) | Forwarded as `ContinuityEvent::HidSetInputMode` |
-| `duckAudio` | iOS → Acc | `durationMs` (`f64`), `volume` (`f64`, e.g. `0.2`) | Ramp media gain down to `volume` over `durationMs`; also signals Nav/Alert ducking (§10.2) |
+| `duckAudio` | iOS → Acc | `durationMs` (`f64`), `volume` (`f64`, e.g. `0.2`) | Ramp media gain down to `volume` over `durationMs`; also signals Nav/Alert ducking (§11.2) |
 | `unduckAudio` | iOS → Acc | `durationMs` (`f64`) | Ramp media gain back to `1.0` over `durationMs` |
 | `flushAudio` | iOS → Acc | *(empty)* | Flush buffered audio playback ring |
 | `forceKeyFrame` | Acc → iOS | `uuid` (`Option<String>`, display UUID) | Request immediate H.264 IDR frame |
@@ -672,7 +709,7 @@ and expect `200 OK` with binary plist `{ "status": 0 }` (or `{ "status": 0, "par
 | `disableBluetooth` | iOS → Acc | `deviceID` (`String`, iPhone BT MAC) | Disconnect Bluetooth ACL + emit `ContinuityEvent::DisableBluetooth` |
 | `iAPSendMessage` | Both | `data` (`Data`, raw iAP2 Link Packet `0xFF 0x5A ...`) | Tunnel in-session Wi-Fi iAP2 packets (Location, RouteGuidance, CallState) |
 
-### 7.5 CarPlay Modes Enum Values & Hot-Screen Return Icon Rule
+### 8.5 CarPlay Modes Enum Values & Hot-Screen Return Icon Rule
 
 | Enum | Numeric Wire Values |
 |---|---|
@@ -690,7 +727,7 @@ and expect `200 OK` with binary plist `{ "status": 0 }` (or `{ "status": 0, "par
   - When `GL_OEM_RETURN_TAKE_SCREEN == 0` (**default**): emit `ContinuityEvent::ModesChanged` with `screen_permanent_owner = Accessory` to `greenlightd` **WITHOUT** sending AirPlay `changeModes(Take MainScreen)` to iOS! Keeping iOS's Screen stream warm eliminates the ~5.6 s teardown/re-setup penalty on return to CarPlay (<16 ms instant switch).
   - When `GL_OEM_RETURN_TAKE_SCREEN == 1`: additionally send AirPlay `changeModes(Take MainScreen, UserInitiated)` to iOS.
 
-### 7.6 Reverse Event Channel Transport Rules (CRITICAL for 60 Hz Touch & Zero Stalls)
+### 8.6 Reverse Event Channel Transport Rules (CRITICAL for 60 Hz Touch & Zero Stalls)
 
 The Reverse Event Channel (iPhone connects to `eventPort`, upgraded to HAP ChaCha20-Poly1305 with `Events-Salt` keys) carries all Accessory → iPhone commands (`hidSendReport`, `changeModes`, `setNightMode`, `requestUI`, `forceKeyFrame`, `iAPSendMessage`).
 
@@ -706,7 +743,7 @@ The Reverse Event Channel (iPhone connects to `eventPort`, upgraded to HAP ChaCh
 
 ---
 
-## 8. USB HID Report Descriptors & Input Report Layouts
+## 9. USB HID Report Descriptors & Input Report Layouts
 
 Advertise **5 separate HID devices** inside `GET /info` → `hidDevices[]`, each with:
 ```text
@@ -721,7 +758,7 @@ Advertise **5 separate HID devices** inside `GET /info` → `hidDevices[]`, each
 ```
 All descriptors below are **100% byte-aligned, single-report USB HID 1.11 descriptors** (no Report ID prefix byte).
 
-### 8.1 Multi-Touch Screen (4-Contact Capacitive Digitizer, 24-Byte Input Report)
+### 9.1 Multi-Touch Screen (4-Contact Capacitive Digitizer, 24-Byte Input Report)
 
 - **UUID:** `9a2b3c4d-1111-4222-8333-000000000001` (`displayUUID` = main display UUID)
 - **Logical range:** `X: 0..=800` (`0x20, 0x03` LE), `Y: 0..=480` (`0xE0, 0x01` LE)
@@ -753,7 +790,7 @@ C0
 
 *(Single-touch fallback when `GL_HID_MT=0`: 5-byte report `[buttons: u8 (bit 0 = touch), X: u16 LE, Y: u16 LE]` using a 1-finger Digitizer descriptor.)*
 
-### 8.2 Rotary Commander Knob (4-Byte Input Report)
+### 9.2 Rotary Commander Knob (4-Byte Input Report)
 
 - **UUID:** `9a2b3c4d-1111-4222-8333-000000000002` (`displayUUID` = main display UUID)
 - Two selectable profiles (exact 72-byte byte-aligned USB HID 1.11 descriptor):
@@ -779,7 +816,7 @@ C0
   - `byte[2]`: `Y` nudge (`i8`: `-127/0/+127` in `MazdaFull`; `-1/0/+1` in `AppleSpecDial`)
   - `byte[3]`: `Wheel`/`Dial` relative detents (`i8`: `-127..=+127`; positive = clockwise / next item)
 
-### 8.3 Dedicated AC Home / Menu Consumer Control (1-Byte Input Report)
+### 9.3 Dedicated AC Home / Menu Consumer Control (1-Byte Input Report)
 
 - **UUID:** `9a2b3c4d-1111-4222-8333-000000000005`
 - **Verbatim Descriptor Hex (28 bytes):**
@@ -795,7 +832,7 @@ C0
 - **1-Byte Input Report Layout:** `bit 0` (`0x01`) = `AC Home` (`0x0223`), `bit 1` (`0x02`) = `Menu` (`0x0040`), `bits 2..7` = `0`. Release = `[0x00]`.
 - **Minimum Pulse Width:** Hold press report for **`>= 100 ms`** before sending release `[0x00]` so iOS `backboardd` never coalesces a press+release arriving in the same Wi-Fi ACK burst.
 
-### 8.4 Steering-Wheel Media Controls (Consumer Array, 1-Byte Input Report)
+### 9.4 Steering-Wheel Media Controls (Consumer Array, 1-Byte Input Report)
 
 - **UUID:** `9a2b3c4d-1111-4222-8333-000000000003`
 - **Verbatim Descriptor Hex (40 bytes):**
@@ -810,7 +847,7 @@ C0
 
 - **1-Byte Input Report Values (Array index):** `0x00` = None (Release), `0x01` = Play (`0x00B0`), `0x02` = Pause (`0x00B1`), `0x03` = Play/Pause (`0x00CD`), `0x04` = Scan Next Track (`0x00B5`), `0x05` = Scan Previous Track (`0x00B6`), `0x06` = AC Navigation Guidance (`0x029E`). Always follow press with `[0x00]` release after `50–100 ms`.
 
-### 8.5 Steering-Wheel Telephony Keypad (Telephony Array, 1-Byte Input Report)
+### 9.5 Steering-Wheel Telephony Keypad (Telephony Array, 1-Byte Input Report)
 
 - **UUID:** `9a2b3c4d-1111-4222-8333-000000000004`
 - **Verbatim Descriptor Hex (57 bytes):**
@@ -831,11 +868,11 @@ C0
 
 ---
 
-## 9. Screen Video TCP Stream (H.264 AVCC → Annex-B)
+## 10. Screen Video TCP Stream (H.264 AVCC → Annex-B)
 
 iPhone connects as TCP client to the receiver's `dataPort` returned by Screen `SETUP` (`type = 110`).
 
-### 9.1 128-Byte Binary Frame Header (Little-Endian)
+### 10.1 128-Byte Binary Frame Header (Little-Endian)
 
 Every Screen TCP message starts with an **unencrypted 128-byte header**:
 
@@ -848,15 +885,15 @@ Every Screen TCP message starts with an **unencrypted 128-byte header**:
 | `16..24` | 8 | `params[1]` | `2 × f32 LE` | For `opcode == 1` (`VideoConfig`): `(width, height)` in pixels as two IEEE-754 `f32 LE` |
 | `24..128` | 104 | `params[2..15]` | `[u64; 13]` | Additional/reserved 64-bit parameter slots |
 
-### 9.2 Stream Decryption (ChaCha20-Poly1305)
+### 10.2 Stream Decryption (ChaCha20-Poly1305)
 
 After Pair-Verify, **only `opcode == 0` (`VideoFrame`) payloads are encrypted** (headers and `opcode == 1` `VideoConfig` AVCC records are transmitted in plaintext!).
-- **Key:** `DataStream-Output-Encryption-Key` derived with salt `"DataStream-Salt<streamConnectionID>"` (§6.4).
+- **Key:** `DataStream-Output-Encryption-Key` derived with salt `"DataStream-Salt<streamConnectionID>"` (§7.4).
 - **AAD:** The exact raw 128-byte header `[0..128]`.
 - **Ciphertext + Tag:** `[128 .. 128 + bodySize]` (ciphertext) followed immediately by `[128 + bodySize .. 128 + bodySize + 16]` (16-byte Poly1305 tag).
 - **Nonce:** `[0, 0, 0, 0] || frame_counter.to_le_bytes()`, where `frame_counter: u64` starts at `0` on the Screen TCP connection and increments by `1` for each decrypted `VideoFrame` (`opcode == 0`).
 
-### 9.3 AVCC → H.264 Annex-B Conversion & VPU Delivery
+### 10.3 AVCC → H.264 Annex-B Conversion & VPU Delivery
 
 1. **On `opcode == 1` (`VideoConfig`):**
    Parse the standard ISO/IEC 14496-15 `AVCDecoderConfigurationRecord`:
@@ -879,9 +916,9 @@ After Pair-Verify, **only `opcode == 0` (`VideoFrame`) payloads are encrypted** 
 
 ---
 
-## 10. RTP Audio Streams, Spoken Nav Classification, Bose L/R Split & ALSA Mixer
+## 11. RTP Audio Streams, GPL-3.0 Codecs, Spoken Nav Classification, Bose L/R Split & ALSA Mixer
 
-### 10.1 RTP Packet Format & ChaCha20-Poly1305 Encryption
+### 11.1 RTP Packet Format, Payload Types & ChaCha20-Poly1305 Encryption
 
 All CarPlay audio streams (`MainAudio 100`, `AltAudio 101`, `MainHighAudio 102`, plus duplex uplink mic on `MainAudio 100`) run over **UDP**.
 
@@ -893,10 +930,14 @@ All CarPlay audio streams (`MainAudio 100`, `AltAudio 101`, `MainHighAudio 102`,
 
 **12-Byte RTP Header (RFC 3550, Big-Endian):**
 - `byte[0]`: `V=2` (bits 7..6), `P` (bit 5), `X` (bit 4), `CC` (bits 3..0) → `0x80`
-- `byte[1]`: `M` marker (bit 7), `PT` payload type (bits 6..0; typically `96` = `0x60`)
-- `byte[2..4]`: `sequence_number` (`u16 BE`, increments by 1 per packet)
-- `byte[4..8]`: `timestamp` (`u32 BE`, sample count at stream sample rate)
-- `byte[8..12]`: `ssrc` (`u32 BE`)
+- `byte[1]`: `M` marker (bit 7), `PT` payload type (bits 6..0) = **AirPlay `StreamType`**:
+  - `96` (`0x60`) = `GeneralAudio`
+  - `100` (`0x64`) = `MainAudio` (also used on uplink microphone TX packets!)
+  - `101` (`0x65`) = `AltAudio`
+  - `102` (`0x66`) = `MainHighAudio`
+- `byte[2..4]`: `sequence_number` (`u16 BE`, increments by `1` per packet)
+- `byte[4..8]`: `timestamp` (`u32 BE`, monotonic sample count per channel at stream sample rate)
+- `byte[8..12]`: `ssrc` (`u32 BE`; `0` on uplink mic TX)
 
 **ChaCha20-Poly1305 Wire Rules (HAP Encrypted Audio):**
 - **Minimum packet length:** `12 + 16 + 8 = 36` bytes.
@@ -907,14 +948,20 @@ All CarPlay audio streams (`MainAudio 100`, `AltAudio 101`, `MainHighAudio 102`,
   - Downlink (iOS → Head Unit): `DataStream-Output-Encryption-Key` (salt `"DataStream-Salt<streamConnectionID>"`).
   - Uplink Mic (Head Unit → iOS): `DataStream-Input-Encryption-Key` (salt `"DataStream-Salt<streamConnectionID>"`), appending the 16-byte tag and monotonic 8-byte LE nonce counter.
 
-**Audio Codecs:**
-- **Media (`MainHighAudio 102` / `MainAudio 100` `media`):** `AAC-LC` (44.1/48 kHz stereo, 1024 samples/frame) and raw `PCM` (16-bit LE).
-- **Spoken Nav / Alert / Siri / Telephony (`AltAudio 101` / `MainAudio 100` `alert`/`default`/`telephony`/`speechRecognition`):** `AAC-ELD` (16/24 kHz mono or 48 kHz stereo, 480 samples/frame; AudioSpecificConfig AOT = `39`) and raw `PCM` (16-bit LE).
-- **Uplink Microphone (`MainAudio 100` with `input == true`):** Capture from ALSA `hw:0,0` (48 kHz stereo → mono downsample to 16 kHz or 24 kHz as negotiated), encode to `AAC-ELD` (or `PCM`), encrypt with `DataStream-Input-Encryption-Key`, and send over UDP to iPhone's `dataPort`.
-  - **Bounded Mic TX Buffer:** Set `SO_SNDBUF = 32768` (`32 KiB`, overridable via `GL_MIC_TX_SNDBUF`) and `IP_TOS`/`IPV6_TCLASS = 0x00` (**WMM `AC_BE`**).
-  - **Real-Time Stale-Packet Drop:** Drop any queued uplink mic PCM/encoded packet older than **`160 ms`** rather than letting stale speech accumulate during temporary Wi-Fi retries.
+**Exact RTP Payload Packetization per GPL-3.0 Codec:**
 
-### 10.2 Spoken Navigation / Alert `AltAudioState` Classification (CRITICAL!)
+| Codec | RTP Payload Framing (Post-Decryption) | Frame Size & Timestamp Step | Notes |
+|---|---|---|---|
+| **L16 PCM** (RFC 3551) | Raw interleaved signed **16-bit BIG-ENDIAN** PCM samples (`L_be, R_be, ...` or mono `S_be, ...`). Zero framing header. | Downlink: `payload_bytes / (2 * channels)` frames. Uplink TX: pack up to **`352` frames/packet** (`704` B mono). | **CRITICAL:** Byte-swap (`swap_bytes()` / ARMv7 NEON `vrev16q_u8`) between wire BE and ARMv7 LE ALSA `S16_LE`! |
+| **Opus** (RFC 6716, BSD-3-Clause `libopus`) | **1 raw Opus packet per RTP datagram** (direct TOC byte + payload; no extra wrapper header). | `20 ms` (`spf = 320` @ 16 kHz, `480` @ 24 kHz, `960` @ 48 kHz; matches `SETUP` `spf`). | Supports native PLC on lost packets (`opus_decode(NULL, 0, ...)`). Preferred by iOS 15–26 for `AltAudio`, Siri duplex, Telephony, Alerts! |
+| **AAC-LC** (ISO 14496-3, MPL-2.0 `symphonia-codec-aac`) | **1 raw AAC-LC Access Unit (`Transport::Raw`) per RTP datagram** — **NO ADTS header, NO RFC 3640 AU-header!** | `1024` frames/packet (`44.1 kHz` or `48 kHz` stereo). | Configure decoder out-of-band with 2-byte ISO 14496-3 `AudioSpecificConfig`: **`[0x11, 0x90]`** for 48 kHz stereo, **`[0x12, 0x10]`** for 44.1 kHz stereo. |
+
+**Uplink Microphone (`MainAudio 100` with `input == true`):**
+- Capture from ALSA `hw:0,0` (`48 kHz` stereo → mono downsample to negotiated `16 kHz` or `24 kHz`), encode to **Opus** (preferred) or **L16 BE PCM**, encrypt with `DataStream-Input-Encryption-Key`, set RTP `PT = 100` (`0x64`), and transmit over UDP to iPhone's `dataPort`.
+- **Bounded Mic TX Buffer:** Set `SO_SNDBUF = 32768` (`32 KiB`, overridable via `GL_MIC_TX_SNDBUF`) and `IP_TOS`/`IPV6_TCLASS = 0x00` (**WMM `AC_BE`**).
+- **Real-Time Stale-Packet Drop:** Drop any queued uplink mic PCM/encoded packet older than **`160 ms`** rather than letting stale speech accumulate during temporary Wi-Fi retries.
+
+### 11.2 Spoken Navigation / Alert `AltAudioState` Classification (CRITICAL!)
 
 On real iOS CarPlay (iOS 17–26, Apple Maps / Google Maps / Waze), spoken turn-by-turn navigation prompts do **NOT** always use `StreamType::AltAudio (101)`. Depending on whether music is playing and which navigation app is active, iOS delivers spoken prompts in any of **three** wire patterns:
 
@@ -932,7 +979,7 @@ Therefore, the receiver MUST compute `is_spoken_nav_prompt` as follows:
 - **Preemption Rule (CRITICAL):** If a **Siri (`speechRecognition`)** or **Phone Call (`telephony`)** stream is active (or `modes.speech` / `modes.phone_call` is active), suppress `AltAudioState` to `false` so Bose / vehicle audio switches cleanly to `Siri` or `PhoneCall` instead of `Navigation`!
 - **Edge Emission:** Compute `effective_alt = !siri_or_call_active && (live_alt_stream || duck_active)`. Whenever `effective_alt` changes, immediately emit `ContinuityEvent::AltAudioState { active: effective_alt }` to `greenlightd` (which switches the Bose amplifier volume slot to independent Navigation volume!).
 
-### 10.3 Shared 48 kHz Stereo ALSA Mixer & Bose L/R Navigation Channel Split
+### 11.3 Shared 48 kHz Stereo ALSA Mixer & Bose L/R Navigation Channel Split
 
 All active downlink CarPlay streams (`MainHighAudio`, `MainAudio`, `AltAudio`) resample to **48,000 Hz, 16-bit signed LE (`S16_LE`), 2-channel stereo** and mix inside a single real-time ALSA playback thread writing to `hw:0,0` (10 ms periods, ~40 ms ring buffer, `SCHED_FIFO` or nice `-15`, opening `hw:0,0` lazily when audio is live and releasing cleanly on silence/disconnect if shared).
 
@@ -952,11 +999,11 @@ All active downlink CarPlay streams (`MainHighAudio`, `MainAudio`, `AltAudio`) r
 
 ---
 
-## 11. Timing Synchronization (Apple RTCP TimeSync / NTP)
+## 12. Timing Synchronization (Apple RTCP TimeSync / NTP)
 
 After Initial `SETUP` returns `timingPort`, the receiver runs an NTP-style UDP timing client against `<iphone_ip>:<iphone_timingPort>` bound on the receiver's local `timingPort`.
 
-### 11.1 32-Byte Binary Packet Layout (Big-Endian)
+### 12.1 32-Byte Binary Packet Layout (Big-Endian)
 
 | Offset | Size | Field | Type | Value |
 |---:|---:|---|---|---|
@@ -972,7 +1019,7 @@ After Initial `SETUP` returns `timingPort`, the receiver runs an NTP-style UDP t
 - `secs = nanos / 1_000_000_000`, `frac = ((nanos % 1_000_000_000) << 32) / 1_000_000_000`
 - `ntp_u64 = ((secs as u64) << 32) | (frac as u64)`
 
-### 11.2 Sync Cadence, RTT Outlier Rejection & Watchdog
+### 12.2 Sync Cadence, RTT Outlier Rejection & Watchdog
 
 - **Initial Burst:** Send `5` probes spaced `50 ms` apart to achieve fast clock lock (<300 ms).
 - **Steady State:** Send 1 probe every `1000 ms ± 50 ms` random jitter.
@@ -984,7 +1031,7 @@ After Initial `SETUP` returns `timingPort`, the receiver runs an NTP-style UDP t
 
 ---
 
-## 12. Wire Test Vectors
+## 13. Wire Test Vectors
 
 All test vectors below are deterministic and SHOULD be codified as unit tests in `cprxd`.
 
@@ -1040,10 +1087,11 @@ All test vectors below are deterministic and SHOULD be codified as unit tests in
   `[u32_le total_len] [00 00 00 01 <cached SPS>] [00 00 00 01 <cached PPS>] [00 00 00 01 65 88 84 01 02 03]`.
 
 ### Vector 7: RTP ChaCha20-Poly1305 Header AAD & Nonce Layout
-- **RTP Header (12 B):** `80 E0 00 01 00 00 03 C0 12 34 56 78` (`V=2, M=1, PT=96, seq=1, ts=960, ssrc=0x12345678`).
+- **RTP Header (12 B, `MainAudio 100`):** `80 E4 00 01 00 00 03 C0 12 34 56 78` (`V=2, M=1, PT=100=0x64, seq=1, ts=960, ssrc=0x12345678`).
 - **AAD (8 B = `hdr[4..12]`):** `00 00 03 C0 12 34 56 78`.
 - **Counter `0` Trailing Nonce (8 B LE):** `00 00 00 00 00 00 00 00` → 12-byte RFC 8439 nonce = `[0x00; 12]`.
 - **Wire Packet Layout:** `hdr[0..12] || ciphertext[0..N] || tag[0..16] || nonce_le[0..8]` (`N + 36` bytes total).
+- **L16 PCM Sample Endianness Check:** Stereo frame `L = +0x1234, R = -1 (0xFFFF)` encodes on wire as `12 34 FF FF` (Big-Endian).
 
 ### Vector 8: RTCP TimeSync Request (`0xD2`)
 - **Input:** `t1 = 0x0000000A_80000000` (`10.5 s` monotonic).
