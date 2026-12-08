@@ -712,7 +712,7 @@ and expect `200 OK` with binary plist `{ "status": 0 }` (or `{ "status": 0, "par
 | `requestUI` | Both | `url` (`Option<String>`: `""`, `"maps:"`, `"nowplaying:"`, `"mobilephone:"`, `"sms:"`) | Acc → iOS: launch CarPlay app/surface. **iOS → Acc**: driver tapped the OEM Return Icon inside CarPlay! |
 | `setNightMode` | Acc → iOS | `nightMode` (`bool`) | Switch CarPlay light/dark appearance |
 | `setLimitedUI` | Acc → iOS | `limitedUI` (`bool`) | Toggle driving keyboard/list restrictions |
-| `hidSendReport` | Acc → iOS | `uuid` (`String`), `hidReport` (`Data`), `timestamp` (`Option<u64>` NTP) | Transmit raw USB HID input report (§9) |
+| `hidSendReport` | Acc → iOS | **Flattened top-level (NO `"params"` wrapper!)**: `"uuid"` (`String`), `"hidReport"` (`Data`) | Transmit raw USB HID input report (§9) — sole AirPlay `/command` without `"params"` sub-dictionary |
 | `hidSetInputMode` | iOS → Acc | `uuid` (`String`), `hidInputMode` (`u8`: `0`=Default, `1`=Character, `2`=Scrolling, `3`=ScrollingWithCharacters, `4`=DialPad) | Forwarded as `ContinuityEvent::HidSetInputMode` |
 | `duckAudio` | iOS → Acc | `durationMs` (`f64`), `volume` (`f64`, e.g. `0.2`) | Ramp media gain down to `volume` over `durationMs`; also signals Nav/Alert ducking (§11.2) |
 | `unduckAudio` | iOS → Acc | `durationMs` (`f64`) | Ramp media gain back to `1.0` over `durationMs` |

@@ -296,10 +296,20 @@ where
 
             let mut cseq: u32 = 1;
             while let Some(cmd) = sender_t.pop_next(&stop) {
-                let body_plist = Plist::dict(vec![
-                    ("type", Plist::String(cmd.cmd_type)),
-                    ("params", cmd.params),
-                ]);
+                // `hidSendReport` is the sole AirPlay `/command` that is flattened at the top level
+                // (NO `"params"` wrapper: `{ "type": "hidSendReport", "uuid": ..., "hidReport": ... }`).
+                let body_plist = if cmd.cmd_type == "hidSendReport" {
+                    let mut entries = vec![("type".to_string(), Plist::String(cmd.cmd_type))];
+                    if let Plist::Dict(kv) = cmd.params {
+                        entries.extend(kv);
+                    }
+                    Plist::Dict(entries)
+                } else {
+                    Plist::dict(vec![
+                        ("type", Plist::String(cmd.cmd_type)),
+                        ("params", cmd.params),
+                    ])
+                };
                 let Ok(body) = bplist::encode(&body_plist) else {
                     continue;
                 };

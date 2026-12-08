@@ -309,6 +309,16 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
         hid_pl.get("type").and_then(Plist::as_str),
         Some("hidSendReport")
     );
+    // hidSendReport MUST be flattened at top level (NO "params" wrapper!)
+    assert!(hid_pl.get("params").is_none());
+    assert_eq!(
+        hid_pl.get("uuid").and_then(Plist::as_str),
+        Some(HID_TOUCH_UUID)
+    );
+    assert_eq!(
+        hid_pl.get("hidReport").and_then(Plist::as_data),
+        Some(&[1u8, 0x90, 0x01, 0xF0, 0x00][..])
+    );
     let ok_body = bplist::encode(&Plist::dict(vec![("status", Plist::Int(0))])).unwrap();
     ev_conn
         .write_all_rtsp(

@@ -900,7 +900,8 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                     }
                 }
 
-                // Poll inbound Continuity commands (single-authoritative-transport invariant!)
+                // Poll inbound Continuity commands on Unix stream AND always drain localhost UDP 49877
+                // (so bench/HIL injectors work while outbound events stay Unix-only when connected!)
                 if let Some(ref mut c) = client {
                     loop {
                         match c.recv_command() {
@@ -918,7 +919,8 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                             }
                         }
                     }
-                } else if let Some(ref s) = udp_rx {
+                }
+                if let Some(ref s) = udp_rx {
                     while let Ok((n, _)) = s.recv_from(&mut udp_buf) {
                         if let Ok(line) = std::str::from_utf8(&udp_buf[..n])
                             && let Ok(env) = ContinuityEnvelope::from_ndjson_line(line)
