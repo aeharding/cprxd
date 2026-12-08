@@ -292,18 +292,27 @@ fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
 
 // ── Socket QoS & Dual-Stack Helpers ───────────────────────────────────────────
 
-/// Binds a dual-stack IPv6+IPv4 TCP listener (`[::]:port` with `IPV6_V6ONLY = 0`).
-pub fn bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
-    let fd = unsafe {
-        libc::socket(
-            libc::AF_INET6,
-            libc::SOCK_STREAM | libc::SOCK_CLOEXEC,
-            0,
-        )
-    };
+fn create_cloexec_stream_v6() -> io::Result<RawFd> {
+    #[cfg(target_os = "linux")]
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    #[cfg(not(target_os = "linux"))]
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+    Ok(fd)
+}
+
+/// Binds a dual-stack IPv6+IPv4 TCP listener (`[::]:port` with `IPV6_V6ONLY = 0`).
+pub fn bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
+    let fd = create_cloexec_stream_v6()?;
     let one: libc::c_int = 1;
     let zero: libc::c_int = 0;
     unsafe {

@@ -10,8 +10,17 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
+const RFCOMM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+
+fn write_all_fd(fd: RawFd, mut data: &[u8], stop: &AtomicBool) -> io::Result<()> {
+    let deadline = Instant::now() + RFCOMM_WRITE_TIMEOUT;
     while !data.is_empty() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "RFCOMM write stopped",
+            ));
+        }
         let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
         if n < 0 {
             let err = io::Error::last_os_error();
@@ -19,12 +28,36 @@ fn write_all_fd(fd: RawFd, mut data: &[u8]) -> io::Result<()> {
                 continue;
             }
             if err.kind() == io::ErrorKind::WouldBlock {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "RFCOMM write deadline exceeded",
+                    ));
+                }
+                let rem_ms = deadline
+                    .saturating_duration_since(now)
+                    .as_millis()
+                    .min(250) as libc::c_int;
                 let mut pfd = libc::pollfd {
                     fd,
                     events: libc::POLLOUT,
                     revents: 0,
                 };
-                unsafe { libc::poll(&mut pfd, 1, 250) };
+                let prc = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+                if prc < 0 {
+                    let perr = io::Error::last_os_error();
+                    if perr.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(perr);
+                }
+                if (pfd.revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0 {
+                    return Err(io::Error::new(
+                        io::ErrorKind::BrokenPipe,
+                        "RFCOMM peer disconnected during write",
+                    ));
+                }
                 continue;
             }
             return Err(err);
@@ -71,7 +104,7 @@ where
     let mut ctrl = Iap2ControlSession::new(cfg);
 
     let detect = link.start_detect();
-    write_all_fd(fd, &detect).map_err(|e| format!("send iAP2 detect: {e}"))?;
+    write_all_fd(fd, &detect, &stop).map_err(|e| format!("send iAP2 detect: {e}"))?;
 
     let mut buf = [0u8; 4096];
     let mut last_detect = Instant::now();
@@ -116,13 +149,14 @@ where
                     while let Some(item) = parser.next_item() {
                         let (link_tx, csm_opt) = link.on_item(item);
                         for raw in link_tx {
-                            write_all_fd(fd, &raw).map_err(|e| format!("RFCOMM link tx: {e}"))?;
+                            write_all_fd(fd, &raw, &stop)
+                                .map_err(|e| format!("RFCOMM link tx: {e}"))?;
                         }
                         if let Some(csm_bytes) = csm_opt {
                             let (csm_replies, events) = ctrl.handle_message(&csm_bytes, mfi.as_ref())?;
                             for reply in csm_replies {
                                 let framed = link.send_control_payload(&reply);
-                                write_all_fd(fd, &framed)
+                                write_all_fd(fd, &framed, &stop)
                                     .map_err(|e| format!("RFCOMM csm tx: {e}"))?;
                             }
                             for ev in events {
@@ -147,12 +181,12 @@ where
         // Retry iAP2 detect every 1 s if peer hasn't echoed yet
         if link.phase() == LinkPhase::Detecting && last_detect.elapsed() >= Duration::from_secs(1) {
             let det = link.start_detect();
-            write_all_fd(fd, &det).map_err(|e| format!("retry iAP2 detect: {e}"))?;
+            write_all_fd(fd, &det, &stop).map_err(|e| format!("retry iAP2 detect: {e}"))?;
             last_detect = Instant::now();
         }
 
         for resend in link.poll_retransmits() {
-            write_all_fd(fd, &resend).map_err(|e| format!("RFCOMM resend: {e}"))?;
+            write_all_fd(fd, &resend, &stop).map_err(|e| format!("RFCOMM resend: {e}"))?;
         }
 
         // Stay alive briefly after Wi-Fi credentials are sent so iOS receives final ACK cleanly

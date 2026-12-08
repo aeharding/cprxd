@@ -321,45 +321,49 @@ pub mod linux {
             let mut payload = Vec::with_capacity(1 + data.len());
             payload.push(reg);
             payload.extend_from_slice(data);
+            let mut last_err = std::io::Error::other("I2C NACK");
             for _ in 0..MAX_NACK_RETRIES {
-                if self.xfer_one(0, &mut payload).is_ok() {
-                    return Ok(());
+                match self.xfer_one(0, &mut payload) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => last_err = e,
                 }
                 thread::sleep(NACK_RETRY_SLEEP);
             }
             Err(MfiError::Io(format!(
-                "write reg 0x{reg:02x} failed after {MAX_NACK_RETRIES} attempts: {}",
-                std::io::Error::last_os_error()
+                "write reg 0x{reg:02x} failed after {MAX_NACK_RETRIES} attempts: {last_err}"
             )))
         }
 
         fn read_reg(&mut self, reg: u8, buf: &mut [u8]) -> Result<(), MfiError> {
             let mut reg_b = [reg];
             let mut selected = false;
+            let mut last_err = std::io::Error::other("I2C NACK");
             for _ in 0..MAX_NACK_RETRIES {
-                if self.xfer_one(0, &mut reg_b).is_ok() {
-                    selected = true;
-                    break;
+                match self.xfer_one(0, &mut reg_b) {
+                    Ok(()) => {
+                        selected = true;
+                        break;
+                    }
+                    Err(e) => last_err = e,
                 }
                 thread::sleep(NACK_RETRY_SLEEP);
             }
             if !selected {
                 return Err(MfiError::Io(format!(
-                    "select reg 0x{reg:02x} failed after {MAX_NACK_RETRIES} attempts: {}",
-                    std::io::Error::last_os_error()
+                    "select reg 0x{reg:02x} failed after {MAX_NACK_RETRIES} attempts: {last_err}"
                 )));
             }
             // MFi 2.0C needs ~500 us turnaround after register select to ACK on try #1
             thread::sleep(SELECT_TO_READ_DELAY);
             for _ in 0..MAX_NACK_RETRIES {
-                if self.xfer_one(I2C_M_RD, buf).is_ok() {
-                    return Ok(());
+                match self.xfer_one(I2C_M_RD, buf) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => last_err = e,
                 }
                 thread::sleep(NACK_RETRY_SLEEP);
             }
             Err(MfiError::Io(format!(
-                "read reg 0x{reg:02x} failed after {MAX_NACK_RETRIES} attempts: {}",
-                std::io::Error::last_os_error()
+                "read reg 0x{reg:02x} failed after {MAX_NACK_RETRIES} attempts: {last_err}"
             )))
         }
     }

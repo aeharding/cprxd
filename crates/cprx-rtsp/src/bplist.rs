@@ -6,6 +6,8 @@ use std::fmt;
 const BPLIST_MAGIC: &[u8; 8] = b"bplist00";
 const MAX_PLIST_DEPTH: usize = 32;
 const MAX_PLIST_OBJECTS: usize = 4096;
+const MAX_PLIST_NODES: usize = 8192;
+const MAX_PLIST_DECODED_BYTES: usize = 4 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Plist {
@@ -305,12 +307,41 @@ pub fn encode(root: &Plist) -> Result<Vec<u8>, PlistError> {
 
 // ── Decoder ───────────────────────────────────────────────────────────────────
 
+struct DecodeBudget {
+    remaining_nodes: usize,
+    remaining_bytes: usize,
+}
+
+impl DecodeBudget {
+    fn take_node(&mut self) -> Result<(), PlistError> {
+        self.remaining_nodes = self
+            .remaining_nodes
+            .checked_sub(1)
+            .ok_or_else(|| PlistError("plist node budget exceeded".into()))?;
+        Ok(())
+    }
+
+    fn take_bytes(&mut self, n: usize) -> Result<(), PlistError> {
+        self.remaining_bytes = self
+            .remaining_bytes
+            .checked_sub(n)
+            .ok_or_else(|| PlistError("plist decoded byte budget exceeded".into()))?;
+        Ok(())
+    }
+}
+
 fn read_be_usize(buf: &[u8], off: usize, size: usize) -> Result<usize, PlistError> {
-    if off + size > buf.len() {
+    if size == 0 || size > 8 {
+        return Err(PlistError("invalid sized integer width".into()));
+    }
+    let end = off
+        .checked_add(size)
+        .ok_or_else(|| PlistError("integer offset overflow".into()))?;
+    if end > buf.len() {
         return Err(PlistError("unexpected EOF reading sized integer".into()));
     }
     let mut val = 0u64;
-    for &b in &buf[off..off + size] {
+    for &b in &buf[off..end] {
         val = (val << 8) | u64::from(b);
     }
     usize::try_from(val).map_err(|_| PlistError("integer overflow".into()))
@@ -327,12 +358,19 @@ fn read_length(buf: &[u8], off: usize, low_nibble: u8) -> Result<(usize, usize),
     if (int_marker >> 4) != 0x01 {
         return Err(PlistError("extended length is not an int".into()));
     }
-    let byte_len = 1usize << (int_marker & 0x0F);
-    if byte_len > 8 {
+    let exp = int_marker & 0x0F;
+    if exp > 3 {
         return Err(PlistError("unsupported extended length width".into()));
     }
-    let v = read_be_usize(buf, off + 1, byte_len)?;
-    Ok((v, off + 1 + byte_len))
+    let byte_len = 1usize << exp;
+    let val_off = off
+        .checked_add(1)
+        .ok_or_else(|| PlistError("length offset overflow".into()))?;
+    let next_off = val_off
+        .checked_add(byte_len)
+        .ok_or_else(|| PlistError("length end overflow".into()))?;
+    let v = read_be_usize(buf, val_off, byte_len)?;
+    Ok((v, next_off))
 }
 
 fn decode_object(
@@ -341,10 +379,12 @@ fn decode_object(
     ref_size: usize,
     obj_idx: usize,
     depth: usize,
+    budget: &mut DecodeBudget,
 ) -> Result<Plist, PlistError> {
     if depth > MAX_PLIST_DEPTH {
         return Err(PlistError("plist nesting too deep".into()));
     }
+    budget.take_node()?;
     let off = *offsets
         .get(obj_idx)
         .ok_or_else(|| PlistError("object ref out of bounds".into()))?;
@@ -354,6 +394,9 @@ fn decode_object(
     let marker = buf[off];
     let hi = marker >> 4;
     let lo = marker & 0x0F;
+    let body_off = off
+        .checked_add(1)
+        .ok_or_else(|| PlistError("object offset overflow".into()))?;
 
     match hi {
         0x00 => match lo {
@@ -363,11 +406,17 @@ fn decode_object(
             _ => Err(PlistError(format!("unknown primitive marker 0x{marker:02x}"))),
         },
         0x01 => {
+            if lo > 4 {
+                return Err(PlistError("unsupported int width".into()));
+            }
             let nbytes = 1usize << lo;
-            if off + 1 + nbytes > buf.len() {
+            let end = body_off
+                .checked_add(nbytes)
+                .ok_or_else(|| PlistError("int offset overflow".into()))?;
+            if end > buf.len() {
                 return Err(PlistError("truncated int".into()));
             }
-            let raw = &buf[off + 1..off + 1 + nbytes];
+            let raw = &buf[body_off..end];
             match nbytes {
                 1 => Ok(Plist::UInt(u64::from(raw[0]))),
                 2 => Ok(Plist::UInt(u64::from(u16::from_be_bytes([raw[0], raw[1]])))),
@@ -397,11 +446,17 @@ fn decode_object(
             }
         }
         0x02 => {
+            if lo != 2 && lo != 3 {
+                return Err(PlistError("unsupported real width".into()));
+            }
             let nbytes = 1usize << lo;
-            if off + 1 + nbytes > buf.len() {
+            let end = body_off
+                .checked_add(nbytes)
+                .ok_or_else(|| PlistError("real offset overflow".into()))?;
+            if end > buf.len() {
                 return Err(PlistError("truncated real".into()));
             }
-            let raw = &buf[off + 1..off + 1 + nbytes];
+            let raw = &buf[body_off..end];
             match nbytes {
                 4 => Ok(Plist::Real(f64::from(f32::from_be_bytes(
                     raw.try_into().unwrap(),
@@ -411,36 +466,51 @@ fn decode_object(
             }
         }
         0x03 => {
-            if lo != 0x03 || off + 9 > buf.len() {
+            let end = body_off
+                .checked_add(8)
+                .ok_or_else(|| PlistError("date offset overflow".into()))?;
+            if lo != 0x03 || end > buf.len() {
                 return Err(PlistError("truncated date".into()));
             }
-            let d = f64::from_be_bytes(buf[off + 1..off + 9].try_into().unwrap());
+            let d = f64::from_be_bytes(buf[body_off..end].try_into().unwrap());
             Ok(Plist::Date(d))
         }
         0x04 => {
-            let (len, start) = read_length(buf, off + 1, lo)?;
-            if start + len > buf.len() {
+            let (len, start) = read_length(buf, body_off, lo)?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| PlistError("data length overflow".into()))?;
+            if end > buf.len() {
                 return Err(PlistError("truncated data".into()));
             }
-            Ok(Plist::Data(buf[start..start + len].to_vec()))
+            budget.take_bytes(len)?;
+            Ok(Plist::Data(buf[start..end].to_vec()))
         }
         0x05 => {
-            let (len, start) = read_length(buf, off + 1, lo)?;
-            if start + len > buf.len() {
+            let (len, start) = read_length(buf, body_off, lo)?;
+            let end = start
+                .checked_add(len)
+                .ok_or_else(|| PlistError("ascii string length overflow".into()))?;
+            if end > buf.len() {
                 return Err(PlistError("truncated ascii string".into()));
             }
-            let s = std::str::from_utf8(&buf[start..start + len])
+            budget.take_bytes(len)?;
+            let s = std::str::from_utf8(&buf[start..end])
                 .map_err(|_| PlistError("invalid ascii string".into()))?;
             Ok(Plist::String(s.to_string()))
         }
         0x06 => {
-            let (units_len, start) = read_length(buf, off + 1, lo)?;
+            let (units_len, start) = read_length(buf, body_off, lo)?;
             let byte_len = units_len
                 .checked_mul(2)
                 .ok_or_else(|| PlistError("utf16 length overflow".into()))?;
-            if start + byte_len > buf.len() {
+            let end = start
+                .checked_add(byte_len)
+                .ok_or_else(|| PlistError("utf16 end overflow".into()))?;
+            if end > buf.len() {
                 return Err(PlistError("truncated utf16 string".into()));
             }
+            budget.take_bytes(byte_len)?;
             let mut units = Vec::with_capacity(units_len);
             for i in 0..units_len {
                 units.push(u16::from_be_bytes([
@@ -454,37 +524,54 @@ fn decode_object(
         }
         0x08 => {
             let nbytes = usize::from(lo) + 1;
-            let v = read_be_usize(buf, off + 1, nbytes)?;
+            if nbytes > 8 {
+                return Err(PlistError("unsupported uid width".into()));
+            }
+            let v = read_be_usize(buf, body_off, nbytes)?;
             Ok(Plist::UInt(v as u64))
         }
         0x0A => {
-            let (count, start) = read_length(buf, off + 1, lo)?;
+            let (count, start) = read_length(buf, body_off, lo)?;
+            let refs_bytes = count
+                .checked_mul(ref_size)
+                .ok_or_else(|| PlistError("array size overflow".into()))?;
+            let refs_end = start
+                .checked_add(refs_bytes)
+                .ok_or_else(|| PlistError("array end overflow".into()))?;
+            if refs_end > buf.len() {
+                return Err(PlistError("truncated array".into()));
+            }
             let mut arr = Vec::with_capacity(count.min(256));
             for i in 0..count {
                 let r = read_be_usize(buf, start + i * ref_size, ref_size)?;
-                arr.push(decode_object(buf, offsets, ref_size, r, depth + 1)?);
+                arr.push(decode_object(buf, offsets, ref_size, r, depth + 1, budget)?);
             }
             Ok(Plist::Array(arr))
         }
         0x0D => {
-            let (count, start) = read_length(buf, off + 1, lo)?;
-            let vals_start = start
-                .checked_add(
-                    count
-                        .checked_mul(ref_size)
-                        .ok_or_else(|| PlistError("dict size overflow".into()))?,
-                )
+            let (count, start) = read_length(buf, body_off, lo)?;
+            let half_bytes = count
+                .checked_mul(ref_size)
                 .ok_or_else(|| PlistError("dict size overflow".into()))?;
+            let vals_start = start
+                .checked_add(half_bytes)
+                .ok_or_else(|| PlistError("dict size overflow".into()))?;
+            let vals_end = vals_start
+                .checked_add(half_bytes)
+                .ok_or_else(|| PlistError("dict end overflow".into()))?;
+            if vals_end > buf.len() {
+                return Err(PlistError("truncated dict".into()));
+            }
             let mut entries = Vec::with_capacity(count.min(256));
             for i in 0..count {
                 let kr = read_be_usize(buf, start + i * ref_size, ref_size)?;
                 let vr = read_be_usize(buf, vals_start + i * ref_size, ref_size)?;
-                let kobj = decode_object(buf, offsets, ref_size, kr, depth + 1)?;
+                let kobj = decode_object(buf, offsets, ref_size, kr, depth + 1, budget)?;
                 let k = match kobj {
                     Plist::String(s) => s,
                     _ => return Err(PlistError("non-string dict key".into())),
                 };
-                let v = decode_object(buf, offsets, ref_size, vr, depth + 1)?;
+                let v = decode_object(buf, offsets, ref_size, vr, depth + 1, budget)?;
                 entries.push((k, v));
             }
             Ok(Plist::Dict(entries))
@@ -503,9 +590,12 @@ pub fn decode(buf: &[u8]) -> Result<Plist, PlistError> {
     if !matches!(offset_int_size, 1 | 2 | 4 | 8) || !matches!(ref_size, 1 | 2 | 4 | 8) {
         return Err(PlistError("invalid trailer integer sizes".into()));
     }
-    let num_objects = u64::from_be_bytes(tr[8..16].try_into().unwrap()) as usize;
-    let top_object = u64::from_be_bytes(tr[16..24].try_into().unwrap()) as usize;
-    let offset_table_offset = u64::from_be_bytes(tr[24..32].try_into().unwrap()) as usize;
+    let num_objects = usize::try_from(u64::from_be_bytes(tr[8..16].try_into().unwrap()))
+        .map_err(|_| PlistError("num_objects overflow".into()))?;
+    let top_object = usize::try_from(u64::from_be_bytes(tr[16..24].try_into().unwrap()))
+        .map_err(|_| PlistError("top_object overflow".into()))?;
+    let offset_table_offset = usize::try_from(u64::from_be_bytes(tr[24..32].try_into().unwrap()))
+        .map_err(|_| PlistError("offset_table_offset overflow".into()))?;
 
     if num_objects == 0 || num_objects > MAX_PLIST_OBJECTS || top_object >= num_objects {
         return Err(PlistError("invalid object count or top_object".into()));
@@ -513,20 +603,27 @@ pub fn decode(buf: &[u8]) -> Result<Plist, PlistError> {
     let table_bytes = num_objects
         .checked_mul(offset_int_size)
         .ok_or_else(|| PlistError("offset table overflow".into()))?;
-    if offset_table_offset + table_bytes > buf.len() - 32 {
+    let table_end = offset_table_offset
+        .checked_add(table_bytes)
+        .ok_or_else(|| PlistError("offset table end overflow".into()))?;
+    if offset_table_offset < 8 || table_end > buf.len() - 32 {
         return Err(PlistError("offset table out of bounds".into()));
     }
 
     let mut offsets = Vec::with_capacity(num_objects);
     for i in 0..num_objects {
         let o = read_be_usize(buf, offset_table_offset + i * offset_int_size, offset_int_size)?;
-        if o >= offset_table_offset {
-            return Err(PlistError("object offset points into offset table".into()));
+        if o < 8 || o >= offset_table_offset {
+            return Err(PlistError("object offset points outside object region".into()));
         }
         offsets.push(o);
     }
 
-    decode_object(buf, &offsets, ref_size, top_object, 0)
+    let mut budget = DecodeBudget {
+        remaining_nodes: MAX_PLIST_NODES,
+        remaining_bytes: MAX_PLIST_DECODED_BYTES,
+    };
+    decode_object(buf, &offsets, ref_size, top_object, 0, &mut budget)
 }
 
 #[cfg(test)]
@@ -563,5 +660,45 @@ mod tests {
         assert_eq!(decoded.get("vol").and_then(Plist::as_f64), Some(0.25));
         assert_eq!(decoded.get("night").and_then(Plist::as_bool), Some(true));
         assert_eq!(decoded.get("pk").and_then(Plist::as_data), Some(&[0xAB; 32][..]));
+    }
+
+    #[test]
+    fn bplist00_rejects_dag_oom_bomb_and_overflow_lengths() {
+        // Construct a 20-level binary DAG (2^20 = 1,048,576 expanded nodes in ~120 bytes!)
+        let mut raw = Vec::from(&b"bplist00"[..]);
+        let mut offsets = Vec::new();
+        // Object 0: leaf null
+        offsets.push(raw.len() as u8);
+        raw.push(0x00);
+        // Objects 1..=20: 2-element array [i-1, i-1]
+        for i in 1..=20u8 {
+            offsets.push(raw.len() as u8);
+            raw.extend_from_slice(&[0xA2, i - 1, i - 1]);
+        }
+        let table_off = raw.len() as u64;
+        raw.extend_from_slice(&offsets);
+        // 32-byte trailer: offset_int_size=1, ref_size=1, num_objects=21, top=20
+        raw.extend_from_slice(&[0u8; 6]);
+        raw.push(1);
+        raw.push(1);
+        raw.extend_from_slice(&21u64.to_be_bytes());
+        raw.extend_from_slice(&20u64.to_be_bytes());
+        raw.extend_from_slice(&table_off.to_be_bytes());
+
+        let err = decode(&raw).expect_err("DAG billion-laughs bomb must be rejected");
+        assert!(err.0.contains("budget"));
+
+        // Crafted data object with extended length = u32::MAX (must not panic/wrap on 32-bit)
+        let mut ov = Vec::from(&b"bplist00"[..]);
+        ov.extend_from_slice(&[0x4F, 0x12, 0xFF, 0xFF, 0xFF, 0xFF]); // Data, ext int 4B = u32::MAX
+        let off_tbl = ov.len() as u64;
+        ov.push(8); // object 0 at offset 8
+        ov.extend_from_slice(&[0u8; 6]);
+        ov.push(1);
+        ov.push(1);
+        ov.extend_from_slice(&1u64.to_be_bytes());
+        ov.extend_from_slice(&0u64.to_be_bytes());
+        ov.extend_from_slice(&off_tbl.to_be_bytes());
+        assert!(decode(&ov).is_err());
     }
 }

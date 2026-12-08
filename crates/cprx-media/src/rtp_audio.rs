@@ -12,7 +12,7 @@ use cprx_hap::aead;
 use cprx_hap::hkdf::derive_data_stream_keys;
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6, UdpSocket};
-use std::os::unix::io::AsRawFd;
+use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -128,8 +128,20 @@ pub fn encrypt_rtp_packet(
 }
 
 fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
-    if let Ok(s) = UdpSocket::bind("[::]:0") {
-        let fd = s.as_raw_fd();
+    #[cfg(target_os = "linux")]
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    #[cfg(not(target_os = "linux"))]
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+
+    if fd >= 0 {
+        #[cfg(not(target_os = "linux"))]
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+            }
+        }
+        // IPV6_V6ONLY=0 MUST be set BEFORE bind() (post-bind returns EINVAL on Linux/macOS).
         let zero: libc::c_int = 0;
         let rcvbuf: libc::c_int = 262_144;
         unsafe {
@@ -148,7 +160,20 @@ fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
         }
-        return Ok(s);
+        let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+        addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+        addr.sin6_port = 0;
+        if unsafe {
+            libc::bind(
+                fd,
+                &addr as *const _ as *const libc::sockaddr,
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            )
+        } == 0
+        {
+            return Ok(unsafe { UdpSocket::from_raw_fd(fd) });
+        }
+        unsafe { libc::close(fd) };
     }
     UdpSocket::bind("0.0.0.0:0")
 }

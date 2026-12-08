@@ -48,12 +48,12 @@ pub fn parse_avcc_config(data: &[u8]) -> Option<AvccConfig> {
     let mut out = Vec::with_capacity(data.len() + 16);
 
     for _ in 0..num_sps {
-        if off + 2 > data.len() {
+        if data.len() - off < 2 {
             return None;
         }
         let len = usize::from(u16::from_be_bytes([data[off], data[off + 1]]));
         off += 2;
-        if len == 0 || off + len > data.len() {
+        if len == 0 || len > data.len() - off {
             return None;
         }
         out.extend_from_slice(&ANNEX_B_SC);
@@ -67,12 +67,12 @@ pub fn parse_avcc_config(data: &[u8]) -> Option<AvccConfig> {
     let num_pps = usize::from(data[off]);
     off += 1;
     for _ in 0..num_pps {
-        if off + 2 > data.len() {
+        if data.len() - off < 2 {
             return None;
         }
         let len = usize::from(u16::from_be_bytes([data[off], data[off + 1]]));
         off += 2;
-        if len == 0 || off + len > data.len() {
+        if len == 0 || len > data.len() - off {
             return None;
         }
         out.extend_from_slice(&ANNEX_B_SC);
@@ -108,10 +108,10 @@ pub fn encode_avcc_to_vpu_frame(
     let mut contains_idr = false;
     let mut has_any_nal = false;
     let mut off = 0usize;
-    while off + nal_size_len <= avcc.len() {
+    while avcc.len() - off >= nal_size_len {
         let nal_len = read_be_nal_len(&avcc[off..off + nal_size_len]);
         off += nal_size_len;
-        if nal_len == 0 || off + nal_len > avcc.len() {
+        if nal_len == 0 || nal_len > avcc.len() - off {
             return None;
         }
         let nal_type = avcc[off] & 0x1F;
@@ -135,10 +135,10 @@ pub fn encode_avcc_to_vpu_frame(
     }
 
     off = 0;
-    while off + nal_size_len <= avcc.len() {
+    while avcc.len() - off >= nal_size_len {
         let nal_len = read_be_nal_len(&avcc[off..off + nal_size_len]);
         off += nal_size_len;
-        if nal_len == 0 || off + nal_len > avcc.len() {
+        if nal_len == 0 || nal_len > avcc.len() - off {
             return None;
         }
         out_buf.extend_from_slice(&ANNEX_B_SC);
@@ -165,7 +165,21 @@ fn read_be_nal_len(slice: &[u8]) -> usize {
 
 enum VpuSink {
     Unix(UnixStream),
-    ChildPipe { _child: Child, stdin: ChildStdin },
+    ChildPipe {
+        child: Child,
+        stdin: Option<ChildStdin>,
+    },
+}
+
+impl Drop for VpuSink {
+    fn drop(&mut self) {
+        if let Self::ChildPipe { child, stdin } = self {
+            // Close stdin first so the fallback decoder observes EOF, then reap cleanly (zero zombies).
+            let _ = stdin.take();
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
 }
 
 impl VpuSink {
@@ -199,8 +213,8 @@ impl VpuSink {
                         libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, VPU_SOCK_SNDBUF);
                     }
                     Ok(Self::ChildPipe {
-                        _child: child,
-                        stdin,
+                        child,
+                        stdin: Some(stdin),
                     })
                 } else {
                     Err(e)
@@ -212,7 +226,10 @@ impl VpuSink {
     fn write_frame(&mut self, framed: &[u8]) -> io::Result<()> {
         match self {
             Self::Unix(s) => s.write_all(framed),
-            Self::ChildPipe { stdin, .. } => stdin.write_all(framed),
+            Self::ChildPipe { stdin, .. } => stdin
+                .as_mut()
+                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "decoder stdin closed"))?
+                .write_all(framed),
         }
     }
 }
@@ -247,11 +264,26 @@ impl ScreenStreamHandle {
     }
 }
 
-fn bind_screen_listener() -> io::Result<TcpListener> {
+fn create_cloexec_stream_v6() -> io::Result<RawFd> {
+    #[cfg(target_os = "linux")]
     let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    #[cfg(not(target_os = "linux"))]
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
+    }
+    Ok(fd)
+}
+
+fn bind_screen_listener() -> io::Result<TcpListener> {
+    let fd = create_cloexec_stream_v6()?;
     let one: libc::c_int = 1;
     let zero: libc::c_int = 0;
     unsafe {
@@ -636,5 +668,16 @@ mod tests {
         expected.extend_from_slice(&ANNEX_B_SC);
         expected.extend_from_slice(&[0x65, 0x88, 0x84, 0x01, 0x02, 0x03]);
         assert_eq!(&vpu_out[4..], expected.as_slice());
+    }
+
+    #[test]
+    fn avcc_rejects_u32_max_nal_len_without_wraparound_panic() {
+        // 4-byte NAL length 0xFFFF_FFFF would wrap `off + nal_len` on 32-bit ARMv7 usize!
+        let crafted = [0xFF, 0xFF, 0xFF, 0xFF, 0x65, 0x88];
+        let mut out = Vec::new();
+        assert!(encode_avcc_to_vpu_frame(&crafted, None, false, &mut out).is_none());
+
+        let crafted2 = [0xFF, 0xFF, 0xFF, 0xFC, 0x65, 0x88];
+        assert!(encode_avcc_to_vpu_frame(&crafted2, None, false, &mut out).is_none());
     }
 }

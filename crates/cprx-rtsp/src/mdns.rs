@@ -2,13 +2,22 @@
 //! Clean-room RFC 6762 / RFC 6763 mDNS responder (`_airplay._tcp.local.`) and
 //! `_carplay-ctrl._tcp.local.` browser (`docs/WIRE_SPEC.md` §6).
 
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(target_os = "linux")]
 use crate::netinfo::{IfaceNetInfo, query_iface};
+#[cfg(target_os = "linux")]
 use std::io;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+#[cfg(target_os = "linux")]
+use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
+#[cfg(target_os = "linux")]
 use std::os::unix::io::{AsRawFd, FromRawFd};
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
 use std::thread;
+#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 pub const MDNS_PORT: u16 = 5353;

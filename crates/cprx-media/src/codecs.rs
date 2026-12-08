@@ -413,7 +413,7 @@ impl Stereo48kResampler {
     }
 }
 
-/// Anti-aliased integer decimator converting 48 kHz stereo/mono ALSA capture to 16/24/48 kHz mono.
+/// Anti-aliased decimator converting 48 kHz stereo/mono ALSA capture to 8/16/24/32/48 kHz mono.
 pub fn downsample_48k_to_mono(
     in_48k: &[i16],
     in_channels: u16,
@@ -422,6 +422,31 @@ pub fn downsample_48k_to_mono(
 ) {
     let ch = usize::from(in_channels.clamp(1, 2));
     let frames = in_48k.len() / ch;
+    let mono_at = |idx: usize| -> i32 {
+        let base = idx * ch;
+        if ch == 2 {
+            (i32::from(in_48k[base]) + i32::from(in_48k[base + 1])) / 2
+        } else {
+            i32::from(in_48k[base])
+        }
+    };
+
+    if target_rate == 32_000 {
+        // Exact 3:2 rational downsample (48 kHz -> 32 kHz): every 3 input frames -> 2 output samples
+        let groups = frames / 3;
+        out_mono.reserve(groups * 2);
+        for g in 0..groups {
+            let s0 = mono_at(g * 3);
+            let s1 = mono_at(g * 3 + 1);
+            let s2 = mono_at(g * 3 + 2);
+            let y0 = (2 * s0 + s1) / 3;
+            let y1 = (s1 + 2 * s2) / 3;
+            out_mono.push(y0.clamp(-32768, 32767) as i16);
+            out_mono.push(y1.clamp(-32768, 32767) as i16);
+        }
+        return;
+    }
+
     let factor = match target_rate {
         8_000 => 6usize,
         16_000 => 3usize,
@@ -433,13 +458,7 @@ pub fn downsample_48k_to_mono(
     for i in 0..out_n {
         let mut acc: i32 = 0;
         for k in 0..factor {
-            let base = (i * factor + k) * ch;
-            let s = if ch == 2 {
-                (i32::from(in_48k[base]) + i32::from(in_48k[base + 1])) / 2
-            } else {
-                i32::from(in_48k[base])
-            };
-            acc += s;
+            acc += mono_at(i * factor + k);
         }
         out_mono.push((acc / (factor as i32)).clamp(-32768, 32767) as i16);
     }
@@ -504,5 +523,12 @@ mod tests {
         let mut mono16 = Vec::new();
         downsample_48k_to_mono(&out_48k, 2, 16_000, &mut mono16);
         assert_eq!(mono16.len(), 320);
+
+        // Exact 3:2 rational downsample for 32 kHz telephony (960 stereo frames @ 48k -> 640 @ 32k)
+        let mut mono32 = Vec::new();
+        let dc_48k = vec![10_000i16; 960 * 2];
+        downsample_48k_to_mono(&dc_48k, 2, 32_000, &mut mono32);
+        assert_eq!(mono32.len(), 640);
+        assert!(mono32.iter().all(|&s| s == 10_000));
     }
 }

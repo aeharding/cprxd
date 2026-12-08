@@ -7,7 +7,6 @@
 //! `arm-linux-gnueabihf` GCC headers: `hw_params=604 B`, `sw_params=104 B`, `xferi=12 B`).
 
 use std::io;
-use std::mem::{size_of, zeroed};
 
 /// Parses `"hw:0,0"`, `"plughw:1,2"`, `"default"`, etc. into `(card, device)`.
 pub fn parse_alsa_card_dev(spec: &str) -> (u32, u32) {
@@ -46,6 +45,7 @@ pub mod linux {
     use super::*;
     use std::ffi::c_void;
     use std::fs::{File, OpenOptions};
+    use std::mem::{size_of, zeroed};
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
 
@@ -380,12 +380,14 @@ pub mod linux {
 
         /// Writes interleaved `S16_LE` frames to ALSA playback, auto-recovering XRUN (`EPIPE`).
         pub fn write_interleaved(&mut self, samples: &[i16]) -> io::Result<usize> {
+            const MAX_XRUN_RETRIES: u32 = 3;
             let ch = usize::from(self.channels);
             if ch == 0 || samples.len() < ch {
                 return Ok(0);
             }
             let total_frames = samples.len() / ch;
             let mut written_frames = 0usize;
+            let mut xrun_retries = 0u32;
 
             while written_frames < total_frames {
                 let ptr = unsafe { samples.as_ptr().add(written_frames * ch) as *mut c_void };
@@ -402,15 +404,31 @@ pub mod linux {
                         &mut xfer,
                     )
                 };
-                if rc == 0 && xfer.result > 0 {
-                    written_frames += xfer.result as usize;
-                    continue;
+                if rc == 0 {
+                    if xfer.result > 0 {
+                        written_frames += xfer.result as usize;
+                        xrun_retries = 0;
+                        continue;
+                    }
+                    if xfer.result < 0 {
+                        #[allow(clippy::useless_conversion)]
+                        let code = i32::try_from(xfer.result.saturating_neg()).unwrap_or(libc::EIO);
+                        return Err(io::Error::from_raw_os_error(code));
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "ALSA writei transferred 0 frames",
+                    ));
                 }
                 let err = io::Error::last_os_error();
                 match err.raw_os_error() {
                     Some(libc::EINTR) => continue,
                     Some(libc::EPIPE) | Some(libc::ESTRPIPE) => {
-                        let _ = self.prepare();
+                        xrun_retries += 1;
+                        if xrun_retries > MAX_XRUN_RETRIES {
+                            return Err(err);
+                        }
+                        self.prepare()?;
                         continue;
                     }
                     _ => return Err(err),
@@ -421,12 +439,14 @@ pub mod linux {
 
         /// Reads interleaved `S16_LE` frames from ALSA capture, auto-recovering overrun (`EPIPE`).
         pub fn read_interleaved(&mut self, samples: &mut [i16]) -> io::Result<usize> {
+            const MAX_XRUN_RETRIES: u32 = 3;
             let ch = usize::from(self.channels);
             if ch == 0 || samples.len() < ch {
                 return Ok(0);
             }
             let total_frames = samples.len() / ch;
             let mut read_frames = 0usize;
+            let mut xrun_retries = 0u32;
 
             while read_frames < total_frames {
                 let ptr = unsafe { samples.as_mut_ptr().add(read_frames * ch) as *mut c_void };
@@ -443,15 +463,31 @@ pub mod linux {
                         &mut xfer,
                     )
                 };
-                if rc == 0 && xfer.result > 0 {
-                    read_frames += xfer.result as usize;
-                    continue;
+                if rc == 0 {
+                    if xfer.result > 0 {
+                        read_frames += xfer.result as usize;
+                        xrun_retries = 0;
+                        continue;
+                    }
+                    if xfer.result < 0 {
+                        #[allow(clippy::useless_conversion)]
+                        let code = i32::try_from(xfer.result.saturating_neg()).unwrap_or(libc::EIO);
+                        return Err(io::Error::from_raw_os_error(code));
+                    }
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "ALSA readi transferred 0 frames",
+                    ));
                 }
                 let err = io::Error::last_os_error();
                 match err.raw_os_error() {
                     Some(libc::EINTR) => continue,
                     Some(libc::EPIPE) | Some(libc::ESTRPIPE) => {
-                        let _ = self.prepare();
+                        xrun_retries += 1;
+                        if xrun_retries > MAX_XRUN_RETRIES {
+                            return Err(err);
+                        }
+                        self.prepare()?;
                         continue;
                     }
                     _ => return Err(err),

@@ -82,6 +82,12 @@ pub mod dbus_impl {
         pub wifi_passphrase: String,
         pub wifi_channel: u8,
         pub firmware_version: String,
+        /// Opt-in BlueZ SSP Agent registration (`GL_BT_MANAGE_AGENT=1`).
+        /// Default `false` so `greenlightd` remains the sole default pairing agent.
+        pub manage_agent: bool,
+        /// Opt-in BlueZ `Adapter1.Discoverable`/`Pairable` management (`GL_BT_MANAGE_DISCOVERABLE=1`).
+        /// Default `false` so `greenlightd` owns bounded discoverability & 2.4 GHz coex.
+        pub manage_discoverable: bool,
     }
 
     /// Runtime handle allowing the AirPlay session to pause BT paging or disconnect BT ACL.
@@ -188,9 +194,11 @@ pub mod dbus_impl {
                 && parse_mac(&addr).is_some()
             {
                 let _ = proxy.set("org.bluez.Adapter1", "Powered", true);
-                let _ = proxy.set("org.bluez.Adapter1", "Alias", cfg.alias.clone());
-                let _ = proxy.set("org.bluez.Adapter1", "Pairable", true);
-                let _ = proxy.set("org.bluez.Adapter1", "Discoverable", true);
+                if cfg.manage_discoverable {
+                    let _ = proxy.set("org.bluez.Adapter1", "Alias", cfg.alias.clone());
+                    let _ = proxy.set("org.bluez.Adapter1", "Pairable", true);
+                    let _ = proxy.set("org.bluez.Adapter1", "Discoverable", true);
+                }
                 break addr.to_ascii_uppercase();
             }
             thread::sleep(Duration::from_millis(250));
@@ -239,7 +247,8 @@ pub mod dbus_impl {
                             let _ = conn.send(msg.method_return());
 
                             if let Some(ofd) = owned_fd {
-                                let dup_fd = unsafe { libc::dup(ofd.as_raw_fd()) };
+                                let dup_fd =
+                                    unsafe { libc::fcntl(ofd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
                                 if dup_fd >= 0 {
                                     let peer_mac = device_path_to_mac(&dev_path)
                                         .unwrap_or_else(|| "00:00:00:00:00:00".into());
@@ -287,7 +296,7 @@ pub mod dbus_impl {
                                     let npa_t = Arc::clone(&next_page_c);
                                     active_flag.store(true, Ordering::SeqCst);
 
-                                    let _ = thread::Builder::new()
+                                    if let Err(e) = thread::Builder::new()
                                         .name("cprx-iap2-bt".into())
                                         .spawn(move || {
                                             let res = run_rfcomm_session(
@@ -312,7 +321,16 @@ pub mod dbus_impl {
                                                 }
                                             }
                                             active_flag.store(false, Ordering::SeqCst);
-                                        });
+                                        })
+                                    {
+                                        unsafe {
+                                            libc::close(dup_fd);
+                                        }
+                                        active_rfcomm_c.store(false, Ordering::SeqCst);
+                                        on_status_c(BtStatusEvent::Error(format!(
+                                            "spawn cprx-iap2-bt thread failed: {e}"
+                                        )));
+                                    }
                                 }
                             }
                         } else {
@@ -325,9 +343,12 @@ pub mod dbus_impl {
             );
         }
 
-        // Register SSP Agent1
+        // Register SSP Agent1 only when explicitly opted in (`GL_BT_MANAGE_AGENT=1`)
+        // so `greenlightd` stays the sole default BlueZ pairing agent.
         let bluez_root = conn.with_proxy("org.bluez", "/org/bluez", Duration::from_secs(3));
-        if let Ok(agent_path) = dbus::Path::new(AGENT_PATH) {
+        if cfg.manage_agent
+            && let Ok(agent_path) = dbus::Path::new(AGENT_PATH)
+        {
             let _: Result<(), _> = bluez_root.method_call(
                 "org.bluez.AgentManager1",
                 "RegisterAgent",
@@ -408,10 +429,12 @@ pub mod dbus_impl {
             let wifi_now = wifi_carplay_active.load(Ordering::Relaxed);
             if wifi_now != prev_wifi_active {
                 prev_wifi_active = wifi_now;
-                let adapter_proxy =
-                    conn.with_proxy("org.bluez", &adapter_path, Duration::from_secs(1));
-                // Disable BT discoverability while Wi-Fi CarPlay is live to preserve 2.4 GHz airtime
-                let _ = adapter_proxy.set("org.bluez.Adapter1", "Discoverable", !wifi_now);
+                if cfg.manage_discoverable {
+                    let adapter_proxy =
+                        conn.with_proxy("org.bluez", &adapter_path, Duration::from_secs(1));
+                    // Disable BT discoverability while Wi-Fi CarPlay is live to preserve 2.4 GHz airtime
+                    let _ = adapter_proxy.set("org.bluez.Adapter1", "Discoverable", !wifi_now);
+                }
                 if !wifi_now {
                     backoff_idx = 0;
                     if let Ok(mut g) = next_page_at.lock() {

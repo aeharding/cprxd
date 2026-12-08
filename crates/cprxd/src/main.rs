@@ -15,7 +15,9 @@ use cprx_hid::udp_bridge::{DEFAULT_HID_UDP_ADDR, spawn_hid_udp_bridge};
 use cprx_iap2::bt_cache::parse_mac;
 use cprx_media::mixer::AudioMixerHandle;
 use cprx_mfi::MfiProvider;
+#[cfg(target_os = "linux")]
 use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
+#[cfg(target_os = "linux")]
 use cprx_rtsp::mdns::MdnsServiceConfig;
 use cprx_rtsp::netinfo::{parse_mac_str, query_iface};
 use cprx_rtsp::server::{ActiveSessionControl, spawn_rtsp_server};
@@ -219,7 +221,7 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} iface={} hci={} rtsp_port={} primary_input={:?} ev_stop_wait={} alsa_dev={} bose_nav_split={}",
+        "version={} neon={} iface={} hci={} rtsp_port={} primary_input={:?} ev_stop_wait={} alsa_dev={} bose_nav_split={} bt_agent={} bt_disc={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg.iface,
@@ -228,7 +230,9 @@ fn main() -> ExitCode {
         cfg.primary_input,
         cfg.ev_stop_wait,
         cfg.alsa_dev,
-        cfg.bose_nav_split
+        cfg.bose_nav_split,
+        cfg.bt_manage_agent,
+        cfg.bt_manage_discoverable
     );
 
     if let Err(e) = aead::self_test() {
@@ -436,6 +440,8 @@ fn main() -> ExitCode {
             wifi_passphrase: cfg.pass.as_str().to_string(),
             wifi_channel: cfg.channel,
             firmware_version: env!("CARGO_PKG_VERSION").to_string(),
+            manage_agent: cfg.bt_manage_agent,
+            manage_discoverable: cfg.bt_manage_discoverable,
         };
         let state_bt = Arc::clone(&state);
         let ctl = cprx_iap2::bluez::dbus_impl::spawn_bluez_manager(

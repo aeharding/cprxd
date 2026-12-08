@@ -319,14 +319,16 @@ impl ActiveSessionControl {
         }
     }
 
-    fn clear_if_same(&self, stop: &Arc<AtomicBool>) {
+    fn clear_if_same(&self, stop: &Arc<AtomicBool>) -> bool {
         if let Ok(mut guard) = self.inner.lock()
             && guard
                 .as_ref()
                 .is_some_and(|a| Arc::ptr_eq(&a.stop, stop))
         {
             *guard = None;
+            return true;
         }
+        false
     }
 }
 
@@ -349,9 +351,10 @@ pub fn spawn_rtsp_server(
             while !daemon_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer_addr)) => {
+                        // Defer `session_ctl.install(...)` until AFTER HAP Pair-Verify M4 succeeds
+                        // so an unauthenticated TCP connection cannot hijack or kill an active session.
                         let sess_stop = Arc::new(AtomicBool::new(false));
                         let wifi_link = Arc::new(Mutex::new(None));
-                        session_ctl.install(Arc::clone(&sess_stop), Arc::clone(&wifi_link));
 
                         let store_c = Arc::clone(&store);
                         let mfi_c = mfi.clone();
@@ -433,6 +436,7 @@ fn handle_rtsp_connection(
     let mut pair_setup = PairSetupSession::new();
     let mut pair_verify = PairVerifySession::new();
     let mut shared_secret: Option<[u8; 32]> = None;
+    let mut session_installed = false;
     let mut event_tx: Option<ReverseEventSender> = None;
     let mut device_name: Option<String> = None;
     let mut modes = WireModesState::initial();
@@ -454,9 +458,19 @@ fn handle_rtsp_connection(
             };
             let prc = unsafe { libc::poll(&mut pfd, 1, 250) };
             if prc == 0 {
-                // Keepalive watchdog once session is live (feedback arrives every ~2 s; 15 s grace)
-                if session_live && last_activity.elapsed() >= Duration::from_secs(15) {
-                    disconnect_reason = "keepalive_timeout";
+                // Keepalive watchdog once session is live (15 s), plus 60 s idle cap pre-auth
+                // so stray unauthenticated TCP sockets cannot linger indefinitely.
+                let idle_limit = if session_live {
+                    Duration::from_secs(15)
+                } else {
+                    Duration::from_secs(60)
+                };
+                if last_activity.elapsed() >= idle_limit {
+                    disconnect_reason = if session_live {
+                        "keepalive_timeout"
+                    } else {
+                        "preauth_idle_timeout"
+                    };
                     break;
                 }
                 continue;
@@ -573,6 +587,8 @@ fn handle_rtsp_connection(
                     conn.upgrade_hap(HapStreamCipher::new(derive_control_keys(
                         &res.shared_secret,
                     )));
+                    session_ctl.install(Arc::clone(&sess_stop), Arc::clone(&wifi_iap2_link));
+                    session_installed = true;
                 }
             }
             ("POST", "/auth-setup") => {
@@ -604,6 +620,13 @@ fn handle_rtsp_connection(
                 }
             }
             ("SETUP", _) => {
+                let Some(secret) = shared_secret.filter(|_| conn.is_encrypted()) else {
+                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    if conn.write_all_rtsp(&resp.encode()).is_err() {
+                        break;
+                    }
+                    continue;
+                };
                 let Ok(req_pl) = bplist::decode(&req.body) else {
                     let _ = conn.write_all_rtsp(
                         &RtspResponse::status(400, "Bad Request", &cseq).encode(),
@@ -614,7 +637,7 @@ fn handle_rtsp_connection(
                     &req_pl,
                     peer_ip,
                     peer_scope,
-                    shared_secret,
+                    secret,
                     &mut device_name,
                     &mut event_tx,
                     &session_ctl,
@@ -632,6 +655,13 @@ fn handle_rtsp_connection(
                 }
             }
             ("RECORD", _) => {
+                if !conn.is_encrypted() || shared_secret.is_none() {
+                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    if conn.write_all_rtsp(&resp.encode()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 if !session_live {
                     session_live = true;
                     let tx = event_tx.clone().unwrap_or_default();
@@ -644,6 +674,13 @@ fn handle_rtsp_connection(
                 }
             }
             ("FLUSH", _) => {
+                if !conn.is_encrypted() || shared_secret.is_none() {
+                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    if conn.write_all_rtsp(&resp.encode()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 cb.on_flush_audio();
                 let resp = RtspResponse::ok(&cseq, None, Vec::new());
                 if conn.write_all_rtsp(&resp.encode()).is_err() {
@@ -651,6 +688,13 @@ fn handle_rtsp_connection(
                 }
             }
             ("POST", "/feedback") => {
+                if !conn.is_encrypted() || shared_secret.is_none() {
+                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    if conn.write_all_rtsp(&resp.encode()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let empty = bplist::encode(&Plist::dict(vec![])).unwrap_or_default();
                 let resp = RtspResponse::ok(
                     &cseq,
@@ -662,6 +706,13 @@ fn handle_rtsp_connection(
                 }
             }
             ("POST", "/command") => {
+                if !conn.is_encrypted() || shared_secret.is_none() {
+                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    if conn.write_all_rtsp(&resp.encode()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let resp_pl = handle_command(
                     &req,
                     &mut modes,
@@ -683,6 +734,13 @@ fn handle_rtsp_connection(
                 }
             }
             ("TEARDOWN", _) => {
+                if !conn.is_encrypted() || shared_secret.is_none() {
+                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    if conn.write_all_rtsp(&resp.encode()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let mut full_teardown = true;
                 if !req.body.is_empty()
                     && let Ok(pl) = bplist::decode(&req.body)
@@ -707,6 +765,13 @@ fn handle_rtsp_connection(
                 }
             }
             ("GET_PARAMETER" | "SET_PARAMETER" | "POST", _) => {
+                if !conn.is_encrypted() || shared_secret.is_none() {
+                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    if conn.write_all_rtsp(&resp.encode()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let resp = RtspResponse::ok(&cseq, None, Vec::new());
                 if conn.write_all_rtsp(&resp.encode()).is_err() {
                     break;
@@ -721,17 +786,16 @@ fn handle_rtsp_connection(
         }
     }
 
-    // Clean teardown of all session resources
+    // Clean teardown of session resources (ONLY if this connection owned the active session!)
     sess_stop.store(true, Ordering::SeqCst);
     if let Some(tx) = event_tx {
         tx.close();
     }
-    cb.on_teardown_screen();
-    cb.on_teardown_audio(100);
-    cb.on_teardown_audio(101);
-    cb.on_teardown_audio(102);
-    session_ctl.clear_if_same(&sess_stop);
-    if session_live || shared_secret.is_some() {
+    if session_installed && session_ctl.clear_if_same(&sess_stop) {
+        cb.on_teardown_screen();
+        cb.on_teardown_audio(100);
+        cb.on_teardown_audio(101);
+        cb.on_teardown_audio(102);
         cb.on_session_ended(disconnect_reason);
     }
 }
@@ -741,7 +805,7 @@ fn handle_setup(
     req_pl: &Plist,
     peer_ip: IpAddr,
     peer_scope: u32,
-    shared_secret: Option<[u8; 32]>,
+    secret: [u8; 32],
     device_name: &mut Option<String>,
     event_tx: &mut Option<ReverseEventSender>,
     session_ctl: &ActiveSessionControl,
@@ -750,7 +814,6 @@ fn handle_setup(
 ) -> Plist {
     // Case 1: Stream SETUP (contains "streams" array)
     if let Some(streams) = req_pl.get("streams").and_then(Plist::as_array) {
-        let secret = shared_secret.unwrap_or([0u8; 32]);
         let mut resp_streams = Vec::with_capacity(streams.len());
 
         for s in streams {
@@ -830,7 +893,6 @@ fn handle_setup(
         .get("timingPort")
         .and_then(Plist::as_u64)
         .unwrap_or(0) as u16;
-    let secret = shared_secret.unwrap_or([0u8; 32]);
 
     let stop_for_ev = Arc::clone(sess_stop);
     let event_port = match spawn_reverse_event_channel(

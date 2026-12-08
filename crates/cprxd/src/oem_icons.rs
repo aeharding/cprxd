@@ -2,8 +2,10 @@
 //! Fail-closed OEM return icon PNG loader and IEEE CRC-32 validator
 //! (`docs/GREENLIGHT_IPC_ABI.md` §3.3.6).
 
-use std::fs::{self, File};
+use std::fs::{self, OpenOptions};
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Component, Path};
 
 pub const MAX_OEM_ICON_BYTES: usize = 512 * 1024;
@@ -123,18 +125,29 @@ pub fn validate_oem_png(bytes: &[u8]) -> Result<u16, &'static str> {
 pub fn load_oem_icon_file(path: &Path, prerendered: bool) -> Result<ValidatedOemIcon, &'static str> {
     let path_str = path.to_str().ok_or("non-utf8 icon path")?;
     validate_path(path_str)?;
-    let meta = fs::symlink_metadata(path).map_err(|_| "stat icon failed")?;
-    if !meta.file_type().is_file() {
+    let link_meta = fs::symlink_metadata(path).map_err(|_| "stat icon failed")?;
+    if !link_meta.file_type().is_file() {
         return Err("icon path is not a regular file (symlinks rejected)");
     }
-    if meta.len() as usize > MAX_OEM_ICON_BYTES {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let file = opts.open(path).map_err(|_| "open icon failed")?;
+    let meta = file.metadata().map_err(|_| "fstat icon failed")?;
+    if !meta.file_type().is_file() {
+        return Err("icon path is not a regular file");
+    }
+    if meta.len() > MAX_OEM_ICON_BYTES as u64 {
         return Err("icon exceeds 512 KiB");
     }
-    let file = File::open(path).map_err(|_| "open icon failed")?;
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_OEM_ICON_BYTES));
     file.take((MAX_OEM_ICON_BYTES as u64) + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| "read icon failed")?;
+    if bytes.len() > MAX_OEM_ICON_BYTES {
+        return Err("icon exceeds 512 KiB");
+    }
     let px = validate_oem_png(&bytes)?;
     Ok(ValidatedOemIcon {
         width_px: px,

@@ -8,7 +8,7 @@ use ed25519_dalek::{SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -82,12 +82,15 @@ fn default_format_for_path(path: &Path) -> StoreFormat {
 }
 
 impl PairingStore {
-    /// Loads bench override (`/tmp/cprxd-bench-keys.json`) if present, otherwise loads or
-    /// initializes `primary_path` (auto-detecting JSON `'{'` vs binary `0x53` `homekit.bin`).
+    /// Loads bench override (`/tmp/cprxd-bench-keys.json`) ONLY when fail-closed opt-in
+    /// `GREENLIGHT_BENCH_KEYS=1` is set and the file exists; otherwise loads or initializes
+    /// `primary_path` (auto-detecting JSON `'{'` vs binary `0x53` `homekit.bin`).
     pub fn load_with_bench_override(primary_path: &Path) -> Result<Self, HapError> {
-        let bench = Path::new(DEFAULT_BENCH_KEYS_PATH);
-        if bench.is_file() {
-            return Self::load_existing(bench);
+        if std::env::var("GREENLIGHT_BENCH_KEYS").ok().as_deref() == Some("1") {
+            let bench = Path::new(DEFAULT_BENCH_KEYS_PATH);
+            if bench.is_file() {
+                return Self::load_existing(bench);
+            }
         }
         Self::load_or_init(primary_path)
     }
@@ -116,19 +119,37 @@ impl PairingStore {
 
     /// Auto-detects format by peeking first byte: `'{'` -> JSON, `0x53` -> binary `homekit.bin`.
     pub fn load_existing(path: &Path) -> Result<Self, HapError> {
-        let meta = fs::metadata(path)?;
-        if meta.len() as usize > MAX_KEY_FILE_BYTES {
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW);
+        let file = opts.open(path)?;
+        let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(HapError::InvalidFormat(
+                "key file is not a regular file".into(),
+            ));
+        }
+        if meta.len() > MAX_KEY_FILE_BYTES as u64 {
             return Err(HapError::InvalidFormat("key file exceeds 64 KiB".into()));
         }
-        let raw = fs::read(path)?;
+        let mut raw = Vec::with_capacity((meta.len() as usize).min(MAX_KEY_FILE_BYTES));
+        file.take((MAX_KEY_FILE_BYTES as u64) + 1)
+            .read_to_end(&mut raw)?;
+        if raw.len() > MAX_KEY_FILE_BYTES {
+            raw.zeroize();
+            return Err(HapError::InvalidFormat("key file exceeds 64 KiB".into()));
+        }
         let first_non_ws = raw.iter().copied().find(|b| !b.is_ascii_whitespace());
-        match first_non_ws {
+        let res = match first_non_ws {
             Some(b'{') => Self::parse_json(path, &raw),
             _ if raw.first() == Some(&PKCS8_V2_ED25519_LEN) => Self::parse_homekit_bin(path, &raw),
             _ => Err(HapError::InvalidFormat(
                 "unrecognized pairing store header (expected '{' JSON or 0x53 homekit.bin)".into(),
             )),
-        }
+        };
+        raw.zeroize();
+        res
     }
 
     fn parse_json(path: &Path, raw: &[u8]) -> Result<Self, HapError> {
@@ -145,11 +166,12 @@ impl PairingStore {
         if disk.device_id.trim().is_empty() || disk.device_id.len() > 64 {
             return Err(HapError::InvalidFormat("invalid device_id".into()));
         }
-        let seed_bytes = from_hex_32(&disk.ed25519_seed_hex)?;
+        let mut seed_bytes = from_hex_32(&disk.ed25519_seed_hex)?;
         let expected_pub = from_hex_32(&disk.ed25519_public_hex)?;
         let signing = SigningKey::from_bytes(&seed_bytes);
         let derived_pub = signing.verifying_key().to_bytes();
         if derived_pub != expected_pub {
+            seed_bytes.zeroize();
             return Err(HapError::InvalidFormat(
                 "ed25519_public_hex does not match ed25519_seed_hex".into(),
             ));
@@ -164,11 +186,14 @@ impl PairingStore {
             controllers.push((c.id, pk));
         }
 
+        let secret = SecretSeed(seed_bytes);
+        seed_bytes.zeroize();
+
         Ok(Self {
             path: path.to_path_buf(),
             format: StoreFormat::Json,
             device_id: disk.device_id,
-            seed: SecretSeed(seed_bytes),
+            seed: secret,
             public_key: derived_pub,
             controllers,
         })
@@ -190,16 +215,18 @@ impl PairingStore {
                 "invalid PKCS#8v2 Ed25519 DER structure".into(),
             ));
         }
-        let seed_bytes: [u8; 32] = raw[17..49].try_into().unwrap();
+        let mut seed_bytes: [u8; 32] = raw[17..49].try_into().unwrap();
         let stored_pub: [u8; 32] = raw[52..84].try_into().unwrap();
         let signing = SigningKey::from_bytes(&seed_bytes);
         let derived_pub = signing.verifying_key().to_bytes();
         if derived_pub != stored_pub {
+            seed_bytes.zeroize();
             return Err(HapError::InvalidFormat(
                 "homekit.bin Ed25519 public key mismatch".into(),
             ));
         }
         if raw[84] != 0x10 {
+            seed_bytes.zeroize();
             return Err(HapError::InvalidFormat("bad acc_uuid_len byte".into()));
         }
         let acc_uuid: [u8; 16] = raw[85..101].try_into().unwrap();
@@ -207,10 +234,12 @@ impl PairingStore {
 
         let count = usize::from(raw[101]);
         if count > 127 {
+            seed_bytes.zeroize();
             return Err(HapError::InvalidFormat("unsupported multi-byte controller count".into()));
         }
         let expected_len = 102 + 49 * count;
         if raw.len() != expected_len {
+            seed_bytes.zeroize();
             return Err(HapError::InvalidFormat(format!(
                 "homekit.bin length mismatch: got {}, expected {expected_len} for {count} controllers",
                 raw.len()
@@ -221,6 +250,7 @@ impl PairingStore {
         for i in 0..count {
             let off = 102 + 49 * i;
             if raw[off] != 0x10 {
+                seed_bytes.zeroize();
                 return Err(HapError::InvalidFormat("bad ctrl uuid_len byte".into()));
             }
             let cid_bytes: [u8; 16] = raw[off + 1..off + 17].try_into().unwrap();
@@ -230,11 +260,14 @@ impl PairingStore {
             }
         }
 
+        let secret = SecretSeed(seed_bytes);
+        seed_bytes.zeroize();
+
         Ok(Self {
             path: path.to_path_buf(),
             format: StoreFormat::BinaryHomekitBin,
             device_id,
-            seed: SecretSeed(seed_bytes),
+            seed: secret,
             public_key: derived_pub,
             controllers,
         })
@@ -247,11 +280,13 @@ impl PairingStore {
         let public_key = signing.verifying_key().to_bytes();
         let device_id = generate_uuid_v4()?;
         let format = default_format_for_path(&path);
+        let secret = SecretSeed(seed);
+        seed.zeroize();
         Ok(Self {
             path,
             format,
             device_id,
-            seed: SecretSeed(seed),
+            seed: secret,
             public_key,
             controllers: Vec::new(),
         })
@@ -363,7 +398,7 @@ impl PairingStore {
         let mut payload: Vec<u8> = match self.format {
             StoreFormat::BinaryHomekitBin => self.serialize_homekit_bin()?,
             StoreFormat::Json => {
-                let disk = KeyFileDisk {
+                let mut disk = KeyFileDisk {
                     version: KEY_FILE_VERSION,
                     device_id: self.device_id.clone(),
                     ed25519_seed_hex: to_hex(&self.seed.0),
@@ -377,8 +412,10 @@ impl PairingStore {
                         })
                         .collect(),
                 };
-                let mut s = serde_json::to_string_pretty(&disk)
-                    .map_err(|e| HapError::InvalidFormat(format!("serialize key JSON: {e}")))?;
+                let encoded = serde_json::to_string_pretty(&disk)
+                    .map_err(|e| HapError::InvalidFormat(format!("serialize key JSON: {e}")));
+                disk.ed25519_seed_hex.zeroize();
+                let mut s = encoded?;
                 s.push('\n');
                 s.into_bytes()
             }
@@ -387,16 +424,23 @@ impl PairingStore {
         let mut tmp_os = self.path.as_os_str().to_os_string();
         tmp_os.push(".tmp");
         let tmp_path = PathBuf::from(tmp_os);
+        let _ = fs::remove_file(&tmp_path);
 
         let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
-        opts.mode(0o600);
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(&payload)?;
-        f.sync_all()?;
-        drop(f);
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let write_res = (|| -> std::io::Result<()> {
+            let mut f = opts.open(&tmp_path)?;
+            f.write_all(&payload)?;
+            f.sync_all()?;
+            Ok(())
+        })();
         payload.zeroize();
+        if let Err(e) = write_res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(HapError::Io(e));
+        }
 
         fs::rename(&tmp_path, &self.path)?;
         if let Some(parent) = self.path.parent()

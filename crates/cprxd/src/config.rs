@@ -86,6 +86,8 @@ pub struct EnvConfig {
     pub iap2_route_guidance: bool,
     pub iap2_call_state: bool,
     pub bt_disable_on_iap2: bool,
+    pub bt_manage_agent: bool,
+    pub bt_manage_discoverable: bool,
     pub bench_gps: bool,
     pub verbose: bool,
     pub rtsp_port: u16,
@@ -112,6 +114,8 @@ impl fmt::Debug for EnvConfig {
             .field("ev_ac_vo", &self.ev_ac_vo)
             .field("touch_resample", &self.touch_resample)
             .field("bose_nav_split", &self.bose_nav_split)
+            .field("bt_manage_agent", &self.bt_manage_agent)
+            .field("bt_manage_discoverable", &self.bt_manage_discoverable)
             .field("bench_gps", &self.bench_gps)
             .field("verbose", &self.verbose)
             .finish()
@@ -249,6 +253,8 @@ impl EnvConfig {
             iap2_route_guidance: parse_bool_env("GL_IAP2_ROUTE_GUIDANCE", true),
             iap2_call_state: parse_bool_env("GL_IAP2_CALL_STATE", true),
             bt_disable_on_iap2: parse_bool_env("GL_BT_DISABLE_ON_IAP2", true),
+            bt_manage_agent: parse_bool_env("GL_BT_MANAGE_AGENT", false),
+            bt_manage_discoverable: parse_bool_env("GL_BT_MANAGE_DISCOVERABLE", false),
             bench_gps: bench_gps_enabled_from(env::var("GREENLIGHT_BENCH_GPS").ok().as_deref()),
             verbose: parse_bool_env("GL_VERBOSE", false),
             rtsp_port: env::var("GL_RTSP_PORT")

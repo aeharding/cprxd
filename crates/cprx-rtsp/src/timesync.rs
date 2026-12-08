@@ -79,19 +79,29 @@ pub fn parse_timesync_response(pkt: &[u8], t4_ntp: u64) -> Option<TimeSyncSample
     if pkt.len() < TIMESYNC_PKT_LEN || pkt[1] != PT_TIMESYNC_RESP {
         return None;
     }
-    let t1 = ntp_to_ns(u64::from_be_bytes(pkt[8..16].try_into().ok()?)) as i64;
-    let t2 = ntp_to_ns(u64::from_be_bytes(pkt[16..24].try_into().ok()?)) as i64;
-    let t3 = ntp_to_ns(u64::from_be_bytes(pkt[24..32].try_into().ok()?)) as i64;
-    let t4 = ntp_to_ns(t4_ntp) as i64;
-    let rtt_ns = (t4 - t1) - (t3 - t2);
-    let offset_ns = ((t2 - t1) + (t3 - t4)) / 2;
+    let t1 = i128::from(ntp_to_ns(u64::from_be_bytes(pkt[8..16].try_into().ok()?)));
+    let t2 = i128::from(ntp_to_ns(u64::from_be_bytes(pkt[16..24].try_into().ok()?)));
+    let t3 = i128::from(ntp_to_ns(u64::from_be_bytes(pkt[24..32].try_into().ok()?)));
+    let t4 = i128::from(ntp_to_ns(t4_ntp));
+    let rtt_ns = i64::try_from((t4 - t1) - (t3 - t2)).ok()?;
+    let offset_ns = i64::try_from(((t2 - t1) + (t3 - t4)) / 2).ok()?;
     Some(TimeSyncSample { rtt_ns, offset_ns })
 }
 
 fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
+    #[cfg(target_os = "linux")]
     let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    #[cfg(not(target_os = "linux"))]
+    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
+    }
+    #[cfg(not(target_os = "linux"))]
+    unsafe {
+        let flags = libc::fcntl(fd, libc::F_GETFD);
+        if flags >= 0 {
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+        }
     }
     let zero: libc::c_int = 0;
     unsafe {
@@ -240,5 +250,14 @@ mod tests {
             0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
         assert_eq!(pkt, expected);
+    }
+
+    #[test]
+    fn timesync_extreme_untrusted_timestamps_do_not_overflow() {
+        let pkt = encode_timesync_response(0, u64::MAX, 0);
+        // Must cleanly return Some or None without panicking on i64 overflow
+        let _ = parse_timesync_response(&pkt, u64::MAX);
+        let pkt2 = encode_timesync_response(u64::MAX, 0, u64::MAX);
+        let _ = parse_timesync_response(&pkt2, 0);
     }
 }

@@ -176,6 +176,9 @@ impl MixerCore {
     }
 
     pub fn set_nav_gain_db(&mut self, gain_db: f32) {
+        if !gain_db.is_finite() {
+            return;
+        }
         let clamped = gain_db.clamp(-24.0, 12.0);
         self.nav_gain_linear = 10f32.powf(clamped / 20.0);
     }
@@ -211,6 +214,9 @@ impl MixerCore {
     }
 
     pub fn on_duck_audio(&mut self, volume: f64, duration_ms: f64, now_ms: u64) -> MixerEdgeEvents {
+        if !volume.is_finite() {
+            return MixerEdgeEvents::default();
+        }
         let target = (volume as f32).clamp(0.0, 1.0);
         self.set_duck_ramp(target, duration_ms);
         if target < 0.99 {
@@ -229,7 +235,12 @@ impl MixerCore {
     }
 
     fn set_duck_ramp(&mut self, target: f32, duration_ms: f64) {
-        let dur_ms = duration_ms.clamp(10.0, 2_000.0) as f32;
+        let safe_dur = if duration_ms.is_finite() {
+            duration_ms
+        } else {
+            200.0
+        };
+        let dur_ms = safe_dur.clamp(10.0, 2_000.0) as f32;
         let frames = ((MIXER_RATE_HZ as f32) * dur_ms / 1000.0).max(1.0);
         self.duck_target = target;
         self.duck_step_per_frame = (target - self.duck_gain) / frames;
@@ -707,5 +718,22 @@ mod tests {
         // Left = nav_mono (8000), Right = ducked media_mono (0.5 * (5000 + 1000) = 3000)
         assert!((split_l - 8000).abs() <= 5, "expected nav L=8000, got {split_l}");
         assert!((split_r - 3000).abs() <= 5, "expected media mono R=3000, got {split_r}");
+    }
+
+    #[test]
+    fn non_finite_duck_and_nav_gain_inputs_are_ignored() {
+        let mut m = MixerCore::new(true);
+        m.set_nav_gain_db(f32::NAN);
+        m.set_nav_gain_db(f32::INFINITY);
+        assert!(m.nav_gain_linear.is_finite());
+
+        m.on_duck_audio(f64::NAN, f64::NAN, 100);
+        m.on_unduck_audio(f64::INFINITY, 200);
+        let mut out = [0i16; PERIOD_FRAMES * 2];
+        let media = vec![4000i16; PREFILL_FRAMES * 4];
+        m.push_pcm(MixerLane::Media, &media, 200);
+        let (had, _) = m.mix_period(&mut out, 210);
+        assert!(had);
+        assert_eq!(out[0], 4000);
     }
 }

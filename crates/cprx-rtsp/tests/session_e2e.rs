@@ -377,11 +377,44 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
     assert_eq!(cb.oem_return_taps.load(Ordering::SeqCst), 1);
 
+    // 7b. Security check (P0-1): stray unauthenticated TCP client trying SETUP/TEARDOWN/RECORD
+    //     MUST receive 470 and MUST NOT hijack or tear down the active CarPlay session!
+    {
+        let stray = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        stray
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut stray_conn = RtspConn::new(stray);
+        for (method, uri, cseq) in [
+            ("SETUP", "rtsp://127.0.0.1/1", 1),
+            ("RECORD", "rtsp://127.0.0.1/1", 2),
+            ("FLUSH", "rtsp://127.0.0.1/1", 3),
+            ("POST", "/feedback", 4),
+            ("POST", "/command", 5),
+            ("TEARDOWN", "rtsp://127.0.0.1/1", 6),
+        ] {
+            stray_conn
+                .write_all_rtsp(&encode_rtsp_request(method, uri, cseq, None, &[]))
+                .unwrap();
+            let r = stray_conn.read_response().unwrap().unwrap();
+            assert_eq!(
+                r.status_code, 470,
+                "unauthenticated {method} {uri} must return 470"
+            );
+        }
+        // Drop stray TCP socket and verify active session is 100% undisturbed!
+    }
+    std::thread::sleep(Duration::from_millis(50));
+    assert!(!cb.session_ended.load(Ordering::SeqCst));
+    conn.write_all_rtsp(&encode_rtsp_request("POST", "/feedback", 8, None, &[]))
+        .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+
     // 8. TEARDOWN -> clean session end
     conn.write_all_rtsp(&encode_rtsp_request(
         "TEARDOWN",
         "rtsp://127.0.0.1/1",
-        8,
+        9,
         None,
         &[],
     ))
