@@ -68,18 +68,19 @@ pub fn prioritized_peer_addrs(peer: &CarPlayCtrlPeer, if_index: u32) -> Vec<Sock
     link_local
 }
 
-/// Performs one synchronous `GET /ctrl-int/1/connect` HTTP invite to `addr` (3 s timeout).
+/// Performs one synchronous `GET /ctrl-int/1/connect` HTTP invite to `addr` (1 s connect,
+/// 1.5 s read timeout, returning immediately once `\r\n\r\n` arrives without waiting for EOF).
 /// Returns the first HTTP status line on success.
 pub fn send_connect_invite(
     addr: SocketAddr,
     port: u16,
     receiver_mac: [u8; 6],
 ) -> Result<String, String> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(3))
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1000))
         .map_err(|e| format!("connect {addr}: {e}"))?;
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
 
     let req = build_connect_invite_http(port, receiver_mac);
     stream
@@ -92,7 +93,13 @@ pub fn send_connect_invite(
     while resp.len() < 2048 {
         match stream.read(&mut buf) {
             Ok(0) => break,
-            Ok(n) => resp.extend_from_slice(&buf[..n]),
+            Ok(n) => {
+                resp.extend_from_slice(&buf[..n]);
+                // Return immediately once HTTP response headers finish (never stall waiting for EOF!)
+                if resp.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(_) => break,
         }
@@ -117,6 +124,7 @@ struct PeerRecord {
 #[derive(Clone)]
 pub struct CarPlayCtrlInviter {
     peers: Arc<(Mutex<HashMap<String, PeerRecord>>, Condvar)>,
+    iface_state: Arc<Mutex<([u8; 6], u32)>>,
 }
 
 impl CarPlayCtrlInviter {
@@ -132,7 +140,9 @@ impl CarPlayCtrlInviter {
     {
         let peers: Arc<(Mutex<HashMap<String, PeerRecord>>, Condvar)> =
             Arc::new((Mutex::new(HashMap::new()), Condvar::new()));
+        let iface_state = Arc::new(Mutex::new((receiver_mac, if_index)));
         let peers_t = Arc::clone(&peers);
+        let iface_t = Arc::clone(&iface_state);
 
         let _ = thread::Builder::new()
             .name("cprx-cp-ctrl".into())
@@ -141,13 +151,13 @@ impl CarPlayCtrlInviter {
                     if session_ctl.is_active() {
                         let (lock, cv) = &*peers_t;
                         if let Ok(g) = lock.lock() {
-                            let _ = cv.wait_timeout(g, Duration::from_millis(250));
+                            let _ = cv.wait_timeout(g, Duration::from_millis(100));
                         }
                         continue;
                     }
 
                     // Select any peer due for an invite attempt (prune peers unseen > 60 s)
-                    let due_peer: Option<CarPlayCtrlPeer> = {
+                    let due_peer: Option<(String, CarPlayCtrlPeer)> = {
                         let (lock, cv) = &*peers_t;
                         let Ok(mut map) = lock.lock() else {
                             break;
@@ -160,30 +170,38 @@ impl CarPlayCtrlInviter {
                             .map(|(k, _)| k.clone());
                         if let Some(k) = found_key {
                             let rec = map.get_mut(&k).unwrap();
-                            rec.next_try = now + Duration::from_millis(1500);
-                            Some(rec.peer.clone())
+                            rec.next_try = now + Duration::from_millis(1200);
+                            Some((k, rec.peer.clone()))
                         } else {
-                            let _ = cv.wait_timeout(map, Duration::from_millis(250));
+                            let _ = cv.wait_timeout(map, Duration::from_millis(50));
                             None
                         }
                     };
 
-                    if let Some(peer) = due_peer {
+                    if let Some((key, peer)) = due_peer {
                         if session_ctl.is_active() {
                             continue;
                         }
-                        let candidates = prioritized_peer_addrs(&peer, if_index);
+                        let (cur_mac, cur_if_index) = iface_t
+                            .lock()
+                            .map(|g| *g)
+                            .unwrap_or((receiver_mac, if_index));
+                        let candidates = prioritized_peer_addrs(&peer, cur_if_index);
+                        let mut got_200 = false;
                         for addr in candidates {
                             if stop.load(Ordering::Relaxed) || session_ctl.is_active() {
                                 break;
                             }
-                            match send_connect_invite(addr, peer.port, receiver_mac) {
+                            match send_connect_invite(addr, peer.port, cur_mac) {
                                 Ok(status) => {
+                                    if status.contains("200") {
+                                        got_200 = true;
+                                    }
                                     on_log(&format!(
                                         "CARPLAY_CTRL_INVITE: peer={} addr={} dev_id={} status=\"{}\"",
                                         peer.instance,
                                         addr,
-                                        mac_bytes_to_u48_decimal(receiver_mac),
+                                        mac_bytes_to_u48_decimal(cur_mac),
                                         status
                                     ));
                                     break;
@@ -196,11 +214,27 @@ impl CarPlayCtrlInviter {
                                 }
                             }
                         }
+                        // Retry fast (300 ms) if invite errored or returned non-200
+                        if !got_200 {
+                            let (lock, _) = &*peers_t;
+                            if let Ok(mut map) = lock.lock()
+                                && let Some(rec) = map.get_mut(&key)
+                            {
+                                rec.next_try = Instant::now() + Duration::from_millis(300);
+                            }
+                        }
                     }
                 }
             });
 
-        Self { peers }
+        Self { peers, iface_state }
+    }
+
+    /// Updates live `(receiver_mac, if_index)` once `wlan0` is ready after early boot.
+    pub fn update_iface(&self, receiver_mac: [u8; 6], if_index: u32) {
+        if let Ok(mut g) = self.iface_state.lock() {
+            *g = (receiver_mac, if_index);
+        }
     }
 
     /// Registers or refreshes a resolved `_carplay-ctrl._tcp` peer and wakes the inviter immediately.

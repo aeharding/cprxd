@@ -111,12 +111,17 @@ where
     let mut wifi_sent_at: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) && link.phase() != LinkPhase::Closed {
+        let poll_ms = if link.phase() == LinkPhase::Detecting {
+            50
+        } else {
+            200
+        };
         let mut pfd = libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        let rc = unsafe { libc::poll(&mut pfd, 1, 200) };
+        let rc = unsafe { libc::poll(&mut pfd, 1, poll_ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -178,8 +183,10 @@ where
             }
         }
 
-        // Retry iAP2 detect every 1 s if peer hasn't echoed yet
-        if link.phase() == LinkPhase::Detecting && last_detect.elapsed() >= Duration::from_secs(1) {
+        // Retry iAP2 detect every 200 ms if peer hasn't echoed yet (fast cold-boot attach)
+        if link.phase() == LinkPhase::Detecting
+            && last_detect.elapsed() >= Duration::from_millis(200)
+        {
             let det = link.start_detect();
             write_all_fd(fd, &det, &stop).map_err(|e| format!("retry iAP2 detect: {e}"))?;
             last_detect = Instant::now();

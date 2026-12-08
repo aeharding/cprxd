@@ -142,31 +142,37 @@ fn run_self_test_mfi(_cfg: &EnvConfig) -> ExitCode {
     ExitCode::FAILURE
 }
 
-fn init_mfi_provider(cfg: &EnvConfig) -> Option<Arc<dyn MfiProvider>> {
+fn init_mfi_provider_async(cfg: &EnvConfig) -> Option<Arc<dyn MfiProvider>> {
     #[cfg(target_os = "linux")]
     {
-        match cprx_mfi::linux::LinuxMfiI2c::open_cached(
-            &cfg.mfi_bus,
-            Some(cprx_mfi::MFI_RESET_GPIO),
-        ) {
-            Ok(m) => {
-                let info = m.chip_info();
-                cprx_life!(
-                    "MFI_READY",
-                    "bus={} ver=0x{:02x} proto={}.{} cert_len={}",
-                    cfg.mfi_bus,
-                    info.device_version,
-                    info.proto_major,
-                    info.proto_minor,
-                    m.certificate_der().len()
-                );
-                Some(m.into_shared())
-            }
-            Err(e) => {
-                cprx_life!("CARPLAY_MFI_ERROR", "bus={} err={e}", cfg.mfi_bus);
-                None
-            }
-        }
+        let bus = cfg.mfi_bus.clone();
+        let bus_done = cfg.mfi_bus.clone();
+        let lazy = cprx_mfi::LazyMfiProvider::spawn(
+            move || {
+                cprx_mfi::linux::LinuxMfiI2c::open_cached(&bus, Some(cprx_mfi::MFI_RESET_GPIO))
+                    .map(|m| m.into_shared())
+                    .map_err(|e| format!("{e}"))
+            },
+            move |res| match res {
+                Ok(m) => {
+                    let info = m.chip_info();
+                    log::emit_boot_stage("mfi_ready", Some(&bus_done));
+                    cprx_life!(
+                        "MFI_READY",
+                        "bus={} ver=0x{:02x} proto={}.{} cert_len={}",
+                        bus_done,
+                        info.device_version,
+                        info.proto_major,
+                        info.proto_minor,
+                        m.certificate_der().len()
+                    );
+                }
+                Err(e) => {
+                    cprx_life!("CARPLAY_MFI_ERROR", "bus={} err={e}", bus_done);
+                }
+            },
+        );
+        Some(lazy as Arc<dyn MfiProvider>)
     }
     #[cfg(not(target_os = "linux"))]
     {
@@ -257,7 +263,8 @@ fn main() -> ExitCode {
         }
     };
 
-    let mfi = init_mfi_provider(&cfg);
+    // Start MFi 2.0C GPIO wake + I2C cert read IN PARALLEL with RTSP, mDNS, and BlueZ!
+    let mfi = init_mfi_provider_async(&cfg);
     let iface_info = query_iface(&cfg.iface);
     let wifi_bssid = cfg
         .bssid
@@ -283,6 +290,7 @@ fn main() -> ExitCode {
         Arc::clone(&store),
         session_ctl.clone(),
     );
+    state.prewarm_info_cache();
 
     // 1. Start Continuity NDJSON IPC client loop (/run/greenlight/carplay-continuity.sock)
     spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop));
@@ -372,12 +380,20 @@ fn main() -> ExitCode {
     // 3. Start mDNS responder (_airplay._tcp + _carplay-ctrl._tcp browser & HTTP invite)
     #[cfg(target_os = "linux")]
     {
+        let invite_logged = Arc::new(AtomicBool::new(false));
+        let invite_logged_c = Arc::clone(&invite_logged);
         let inviter = CarPlayCtrlInviter::spawn(
             iface_info.mac,
             iface_info.if_index,
             session_ctl.clone(),
             Arc::clone(&stop),
-            |msg| {
+            move |msg| {
+                if msg.contains("CARPLAY_CTRL_INVITE:")
+                    && msg.contains("200")
+                    && !invite_logged_c.swap(true, Ordering::Relaxed)
+                {
+                    log::emit_boot_stage("ctrl_invite_ok", None);
+                }
                 cprx_life!("CARPLAY_CTRL", "{msg}");
             },
         );
@@ -400,21 +416,34 @@ fn main() -> ExitCode {
             pk_hex,
         };
         let sess_for_mdns = session_ctl.clone();
-        cprx_rtsp::mdns::spawn_mdns_responder(
+        let inviter_for_ann = inviter.clone();
+        let state_for_ann = Arc::clone(&state);
+        let explicit_bssid = cfg.bssid.as_deref().and_then(parse_mac_str);
+        let ctrl_found_logged = Arc::new(AtomicBool::new(false));
+        let mdns_ctl = cprx_rtsp::mdns::spawn_mdns_responder(
             mdns_cfg,
             Arc::clone(&stop),
             move || !sess_for_mdns.is_active(),
-            |info| {
+            move |info| {
+                inviter_for_ann.update_iface(info.mac, info.if_index);
+                state_for_ann.update_wifi_iface(
+                    info.mac_upper_colon(),
+                    explicit_bssid.unwrap_or(info.mac),
+                );
                 log::emit_boot_stage("mdns_announced", Some("_airplay._tcp"));
                 cprx_life!(
                     "MDNS_ANNOUNCED",
-                    "iface={} ipv4={:?} ipv6={:?}",
+                    "iface={} if_index={} ipv4={:?} ipv6={:?}",
                     info.iface,
+                    info.if_index,
                     info.ipv4,
                     info.ipv6_link_local
                 );
             },
             move |peer| {
+                if !ctrl_found_logged.swap(true, Ordering::Relaxed) {
+                    log::emit_boot_stage("mdns_ctrl_found", Some(&peer.instance));
+                }
                 cprx_info!(
                     "mDNS discovered _carplay-ctrl peer={} bt_id={:?} port={} addrs={:?}",
                     peer.instance,
@@ -425,6 +454,9 @@ fn main() -> ExitCode {
                 inviter.on_peer(peer);
             },
         );
+        if let Ok(mut g) = state.mdns_ctl.lock() {
+            *g = Some(mdns_ctl);
+        }
     }
 
     // 4. Start BlueZ D-Bus iAP2 bootstrap manager
@@ -449,6 +481,9 @@ fn main() -> ExitCode {
             Arc::clone(mfi_arc),
             Arc::clone(&stop),
             move |ev| match ev {
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::ProfilesReady => {
+                    log::emit_boot_stage("bluez_profiles_ready", None);
+                }
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::HciReady { adapter_mac } => {
                     if let Some(bytes) = parse_mac(&adapter_mac) {
                         state_bt.update_bt_adapter_mac(adapter_mac.clone(), bytes);
@@ -461,10 +496,22 @@ fn main() -> ExitCode {
                     cprx_info!("BT active page sent to {peer_mac}");
                 }
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::AclConnected { peer_mac } => {
+                    log::emit_boot_stage("iap2_connected", Some(&peer_mac));
                     log::emit_boot_stage("bt_acl_connected", Some(&peer_mac));
                     cprx_life!("BT_IAP2_CONNECTED", "peer_mac={peer_mac}");
                 }
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::Iap2Event { peer_mac, event } => {
+                    match event {
+                        cprx_iap2::control::Iap2Event::Authenticated => {
+                            log::emit_boot_stage("iap2_auth_ok", Some(&peer_mac));
+                        }
+                        cprx_iap2::control::Iap2Event::WifiCredentialsSent => {
+                            log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
+                            // iPhone is joining wlan0 RIGHT NOW -> blast mDNS announce + _carplay-ctrl queries!
+                            state_bt.boost_mdns_discovery();
+                        }
+                        _ => {}
+                    }
                     cprx_life!("BT_IAP2_EVENT", "peer_mac={peer_mac} event={event:?}");
                 }
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::Error(msg) => {

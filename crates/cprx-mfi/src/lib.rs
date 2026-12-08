@@ -9,7 +9,7 @@
 //! - Mutex-serialized hardware RSA challenge signing (`0x20`/`0x21`/`0x10`/`0x11`/`0x12`).
 
 use std::fmt;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 
@@ -147,6 +147,91 @@ impl<B: MfiBus> MfiProvider for CachedMfi<B> {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         sign_challenge_on_bus(&mut *bus, challenge)
+    }
+}
+
+/// Background-initialized MFi provider that hides the ~325 ms GPIO wake + I2C cert read
+/// off the cold-boot critical path while transparently blocking callers only if MFi is
+/// actually needed before initialization completes.
+pub struct LazyMfiProvider {
+    ready: Arc<OnceLock<Result<Arc<dyn MfiProvider>, String>>>,
+    wait: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl LazyMfiProvider {
+    pub fn spawn<FInit, FDone>(init_fn: FInit, on_done: FDone) -> Arc<Self>
+    where
+        FInit: FnOnce() -> Result<Arc<dyn MfiProvider>, String> + Send + 'static,
+        FDone: FnOnce(&Result<Arc<dyn MfiProvider>, String>) + Send + 'static,
+    {
+        let ready = Arc::new(OnceLock::new());
+        let wait = Arc::new((Mutex::new(false), Condvar::new()));
+        let ready_t = Arc::clone(&ready);
+        let wait_t = Arc::clone(&wait);
+
+        if let Err(e) = thread::Builder::new()
+            .name("cprx-mfi-init".into())
+            .spawn(move || {
+                let res = init_fn();
+                on_done(&res);
+                let _ = ready_t.set(res);
+                let (lock, cv) = &*wait_t;
+                let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
+                *done = true;
+                cv.notify_all();
+            })
+        {
+            let _ = ready.set(Err(format!("spawn cprx-mfi-init failed: {e}")));
+            let (lock, cv) = &*wait;
+            let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
+            *done = true;
+            cv.notify_all();
+        }
+
+        Arc::new(Self { ready, wait })
+    }
+
+    fn wait_ready(&self) -> &Result<Arc<dyn MfiProvider>, String> {
+        if let Some(res) = self.ready.get() {
+            return res;
+        }
+        let (lock, cv) = &*self.wait;
+        let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
+        while !*done {
+            done = cv.wait(done).unwrap_or_else(|p| p.into_inner());
+        }
+        // Guaranteed set before `*done = true`
+        self.ready.get().expect("LazyMfiProvider signaled without value")
+    }
+}
+
+impl MfiProvider for LazyMfiProvider {
+    fn chip_info(&self) -> MfiChipInfo {
+        match self.wait_ready() {
+            Ok(p) => p.chip_info(),
+            Err(_) => MfiChipInfo {
+                device_version: 0,
+                firmware_version: 0,
+                proto_major: 0,
+                proto_minor: 0,
+                device_id: 0,
+                cert_len: 0,
+            },
+        }
+    }
+
+    fn certificate_der(&self) -> &[u8] {
+        match self.wait_ready() {
+            Ok(p) => p.certificate_der(),
+            Err(_) => &[],
+        }
+    }
+
+    fn sign_challenge(&self, challenge: &[u8]) -> Result<Vec<u8>, MfiError> {
+        match self.wait_ready() {
+            Ok(p) => p.sign_challenge(challenge),
+            Err(msg) => Err(MfiError::Io(msg.clone())),
+        }
     }
 }
 
@@ -538,5 +623,22 @@ mod tests {
                 error_code: 0x04
             })
         ));
+    }
+
+    #[test]
+    fn lazy_mfi_provider_resolves_background_init_without_blocking_spawn() {
+        let cert = vec![0x30u8; 256];
+        let sig = vec![0x99u8; 128];
+        let cert_c = cert.clone();
+        let sig_c = sig.clone();
+        let lazy = LazyMfiProvider::spawn(
+            move || {
+                thread::sleep(Duration::from_millis(10));
+                Ok(Arc::new(MockMfiProvider::new(cert_c, sig_c)) as Arc<dyn MfiProvider>)
+            },
+            |_| {},
+        );
+        assert_eq!(lazy.certificate_der(), cert.as_slice());
+        assert_eq!(lazy.sign_challenge(&[0xAA; 20]).unwrap(), sig);
     }
 }

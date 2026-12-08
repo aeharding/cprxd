@@ -184,11 +184,19 @@ impl WireModesState {
 /// Callbacks wired by `cprxd` to connect RTSP session events to Media, HID, BlueZ, and Continuity IPC.
 pub trait RtspCallbacks: Send + Sync + 'static {
     fn info_config(&self) -> AccessoryInfoConfig;
+    fn info_bplist_bytes(&self) -> Vec<u8> {
+        let info = build_info_plist(&self.info_config());
+        bplist::encode(&info).unwrap_or_default()
+    }
     fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig>;
     fn ev_ac_vo(&self) -> bool;
     fn oem_return_take_screen(&self) -> bool;
 
+    fn on_rtsp_accepted(&self, _peer: &str) {}
+    fn on_pair_verify_ok(&self, _controller_id: &str) {}
     fn on_pair_verify_failed(&self, reason: &str);
+    fn on_auth_setup_ok(&self) {}
+    fn on_info_sent(&self, _bytes: usize) {}
     fn on_rtsp_setup_start(&self, device_name: Option<&str>);
     fn on_session_live(&self, device_name: Option<String>, event_tx: ReverseEventSender);
     fn on_session_ended(&self, reason: &str);
@@ -435,6 +443,7 @@ fn handle_rtsp_connection(
         }
     };
 
+    cb.on_rtsp_accepted(&peer_addr.to_string());
     cb.on_log_info(&format!("RTSP TCP client connected from {peer_addr}"));
 
     let mut conn = RtspConn::new(stream);
@@ -584,6 +593,7 @@ fn handle_rtsp_connection(
                     break;
                 }
                 if let Some(res) = verified {
+                    cb.on_pair_verify_ok(&res.controller_id);
                     cb.on_log_info(&format!(
                         "HAP Pair-Verify succeeded for controller {}",
                         res.controller_id
@@ -597,9 +607,13 @@ fn handle_rtsp_connection(
                 }
             }
             ("POST", "/auth-setup") => {
+                let mut auth_ok = false;
                 let resp = if let Some(ref m) = mfi {
                     match handle_auth_setup(&req.body, m.as_ref()) {
-                        Ok(out) => RtspResponse::ok(&cseq, Some("application/octet-stream"), out),
+                        Ok(out) => {
+                            auth_ok = true;
+                            RtspResponse::ok(&cseq, Some("application/octet-stream"), out)
+                        }
                         Err(e) => {
                             cb.on_log_info(&format!("auth-setup error: {e}"));
                             RtspResponse::status(470, "Connection Authorization Required", &cseq)
@@ -611,10 +625,13 @@ fn handle_rtsp_connection(
                 if conn.write_all_rtsp(&resp.encode()).is_err() {
                     break;
                 }
+                if auth_ok {
+                    cb.on_auth_setup_ok();
+                }
             }
             ("GET" | "POST", "/info") => {
-                let info = build_info_plist(&cb.info_config());
-                let body = bplist::encode(&info).unwrap_or_default();
+                let body = cb.info_bplist_bytes();
+                let body_len = body.len();
                 let resp = RtspResponse::ok(
                     &cseq,
                     Some("application/x-apple-binary-plist"),
@@ -623,6 +640,7 @@ fn handle_rtsp_connection(
                 if conn.write_all_rtsp(&resp.encode()).is_err() {
                     break;
                 }
+                cb.on_info_sent(body_len);
             }
             ("SETUP", _) => {
                 let Some(secret) = shared_secret.filter(|_| conn.is_encrypted()) else {

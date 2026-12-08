@@ -26,8 +26,9 @@ use cprx_iap2::control::{
 use cprx_media::mixer::{AudioMixerHandle, MixerCallbacks};
 use cprx_media::rtp_audio::{RtpAudioStreamConfig, RtpAudioStreamHandle, spawn_rtp_audio_stream};
 use cprx_media::screen::{ScreenStreamConfig, ScreenStreamHandle, spawn_screen_receiver};
+use cprx_rtsp::bplist;
 use cprx_rtsp::events::{EventPriority, ReverseEventSender};
-use cprx_rtsp::info::{AccessoryInfoConfig, OemIconInfo};
+use cprx_rtsp::info::{AccessoryInfoConfig, OemIconInfo, build_info_plist};
 use cprx_rtsp::server::{
     ActiveSessionControl, AudioStreamSetup, RtspCallbacks, WireModesState,
     build_change_modes_plist,
@@ -65,16 +66,19 @@ impl ContinuityOutbox {
     }
 }
 
+type InfoCacheEntry = ((bool, String, String, String, usize), Vec<u8>);
+
 pub struct SharedRuntimeState {
     pub cfg: EnvConfig,
-    pub wifi_mac_upper: String,
-    pub wifi_bssid: [u8; 6],
+    pub wifi_mac_upper: Mutex<String>,
+    pub wifi_bssid: Mutex<[u8; 6]>,
     pub bt_mac_upper: Mutex<String>,
     pub bt_mac_bytes: Mutex<[u8; 6]>,
     pub night_mode: AtomicBool,
     pub nav_gain_db: Mutex<f32>,
     pub oem_label: Mutex<String>,
     pub oem_icons: Mutex<Vec<ValidatedOemIcon>>,
+    pub info_cache: Mutex<Option<InfoCacheEntry>>,
     pub location_active: AtomicBool,
     pub location_mask: Mutex<LocationMask>,
     pub pll: Arc<VideoFramePll>,
@@ -85,6 +89,8 @@ pub struct SharedRuntimeState {
     pub session_ctl: ActiveSessionControl,
     pub continuity_out: ContinuityOutbox,
     pub store: Arc<Mutex<PairingStore>>,
+    #[cfg(target_os = "linux")]
+    pub mdns_ctl: Mutex<Option<cprx_rtsp::mdns::MdnsControl>>,
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
     pub bt_ctl: Mutex<Option<cprx_iap2::bluez::dbus_impl::BluezControl>>,
 }
@@ -103,14 +109,15 @@ impl SharedRuntimeState {
         let oem_label = cfg.oem_icon_label.clone();
         Arc::new(Self {
             cfg,
-            wifi_mac_upper,
-            wifi_bssid,
+            wifi_mac_upper: Mutex::new(wifi_mac_upper),
+            wifi_bssid: Mutex::new(wifi_bssid),
             bt_mac_upper: Mutex::new(bt_mac_upper),
             bt_mac_bytes: Mutex::new(bt_mac_bytes),
             night_mode: AtomicBool::new(false),
             nav_gain_db: Mutex::new(0.0),
             oem_label: Mutex::new(oem_label),
             oem_icons: Mutex::new(icons),
+            info_cache: Mutex::new(None),
             location_active: AtomicBool::new(false),
             location_mask: Mutex::new(LocationMask::default()),
             pll: Arc::new(VideoFramePll::new()),
@@ -121,9 +128,24 @@ impl SharedRuntimeState {
             session_ctl,
             continuity_out: ContinuityOutbox::default(),
             store,
+            #[cfg(target_os = "linux")]
+            mdns_ctl: Mutex::new(None),
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             bt_ctl: Mutex::new(None),
         })
+    }
+
+    #[allow(dead_code)]
+    pub fn update_wifi_iface(&self, mac_upper: String, bssid: [u8; 6]) {
+        if let Ok(mut g) = self.wifi_mac_upper.lock() {
+            *g = mac_upper;
+        }
+        if let Ok(mut g) = self.wifi_bssid.lock() {
+            *g = bssid;
+        }
+        if let Ok(mut c) = self.info_cache.lock() {
+            *c = None;
+        }
     }
 
     #[allow(dead_code)]
@@ -134,6 +156,124 @@ impl SharedRuntimeState {
         if let Ok(mut g) = self.bt_mac_bytes.lock() {
             *g = bytes;
         }
+        if let Ok(mut c) = self.info_cache.lock() {
+            *c = None;
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn boost_mdns_discovery(&self) {
+        if let Ok(g) = self.mdns_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.boost_discovery();
+        }
+    }
+
+    pub fn build_info_config(&self) -> AccessoryInfoConfig {
+        let st = self.store.lock().unwrap_or_else(|p| p.into_inner());
+        let pi_uuid = st.device_id().to_string();
+        let pk_bytes = st.public_key_bytes();
+        drop(st);
+
+        let wifi_mac = self
+            .wifi_mac_upper
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let bt_mac = self
+            .bt_mac_upper
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| wifi_mac.clone());
+        let oem_label = self
+            .oem_label
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.cfg.oem_icon_label.clone());
+        let oem_icons = self
+            .oem_icons
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .map(|ic| OemIconInfo {
+                        width_px: ic.width_px,
+                        height_px: ic.height_px,
+                        prerendered: ic.prerendered,
+                        png_bytes: ic.png_bytes.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        AccessoryInfoConfig {
+            device_id_mac: wifi_mac,
+            bt_mac,
+            features: AIRPLAY_FEATURES_BASE,
+            status_flags: 0x04,
+            model: "CarPlay".into(),
+            name: self.cfg.bt_alias.clone(),
+            source_version: "320.20".into(),
+            protocol_version: "1.0".into(),
+            pi_uuid,
+            pk_bytes,
+            night_mode: self.night_mode.load(Ordering::Relaxed),
+            right_hand_drive: self.cfg.right_hand_drive,
+            max_fps: self.cfg.max_fps,
+            primary_input_device: self.cfg.primary_input as u8,
+            hid_multitouch: self.cfg.hid_mt,
+            knob_profile: match self.cfg.knob_mode {
+                KnobMode::Full => KnobProfile::MazdaFull,
+                KnobMode::AppleDial => KnobProfile::AppleSpecDial,
+            },
+            oem_icon_label: oem_label,
+            oem_icons,
+            // Full 100% GPL-3.0 codec stack: L16 BE PCM + AAC-LC (MPL-2.0) + Opus (BSD-3-Clause)
+            advertise_aac_lc: true,
+            advertise_opus: true,
+        }
+    }
+
+    pub fn cached_info_bplist_bytes(&self) -> Vec<u8> {
+        let night = self.night_mode.load(Ordering::Relaxed);
+        let wifi_mac = self
+            .wifi_mac_upper
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let bt_mac = self
+            .bt_mac_upper
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| wifi_mac.clone());
+        let oem_label = self
+            .oem_label
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.cfg.oem_icon_label.clone());
+        let icon_count = self.oem_icons.lock().map(|g| g.len()).unwrap_or(0);
+        let key = (night, wifi_mac, bt_mac, oem_label, icon_count);
+
+        if let Ok(g) = self.info_cache.lock()
+            && let Some((ref cached_key, ref bytes)) = *g
+            && *cached_key == key
+        {
+            return bytes.clone();
+        }
+        let encoded = bplist::encode(&build_info_plist(&self.build_info_config())).unwrap_or_default();
+        if let Ok(mut g) = self.info_cache.lock() {
+            *g = Some((key, encoded.clone()));
+        }
+        encoded
+    }
+
+    pub fn prewarm_info_cache(self: &Arc<Self>) {
+        let st = Arc::clone(self);
+        let _ = thread::Builder::new()
+            .name("cprx-info-warm".into())
+            .spawn(move || {
+                let _ = st.cached_info_bplist_bytes();
+            });
     }
 
     pub fn set_audio_mixer(&self, mixer: AudioMixerHandle) {
@@ -243,6 +383,9 @@ impl SharedRuntimeState {
                     && let Ok(mut g) = self.oem_icons.lock()
                 {
                     *g = loaded;
+                }
+                if let Ok(mut c) = self.info_cache.lock() {
+                    *c = None;
                 }
             }
             ContinuityCommand::SendLocation { nmea_sentences, .. } => {
@@ -394,83 +537,32 @@ pub struct DaemonRtspCallbacks {
 
 impl RtspCallbacks for DaemonRtspCallbacks {
     fn info_config(&self) -> AccessoryInfoConfig {
-        let st = self.state.store.lock().unwrap_or_else(|p| p.into_inner());
-        let pi_uuid = st.device_id().to_string();
-        let pk_bytes = st.public_key_bytes();
-        drop(st);
+        self.state.build_info_config()
+    }
 
-        let bt_mac = self
-            .state
-            .bt_mac_upper
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| self.state.wifi_mac_upper.clone());
-        let oem_label = self
-            .state
-            .oem_label
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| self.state.cfg.oem_icon_label.clone());
-        let oem_icons = self
-            .state
-            .oem_icons
-            .lock()
-            .map(|g| {
-                g.iter()
-                    .map(|ic| OemIconInfo {
-                        width_px: ic.width_px,
-                        height_px: ic.height_px,
-                        prerendered: ic.prerendered,
-                        png_bytes: ic.png_bytes.clone(),
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
-        AccessoryInfoConfig {
-            device_id_mac: self.state.wifi_mac_upper.clone(),
-            bt_mac,
-            features: AIRPLAY_FEATURES_BASE,
-            status_flags: 0x04,
-            model: "CarPlay".into(),
-            name: self.state.cfg.bt_alias.clone(),
-            source_version: "320.20".into(),
-            protocol_version: "1.0".into(),
-            pi_uuid,
-            pk_bytes,
-            night_mode: self.state.night_mode.load(Ordering::Relaxed),
-            right_hand_drive: self.state.cfg.right_hand_drive,
-            max_fps: self.state.cfg.max_fps,
-            primary_input_device: self.state.cfg.primary_input as u8,
-            hid_multitouch: self.state.cfg.hid_mt,
-            knob_profile: match self.state.cfg.knob_mode {
-                KnobMode::Full => KnobProfile::MazdaFull,
-                KnobMode::AppleDial => KnobProfile::AppleSpecDial,
-            },
-            oem_icon_label: oem_label,
-            oem_icons,
-            // Full 100% GPL-3.0 codec stack: L16 BE PCM + AAC-LC (MPL-2.0) + Opus (BSD-3-Clause)
-            advertise_aac_lc: true,
-            advertise_opus: true,
-        }
+    fn info_bplist_bytes(&self) -> Vec<u8> {
+        self.state.cached_info_bplist_bytes()
     }
 
     fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig> {
         if !self.state.cfg.wifi_iap2 {
             return None;
         }
+        let wifi_bssid = self
+            .state
+            .wifi_bssid
+            .lock()
+            .map(|g| *g)
+            .unwrap_or([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
         let bt_mac = self
             .state
             .bt_mac_bytes
             .lock()
             .map(|g| *g)
-            .unwrap_or(self.state.wifi_bssid);
+            .unwrap_or(wifi_bssid);
         let serial = format!(
             "GL{:02X}{:02X}{:02X}{:02X}",
-            self.state.wifi_bssid[2],
-            self.state.wifi_bssid[3],
-            self.state.wifi_bssid[4],
-            self.state.wifi_bssid[5]
+            wifi_bssid[2], wifi_bssid[3], wifi_bssid[4], wifi_bssid[5]
         );
         Some(Iap2SessionConfig {
             mode: Iap2TransportMode::WifiInSession,
@@ -481,7 +573,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             firmware_version: env!("CARGO_PKG_VERSION").to_string(),
             hardware_version: "1.0".into(),
             bt_mac,
-            wifi_bssid: self.state.wifi_bssid,
+            wifi_bssid,
             wifi_ssid: self.state.cfg.ssid.clone(),
             wifi_passphrase: self.state.cfg.pass.as_str().to_string(),
             wifi_channel: self.state.cfg.channel,
@@ -499,8 +591,24 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.cfg.oem_return_take_screen
     }
 
+    fn on_rtsp_accepted(&self, peer: &str) {
+        log::emit_boot_stage("rtsp_accept", Some(peer));
+    }
+
+    fn on_pair_verify_ok(&self, controller_id: &str) {
+        log::emit_boot_stage("pair_verify_ok", Some(controller_id));
+    }
+
     fn on_pair_verify_failed(&self, reason: &str) {
         cprx_life!("CARPLAY_PAIR_VERIFY_FAIL", "reason={reason}");
+    }
+
+    fn on_auth_setup_ok(&self) {
+        log::emit_boot_stage("auth_setup_ok", None);
+    }
+
+    fn on_info_sent(&self, bytes: usize) {
+        log::emit_boot_stage("info_sent", Some(&format!("{bytes}B")));
     }
 
     fn on_rtsp_setup_start(&self, device_name: Option<&str>) {
@@ -551,6 +659,8 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if let Some(m) = self.state.audio_mixer() {
             m.reset_session();
         }
+        #[cfg(target_os = "linux")]
+        self.state.boost_mdns_discovery();
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
             && let Some(ref ctl) = *g
@@ -582,6 +692,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                 cprx_life!("VPU_ATTACHED", "mode={mode}");
             },
             |idr_bytes| {
+                log::emit_boot_stage("screen_first_idr", Some(&format!("{idr_bytes}B")));
                 log::emit_boot_stage("first_idr", Some("screen"));
                 cprx_life!("SCREEN_FIRST_IDR", "bytes={idr_bytes}");
             },
@@ -595,6 +706,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if let Ok(mut g) = self.state.screen_handle.lock() {
             *g = Some(handle);
         }
+        log::emit_boot_stage("setup_screen", Some(&format!("port={port}")));
         cprx_life!("SCREEN_SETUP", "data_port={port} conn_id={stream_conn_id}");
         Ok(port)
     }

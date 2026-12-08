@@ -8,7 +8,7 @@ pub mod dbus_impl {
     use crate::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode};
     use crate::rfcomm_runner::run_rfcomm_session;
     use cprx_mfi::MfiProvider;
-    use dbus::arg::{OwnedFd, PropMap, RefArg, Variant};
+    use dbus::arg::{ArgType, OwnedFd, PropMap, RefArg, Variant};
     use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
     use dbus::blocking::Connection;
     use dbus::channel::{MatchingReceiver, Sender};
@@ -65,6 +65,7 @@ pub mod dbus_impl {
     #[derive(Debug, Clone)]
     pub enum BtStatusEvent {
         HciReady { adapter_mac: String },
+        ProfilesReady,
         PageSent { peer_mac: String },
         AclConnected { peer_mac: String },
         Iap2Event { peer_mac: String, event: Iap2Event },
@@ -173,14 +174,14 @@ pub mod dbus_impl {
         disconnect_req: Arc<Mutex<Option<Option<String>>>>,
         on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
     ) {
-        // Wait up to 15 s for dbus-daemon + bluetoothd to appear during early boot.
+        // Wait up to 15 s for dbus-daemon + bluetoothd to appear during early boot (50 ms poll).
         let conn = loop {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
             match Connection::new_system() {
                 Ok(c) => break c,
-                Err(_) => thread::sleep(Duration::from_millis(250)),
+                Err(_) => thread::sleep(Duration::from_millis(50)),
             }
         };
 
@@ -201,13 +202,69 @@ pub mod dbus_impl {
                 }
                 break addr.to_ascii_uppercase();
             }
-            thread::sleep(Duration::from_millis(250));
+            thread::sleep(Duration::from_millis(50));
         };
 
         let adapter_mac_bytes = parse_mac(&adapter_mac).unwrap_or([0u8; 6]);
         let active_rfcomm = Arc::new(AtomicBool::new(false));
+        let immediate_page = Arc::new(AtomicBool::new(false));
         let last_connected_mac: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let next_page_at = Arc::new(Mutex::new(Instant::now()));
+
+        // Subscribe to BlueZ Device1 PropertiesChanged(Connected=true | ServicesResolved=true)
+        // using lightweight `add_match_no_cb` + `Iter` (zero PropMap/ReadAll monomorphization bloat)
+        // so the instant greenlightd (#64) or an inbound iPhone brings up the BT ACL, we fire
+        // ConnectProfile(IAP2_PHONE_UUID) with 0 ms backoff delay!
+        {
+            let npa_sig = Arc::clone(&next_page_at);
+            let imm_sig = Arc::clone(&immediate_page);
+            let last_mac_sig = Arc::clone(&last_connected_mac);
+            let active_rf_sig = Arc::clone(&active_rfcomm);
+            let wifi_sig = Arc::clone(&wifi_carplay_active);
+            let mr = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged");
+            let _ = conn.add_match_no_cb(&mr.match_str());
+            conn.start_receive(
+                mr,
+                Box::new(move |msg, _conn| {
+                    let mut iter = msg.iter_init();
+                    let iface_name = iter.read::<&str>().unwrap_or("");
+                    if iface_name == "org.bluez.Device1"
+                        && let Some(mut arr) = iter.recurse(ArgType::Array)
+                    {
+                        let mut trigger = false;
+                        while let Some(mut entry) = arr.recurse(ArgType::DictEntry) {
+                            let key = entry.read::<&str>().unwrap_or("");
+                            if (key == "Connected" || key == "ServicesResolved")
+                                && let Some(mut var) = entry.recurse(ArgType::Variant)
+                                && var.get::<bool>() == Some(true)
+                            {
+                                trigger = true;
+                                break;
+                            }
+                            if !arr.next() {
+                                break;
+                            }
+                        }
+                        if trigger
+                            && !wifi_sig.load(Ordering::Relaxed)
+                            && !active_rf_sig.load(Ordering::Relaxed)
+                        {
+                            if let Some(path) = msg.path()
+                                && let Some(mac) = device_path_to_mac(&path)
+                                && let Ok(mut g) = last_mac_sig.lock()
+                            {
+                                *g = Some(mac);
+                            }
+                            imm_sig.store(true, Ordering::SeqCst);
+                            if let Ok(mut g) = npa_sig.lock() {
+                                *g = Instant::now();
+                            }
+                        }
+                    }
+                    true
+                }),
+            );
+        }
 
         // Register incoming method call handler for Profile1 and Agent1 BEFORE calling RegisterProfile.
         {
@@ -412,19 +469,21 @@ pub mod dbus_impl {
             );
         }
 
+        on_status(BtStatusEvent::ProfilesReady);
         on_status(BtStatusEvent::HciReady {
             adapter_mac: adapter_mac.clone(),
         });
 
-        // Main D-Bus dispatch + non-blocking separate-connection active BT pager loop
-        let backoff_ms: [u64; 5] = [0, 650, 1300, 2200, 3200];
+        // Main D-Bus dispatch + low-latency separate-connection active BT pager loop
+        let backoff_ms: [u64; 6] = [0, 150, 300, 500, 800, 1200];
         let mut backoff_idx: usize = 0;
         let page_in_flight = Arc::new(AtomicBool::new(false));
         let mut prev_wifi_active = false;
 
         while !stop.load(Ordering::Relaxed) {
-            // Keep main D-Bus loop responsive at all times so Profile1.NewConnection never deadlocks!
-            let _ = conn.process(Duration::from_millis(50));
+            // Keep main D-Bus loop snappy (20 ms) so Profile1.NewConnection & PropertiesChanged
+            // fire with minimal latency and zero busy-spin!
+            let _ = conn.process(Duration::from_millis(20));
 
             let wifi_now = wifi_carplay_active.load(Ordering::Relaxed);
             if wifi_now != prev_wifi_active {
@@ -438,7 +497,7 @@ pub mod dbus_impl {
                 if !wifi_now {
                     backoff_idx = 0;
                     if let Ok(mut g) = next_page_at.lock() {
-                        *g = Instant::now() + Duration::from_millis(500);
+                        *g = Instant::now() + Duration::from_millis(150);
                     }
                 }
             }
@@ -465,16 +524,25 @@ pub mod dbus_impl {
             }
 
             // Race-free active BT paging via ConnectProfile(IAP2_PHONE_UUID) on a separate D-Bus conn
-            let ready_to_page = next_page_at
-                .lock()
-                .map(|g| Instant::now() >= *g)
-                .unwrap_or(false);
+            let triggered_now = immediate_page.swap(false, Ordering::SeqCst);
+            if triggered_now {
+                backoff_idx = 0;
+            }
+            let ready_to_page = triggered_now
+                || next_page_at
+                    .lock()
+                    .map(|g| Instant::now() >= *g)
+                    .unwrap_or(false);
             if !wifi_now
                 && !active_rfcomm.load(Ordering::Relaxed)
                 && !page_in_flight.load(Ordering::Relaxed)
                 && ready_to_page
             {
-                let target = read_bt_last(&cfg.bt_cache_path)
+                let target = last_connected_mac
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .or_else(|| read_bt_last(&cfg.bt_cache_path))
                     .or_else(|| cfg.explicit_bt_mac.clone())
                     .or_else(|| {
                         list_bonded_peers(Path::new("/var/lib/bluetooth"), &adapter_mac)
@@ -484,7 +552,7 @@ pub mod dbus_impl {
 
                 if let Some(peer_mac) = target {
                     let dev_path = mac_to_device_path(&cfg.hci, &peer_mac);
-                    let wait_ms = backoff_ms.get(backoff_idx).copied().unwrap_or(5000).max(650);
+                    let wait_ms = backoff_ms.get(backoff_idx).copied().unwrap_or(1500).max(150);
                     backoff_idx = (backoff_idx + 1).min(backoff_ms.len());
 
                     page_in_flight.store(true, Ordering::SeqCst);
@@ -494,50 +562,71 @@ pub mod dbus_impl {
 
                     let pif = Arc::clone(&page_in_flight);
                     let npa = Arc::clone(&next_page_at);
-                    let _ = thread::Builder::new().name("cprx-bt-page".into()).spawn(move || {
-                        let delay = if let Ok(c) = Connection::new_system() {
-                            let dev_proxy =
-                                c.with_proxy("org.bluez", &dev_path, Duration::from_millis(6000));
-                            let res: Result<(), dbus::Error> = dev_proxy.method_call(
-                                "org.bluez.Device1",
-                                "ConnectProfile",
-                                (IAP2_PHONE_UUID,),
-                            );
-                            match res {
-                                Ok(()) => Duration::from_millis(1200),
-                                Err(e) => {
-                                    let msg = e.to_string();
-                                    if msg.contains("InProgress") || msg.contains("busy") {
-                                        Duration::from_millis(900)
-                                    } else if msg.contains("Authentication")
-                                        || msg.contains("UnknownObject")
-                                    {
-                                        Duration::from_secs(5)
-                                    } else if msg.contains("DoesNotExist")
-                                        || msg.contains("NotSupported")
-                                    {
-                                        // Fallback to generic Device1.Connect() if phone SDP hasn't cached ...cafe yet
-                                        let _: Result<(), _> = dev_proxy.method_call(
-                                            "org.bluez.Device1",
-                                            "Connect",
-                                            (),
-                                        );
-                                        Duration::from_millis(wait_ms)
-                                    } else {
-                                        Duration::from_millis(wait_ms)
+                    let imm = Arc::clone(&immediate_page);
+                    if thread::Builder::new()
+                        .name("cprx-bt-page".into())
+                        .spawn(move || {
+                            let delay = if let Ok(c) = Connection::new_system() {
+                                let dev_proxy = c.with_proxy(
+                                    "org.bluez",
+                                    &dev_path,
+                                    Duration::from_millis(2500),
+                                );
+                                let res: Result<(), dbus::Error> = dev_proxy.method_call(
+                                    "org.bluez.Device1",
+                                    "ConnectProfile",
+                                    (IAP2_PHONE_UUID,),
+                                );
+                                match res {
+                                    Ok(()) => Duration::from_millis(1200),
+                                    Err(e) => {
+                                        let msg = e.to_string();
+                                        if msg.contains("InProgress") || msg.contains("busy") {
+                                            // ACL bring-up in flight (e.g. greenlightd #64) -> retry fast
+                                            Duration::from_millis(150)
+                                        } else if msg.contains("UnknownObject") {
+                                            Duration::from_millis(300)
+                                        } else if msg.contains("Authentication") {
+                                            Duration::from_secs(3)
+                                        } else if msg.contains("DoesNotExist")
+                                            || msg.contains("NotSupported")
+                                        {
+                                            // Only invoke generic Device1.Connect() if ACL is not already up
+                                            let already_conn = dev_proxy
+                                                .get::<bool>("org.bluez.Device1", "Connected")
+                                                .unwrap_or(false);
+                                            if !already_conn {
+                                                let _: Result<(), _> = dev_proxy.method_call(
+                                                    "org.bluez.Device1",
+                                                    "Connect",
+                                                    (),
+                                                );
+                                            }
+                                            Duration::from_millis(250)
+                                        } else {
+                                            Duration::from_millis(wait_ms)
+                                        }
                                     }
                                 }
+                            } else {
+                                Duration::from_millis(wait_ms)
+                            };
+                            let final_delay = if imm.swap(false, Ordering::SeqCst) {
+                                Duration::ZERO
+                            } else {
+                                delay
+                            };
+                            if let Ok(mut g) = npa.lock() {
+                                *g = Instant::now() + final_delay;
                             }
-                        } else {
-                            Duration::from_millis(wait_ms)
-                        };
-                        if let Ok(mut g) = npa.lock() {
-                            *g = Instant::now() + delay;
-                        }
-                        pif.store(false, Ordering::SeqCst);
-                    });
+                            pif.store(false, Ordering::SeqCst);
+                        })
+                        .is_err()
+                    {
+                        page_in_flight.store(false, Ordering::SeqCst);
+                    }
                 } else if let Ok(mut g) = next_page_at.lock() {
-                    *g = Instant::now() + Duration::from_secs(2);
+                    *g = Instant::now() + Duration::from_millis(500);
                 }
             }
         }
