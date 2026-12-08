@@ -13,29 +13,34 @@ use cprx_hap::store::PairingStore;
 use cprx_hid::resampler::TouchResamplerConfig;
 use cprx_hid::udp_bridge::{DEFAULT_HID_UDP_ADDR, spawn_hid_udp_bridge};
 use cprx_iap2::bt_cache::parse_mac;
+use cprx_media::mixer::AudioMixerHandle;
 use cprx_mfi::MfiProvider;
 use cprx_rtsp::mdns::MdnsServiceConfig;
 use cprx_rtsp::netinfo::{parse_mac_str, query_iface};
 use cprx_rtsp::server::{ActiveSessionControl, spawn_rtsp_server};
-use session::{DaemonRtspCallbacks, HidBridgeSink, SharedRuntimeState, spawn_continuity_loop};
+use session::{
+    DaemonMixerCallbacks, DaemonRtspCallbacks, HidBridgeSink, SharedRuntimeState,
+    spawn_continuity_loop,
+};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Default AirPlay Wireless CarPlay 64-bit features bitmask (L16 PCM + AAC-LC + HAP, no HEVC).
+/// Classic Wireless CarPlay HAP 64-bit features bitmask (`0x44540380,0x61`).
+///
+/// Deliberately omits AirPlay 2 bits `46`/`47`/`48` (which cause iOS 15 CoreUtils to require
+/// AirPlay 2 `psi=` instead of CarPlay `pi=`) and omits `HEVC` (`42`) and `AAC-ELD` (`21`).
 pub const AIRPLAY_FEATURES_BASE: u64 = (1 << 7)   // SCREEN
+    | (1 << 8)   // ROTATE
     | (1 << 9)   // AUDIO
-    | (7 << 15)  // AUDIO_METADATA_{ARTWORK,PROGRESS,TEXT}
     | (1 << 18)  // AUDIO_PCM
     | (1 << 20)  // AUDIO_AAC_LC
-    | (1 << 27)  // PAIRING
-    | (1 << 29)  // UNIFIED_METADATA
+    | (1 << 22)  // AUDIO_UNENCRYPTED
+    | (1 << 26)  // AUDIO_AES_128_MFI_SAP_V1
     | (1 << 30)  // UNIFIED_BONJOUR
     | (1 << 32)  // CAR
     | (1 << 37)  // CARPLAY_CONTROL
-    | (1 << 38)  // HK_PAIRING_AND_ENCRYPT
-    | (1 << 46)  // SUPPORTS_HK_PAIRING_AND_ACCESS_CONTROL
-    | (1 << 47); // SUPPORTS_HK_PEER_MANAGEMENT
+    | (1 << 38); // HK_PAIRING_AND_ENCRYPT
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -213,12 +218,15 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} iface={} rtsp_port={} primary_input={:?}",
+        "version={} neon={} iface={} rtsp_port={} primary_input={:?} ev_stop_wait={} alsa_dev={} bose_nav_split={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg.iface,
         cfg.rtsp_port,
-        cfg.primary_input
+        cfg.primary_input,
+        cfg.ev_stop_wait,
+        cfg.alsa_dev,
+        cfg.bose_nav_split
     );
 
     if let Err(e) = aead::self_test() {
@@ -272,6 +280,42 @@ fn main() -> ExitCode {
 
     // 1. Start Continuity NDJSON IPC client loop (/run/greenlight/carplay-continuity.sock)
     spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop));
+
+    // 1a. Start shared 48 kHz stereo real-time ALSA mixer (lazy open/close + AltAudioState + Bose L/R split)
+    #[cfg(target_os = "linux")]
+    {
+        let sink = cprx_media::alsa::linux::LazyAlsaPlayback::new(&cfg.alsa_dev);
+        let mixer = AudioMixerHandle::spawn(
+            cfg.bose_nav_split,
+            sink,
+            Arc::new(DaemonMixerCallbacks {
+                state: Arc::clone(&state),
+            }),
+            Arc::clone(&stop),
+        );
+        state.set_audio_mixer(mixer);
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        struct NullSink;
+        impl cprx_media::alsa::StereoPlaybackSink for NullSink {
+            fn ensure_open(&mut self) -> std::io::Result<()> { Ok(()) }
+            fn is_open(&self) -> bool { false }
+            fn write_frames(&mut self, buf: &[i16]) -> std::io::Result<usize> { Ok(buf.len() / 2) }
+            fn delay_frames(&self) -> Option<isize> { Some(0) }
+            fn drop_and_prepare(&mut self) {}
+            fn close(&mut self) {}
+        }
+        let mixer = AudioMixerHandle::spawn(
+            cfg.bose_nav_split,
+            NullSink,
+            Arc::new(DaemonMixerCallbacks {
+                state: Arc::clone(&state),
+            }),
+            Arc::clone(&stop),
+        );
+        state.set_audio_mixer(mixer);
+    }
 
     // 1b. Start 127.0.0.1:49876 UDP HID bridge + 50->60 Hz PLL-locked PWL-EMA touch resampler
     let rs_cfg = TouchResamplerConfig {
@@ -334,9 +378,9 @@ fn main() -> ExitCode {
             device_id_mac: wifi_mac_upper,
             features: AIRPLAY_FEATURES_BASE,
             flags: 0x04,
-            model: "Greenlight,1".into(),
-            srcvers: "366.0".into(),
-            protovers: "1.1".into(),
+            model: "CarPlay".into(),
+            srcvers: "320.20".into(),
+            protovers: "1.0".into(),
             pi_uuid,
             pk_hex,
         };

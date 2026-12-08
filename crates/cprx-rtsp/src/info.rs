@@ -211,7 +211,6 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
         ("name", Plist::String(cfg.name.clone())),
         ("sourceVersion", Plist::String(cfg.source_version.clone())),
         ("protocolVersion", Plist::String(cfg.protocol_version.clone())),
-        ("vv", Plist::UInt(2)),
         ("pi", Plist::String(cfg.pi_uuid.clone())),
         ("pk", Plist::Data(cfg.pk_bytes.to_vec())),
         (

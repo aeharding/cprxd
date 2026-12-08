@@ -53,17 +53,16 @@ impl MdnsServiceConfig {
     }
 
     pub fn txt_entries(&self) -> Vec<String> {
+        // Exact Wireless CarPlay `_airplay._tcp` TXT set (no AppleTV `vv`/`pw` keys)
         vec![
             format!("deviceid={}", self.device_id_mac),
             format!("features={}", self.features_txt_value()),
             format!("flags=0x{:02x}", self.flags),
             format!("model={}", self.model),
-            format!("protovers={}", self.protovers),
-            format!("srcvers={}", self.srcvers),
             format!("pi={}", self.pi_uuid),
             format!("pk={}", self.pk_hex),
-            "vv=2".to_string(),
-            "pw=false".to_string(),
+            format!("protovers={}", self.protovers),
+            format!("srcvers={}", self.srcvers),
         ]
     }
 

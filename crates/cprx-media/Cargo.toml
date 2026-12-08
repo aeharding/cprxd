@@ -14,3 +14,4 @@ cprx-hid.workspace = true
 libc.workspace = true
 symphonia-codec-aac.workspace = true
 symphonia-core.workspace = true
+opus-pure.workspace = true

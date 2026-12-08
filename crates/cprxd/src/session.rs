@@ -23,6 +23,8 @@ use cprx_iap2::bt_cache::clear_bt_last;
 use cprx_iap2::control::{
     Iap2ControlSession, Iap2Event, Iap2SessionConfig, Iap2TransportMode, LocationMask,
 };
+use cprx_media::mixer::{AudioMixerHandle, MixerCallbacks};
+use cprx_media::rtp_audio::{RtpAudioStreamConfig, RtpAudioStreamHandle, spawn_rtp_audio_stream};
 use cprx_media::screen::{ScreenStreamConfig, ScreenStreamHandle, spawn_screen_receiver};
 use cprx_rtsp::events::{EventPriority, ReverseEventSender};
 use cprx_rtsp::info::{AccessoryInfoConfig, OemIconInfo};
@@ -78,7 +80,8 @@ pub struct SharedRuntimeState {
     pub pll: Arc<VideoFramePll>,
     pub hid_session_reset: AtomicBool,
     pub screen_handle: Mutex<Option<ScreenStreamHandle>>,
-    pub stub_audio_sockets: Mutex<Vec<(u8, UdpSocket)>>,
+    pub audio_mixer: Mutex<Option<AudioMixerHandle>>,
+    pub audio_streams: Mutex<Vec<RtpAudioStreamHandle>>,
     pub session_ctl: ActiveSessionControl,
     pub continuity_out: ContinuityOutbox,
     pub store: Arc<Mutex<PairingStore>>,
@@ -113,7 +116,8 @@ impl SharedRuntimeState {
             pll: Arc::new(VideoFramePll::new()),
             hid_session_reset: AtomicBool::new(false),
             screen_handle: Mutex::new(None),
-            stub_audio_sockets: Mutex::new(Vec::new()),
+            audio_mixer: Mutex::new(None),
+            audio_streams: Mutex::new(Vec::new()),
             session_ctl,
             continuity_out: ContinuityOutbox::default(),
             store,
@@ -122,6 +126,7 @@ impl SharedRuntimeState {
         })
     }
 
+    #[allow(dead_code)]
     pub fn update_bt_adapter_mac(&self, mac_upper: String, bytes: [u8; 6]) {
         if let Ok(mut g) = self.bt_mac_upper.lock() {
             *g = mac_upper;
@@ -129,6 +134,16 @@ impl SharedRuntimeState {
         if let Ok(mut g) = self.bt_mac_bytes.lock() {
             *g = bytes;
         }
+    }
+
+    pub fn set_audio_mixer(&self, mixer: AudioMixerHandle) {
+        if let Ok(mut g) = self.audio_mixer.lock() {
+            *g = Some(mixer);
+        }
+    }
+
+    pub fn audio_mixer(&self) -> Option<AudioMixerHandle> {
+        self.audio_mixer.lock().ok().and_then(|g| g.clone())
     }
 
     pub fn request_keyframe(&self) {
@@ -250,6 +265,10 @@ impl SharedRuntimeState {
                 if let Ok(mut g) = self.nav_gain_db.lock() {
                     *g = gain_db;
                 }
+                if let Some(m) = self.audio_mixer() {
+                    m.set_nav_gain_db(gain_db);
+                }
+                cprx_info!("SetNavGain gain_db={gain_db:.1}");
             }
             ContinuityCommand::DisconnectSession {
                 clear_bt_last: clear_flag,
@@ -356,10 +375,10 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             bt_mac,
             features: AIRPLAY_FEATURES_BASE,
             status_flags: 0x04,
-            model: "Greenlight,1".into(),
+            model: "CarPlay".into(),
             name: self.state.cfg.bt_alias.clone(),
-            source_version: "366.0".into(),
-            protocol_version: "1.1".into(),
+            source_version: "320.20".into(),
+            protocol_version: "1.0".into(),
             pi_uuid,
             pk_bytes,
             night_mode: self.state.night_mode.load(Ordering::Relaxed),
@@ -373,9 +392,9 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             },
             oem_icon_label: oem_label,
             oem_icons,
-            // Phase 1 bring-up advertises L16 PCM + AAC-LC; Opus enabled in M5
+            // Full 100% GPL-3.0 codec stack: L16 BE PCM + AAC-LC (MPL-2.0) + Opus (BSD-3-Clause)
             advertise_aac_lc: true,
-            advertise_opus: false,
+            advertise_opus: true,
         }
     }
 
@@ -455,10 +474,26 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_session_ended(&self, reason: &str) {
-        cprx_life!("SESSION_DISCONNECTED", "reason={reason}");
+        let trims = self
+            .state
+            .audio_mixer()
+            .map(|m| m.trim_count())
+            .unwrap_or(0);
+        cprx_life!(
+            "SESSION_DISCONNECTED",
+            "reason={reason} audio_trims={trims}"
+        );
         self.state.location_active.store(false, Ordering::SeqCst);
         self.state.pll.reset();
         self.state.hid_session_reset.store(true, Ordering::Release);
+        if let Ok(mut g) = self.state.audio_streams.lock() {
+            for h in g.drain(..) {
+                h.stop();
+            }
+        }
+        if let Some(m) = self.state.audio_mixer() {
+            m.reset_session();
+        }
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
             && let Some(ref ctl) = *g
@@ -512,41 +547,77 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16> {
-        // M3 placeholder UDP sink (replaced by full RTP decoder + ALSA mixer in M5)
-        let sock = UdpSocket::bind("[::]:0")?;
-        let port = sock.local_addr()?.port();
+        let mixer = self
+            .state
+            .audio_mixer()
+            .ok_or_else(|| io::Error::other("audio mixer not initialized"))?;
+
+        // Tear down any existing stream of the same type cleanly before re-opening
+        self.on_teardown_audio(setup.stream_type);
+
+        let rtp_cfg = RtpAudioStreamConfig {
+            stream_type: setup.stream_type,
+            stream_connection_id: setup.stream_connection_id,
+            audio_format: setup.audio_format,
+            audio_type: setup.audio_type.clone(),
+            input: setup.input,
+            spf: setup.spf,
+            peer_ip: setup.peer_ip,
+            peer_scope_id: setup.peer_scope_id,
+            peer_data_port: setup.peer_data_port,
+            shared_secret: setup.shared_secret,
+            alsa_dev: self.state.cfg.alsa_dev.clone(),
+            mic_tx_sndbuf: self.state.cfg.mic_tx_sndbuf,
+        };
+        let (port, handle) = spawn_rtp_audio_stream(rtp_cfg, mixer, |msg| {
+            cprx_err!("AUDIO_STREAM: {msg}");
+        })?;
         cprx_life!(
             "CARPLAY_OPEN_AUDIO",
-            "stream_type={} audio_type={} duplex={} format=0x{:x} spf={} data_port={}",
+            "stream_type={} audio_type={} duplex={} format=0x{:x} spf={} lane={:?} data_port={}",
             setup.stream_type,
             setup.audio_type,
             setup.input,
             setup.audio_format,
             setup.spf,
+            handle.lane,
             port
         );
-        if let Ok(mut g) = self.state.stub_audio_sockets.lock() {
-            g.retain(|(t, _)| *t != setup.stream_type);
-            g.push((setup.stream_type, sock));
+        if let Ok(mut g) = self.state.audio_streams.lock() {
+            g.push(handle);
         }
         Ok(port)
     }
 
     fn on_teardown_audio(&self, stream_type: u8) {
-        if let Ok(mut g) = self.state.stub_audio_sockets.lock() {
-            let before = g.len();
-            g.retain(|(t, _)| *t != stream_type);
-            if g.len() != before {
+        if let Ok(mut g) = self.state.audio_streams.lock() {
+            let mut removed = false;
+            g.retain(|h| {
+                if h.stream_type == stream_type {
+                    h.stop();
+                    removed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if removed {
                 cprx_life!("CARPLAY_CLOSE_AUDIO", "stream_type={stream_type}");
             }
         }
     }
 
     fn on_flush_audio(&self) {
+        if let Some(m) = self.state.audio_mixer() {
+            m.flush();
+        }
         cprx_info!("RTSP FLUSH audio");
     }
 
     fn on_duck_audio(&self, volume: f64, duration_ms: f64) {
+        if let Some(m) = self.state.audio_mixer() {
+            m.on_duck_audio(volume, duration_ms);
+        }
         cprx_life!(
             "CARPLAY_AUDIO_DUCK",
             "volume={volume:.2} duration_ms={duration_ms:.0}"
@@ -554,10 +625,18 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_unduck_audio(&self, duration_ms: f64) {
+        if let Some(m) = self.state.audio_mixer() {
+            m.on_unduck_audio(duration_ms);
+        }
         cprx_life!("CARPLAY_AUDIO_UNDUCK", "duration_ms={duration_ms:.0}");
     }
 
     fn on_modes_changed(&self, m: &WireModesState) {
+        // Preempt AltAudioState whenever Siri speech or PhoneCall mode is active (§11.2)
+        let siri_or_call = m.speech_entity != 0 || m.phone_call_entity != 0;
+        if let Some(mixer) = self.state.audio_mixer() {
+            mixer.set_modes_preemption(siri_or_call);
+        }
         let map_e = |v: u8| {
             if v == 1 {
                 Entity::Controller
@@ -898,5 +977,27 @@ impl HidOutputSink for HidBridgeSink {
 
     fn take_session_reset(&self) -> bool {
         self.state.hid_session_reset.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// Bridges `AudioMixerHandle` edge events (`AltAudioState`, Bose L/R split) into Continuity & LIFE logs.
+pub struct DaemonMixerCallbacks {
+    pub state: Arc<SharedRuntimeState>,
+}
+
+impl MixerCallbacks for DaemonMixerCallbacks {
+    fn on_alt_audio_state(&self, active: bool) {
+        cprx_life!("CARPLAY_ALT_AUDIO_STATE", "active={active}");
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::AltAudioState { active });
+    }
+
+    fn on_nav_split_state(&self, active: bool) {
+        cprx_life!("CARPLAY_AUDIO_NAV_SPLIT", "active={active}");
+    }
+
+    fn on_audio_error(&self, msg: &str) {
+        cprx_err!("{msg}");
     }
 }

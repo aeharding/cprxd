@@ -1,0 +1,507 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Encrypted CarPlay RTP Audio UDP Receiver (streams `100`, `101`, `102`) & Duplex Uplink
+//! Microphone Transmitter (`type=100`, `input=true`, `PT=100`, `SO_SNDBUF=32768`, `AC_BE=0x00`,
+//! drop `>160 ms` stale frames) (`docs/WIRE_SPEC.md` §11.1).
+
+use crate::codecs::{
+    AudioCodecKind, AudioFormatSpec, DownlinkDecoder, Stereo48kResampler, UplinkEncoder,
+    downsample_48k_to_mono,
+};
+use crate::mixer::{AudioMixerHandle, MixerLane, classify_stream_lane};
+use cprx_hap::aead;
+use cprx_hap::hkdf::derive_data_stream_keys;
+use std::io;
+use std::net::{IpAddr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::os::unix::io::AsRawFd;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
+use std::time::Duration;
+
+pub const RTP_HEADER_LEN: usize = 12;
+pub const RTP_TAG_LEN: usize = 16;
+pub const RTP_NONCE_TAIL_LEN: usize = 8;
+pub const RTP_MIN_ENC_PACKET_LEN: usize = RTP_HEADER_LEN + RTP_TAG_LEN + RTP_NONCE_TAIL_LEN; // 36 B
+pub const MIC_MAX_FRAME_AGE_MS: u64 = 160;
+pub const L16_MAX_UPLINK_FRAMES: usize = 352;
+
+#[derive(Debug, Clone)]
+pub struct RtpAudioStreamConfig {
+    pub stream_type: u8,
+    pub stream_connection_id: u64,
+    pub audio_format: u64,
+    pub audio_type: String,
+    pub input: bool,
+    pub spf: u32,
+    pub peer_ip: IpAddr,
+    pub peer_scope_id: u32,
+    pub peer_data_port: Option<u16>,
+    pub shared_secret: [u8; 32],
+    pub alsa_dev: String,
+    pub mic_tx_sndbuf: u32,
+}
+
+/// Active handle for an open RTP audio stream (downlink RX + optional uplink mic TX).
+pub struct RtpAudioStreamHandle {
+    pub stream_type: u8,
+    pub lane: MixerLane,
+    stop: Arc<AtomicBool>,
+}
+
+impl RtpAudioStreamHandle {
+    pub fn stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for RtpAudioStreamHandle {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Decrypts an AirPlay HAP-encrypted RTP packet in place (`WIRE_SPEC.md` §11.1, Vector 7).
+/// Returns `(payload_type, seq, timestamp, plaintext_payload_slice)`.
+pub fn decrypt_rtp_in_place<'a>(
+    key: &[u8; 32],
+    pkt: &'a mut [u8],
+) -> Option<(u8, u16, u32, &'a [u8])> {
+    if pkt.len() < RTP_MIN_ENC_PACKET_LEN {
+        return None;
+    }
+    // RFC 3550 Version == 2
+    if (pkt[0] >> 6) != 2 {
+        return None;
+    }
+    let pt = pkt[1] & 0x7F;
+    let seq = u16::from_be_bytes([pkt[2], pkt[3]]);
+    let ts = u32::from_be_bytes([pkt[4], pkt[5], pkt[6], pkt[7]]);
+
+    // AAD = hdr[4..12] (timestamp || ssrc)
+    let mut aad = [0u8; 8];
+    aad.copy_from_slice(&pkt[4..12]);
+
+    let len = pkt.len();
+    let tag_start = len - (RTP_TAG_LEN + RTP_NONCE_TAIL_LEN);
+    let nonce_start = len - RTP_NONCE_TAIL_LEN;
+
+    let mut tag = [0u8; 16];
+    tag.copy_from_slice(&pkt[tag_start..nonce_start]);
+    let mut nonce = [0u8; 12];
+    nonce[4..12].copy_from_slice(&pkt[nonce_start..len]);
+
+    let payload = &mut pkt[RTP_HEADER_LEN..tag_start];
+    aead::open_in_place(key, &nonce, &aad, payload, &tag).ok()?;
+    Some((pt, seq, ts, &pkt[RTP_HEADER_LEN..tag_start]))
+}
+
+/// Encrypts an uplink microphone RTP packet (`WIRE_SPEC.md` §11.1, Vector 7).
+/// Writes `hdr(12) || ciphertext(N) || tag(16) || nonce_le(8)` into `out`.
+pub fn encrypt_rtp_packet(
+    key: &[u8; 32],
+    pt: u8,
+    marker: bool,
+    seq: u16,
+    timestamp: u32,
+    ssrc: u32,
+    nonce_counter: u64,
+    payload: &[u8],
+    out: &mut Vec<u8>,
+) {
+    out.clear();
+    out.reserve(RTP_MIN_ENC_PACKET_LEN + payload.len());
+    out.push(0x80); // V=2, P=0, X=0, CC=0
+    out.push((if marker { 0x80 } else { 0x00 }) | (pt & 0x7F));
+    out.extend_from_slice(&seq.to_be_bytes());
+    out.extend_from_slice(&timestamp.to_be_bytes());
+    out.extend_from_slice(&ssrc.to_be_bytes());
+
+    let mut aad = [0u8; 8];
+    aad.copy_from_slice(&out[4..12]);
+
+    out.extend_from_slice(payload);
+    let nonce = aead::hap_counter_nonce(nonce_counter);
+    let tag = aead::seal_in_place(key, &nonce, &aad, &mut out[RTP_HEADER_LEN..]);
+    out.extend_from_slice(&tag);
+    out.extend_from_slice(&nonce_counter.to_le_bytes());
+}
+
+fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
+    if let Ok(s) = UdpSocket::bind("[::]:0") {
+        let fd = s.as_raw_fd();
+        let zero: libc::c_int = 0;
+        let rcvbuf: libc::c_int = 262_144;
+        unsafe {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_V6ONLY,
+                &zero as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                &rcvbuf as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+        return Ok(s);
+    }
+    UdpSocket::bind("0.0.0.0:0")
+}
+
+/// Spawns an AirPlay RTP Audio UDP receiver (+ duplex uplink mic transmitter when `cfg.input`).
+/// Returns `(local_udp_data_port, RtpAudioStreamHandle)`.
+pub fn spawn_rtp_audio_stream<FLog>(
+    cfg: RtpAudioStreamConfig,
+    mixer: AudioMixerHandle,
+    on_log: FLog,
+) -> io::Result<(u16, RtpAudioStreamHandle)>
+where
+    FLog: Fn(&str) + Send + Sync + 'static,
+{
+    let spec = AudioFormatSpec::from_airplay_mask(cfg.audio_format).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unsupported audioFormat bitmask 0x{:x}", cfg.audio_format),
+        )
+    })?;
+
+    let sock = bind_dual_stack_udp()?;
+    let local_port = sock.local_addr()?.port();
+    sock.set_read_timeout(Some(Duration::from_millis(50)))?;
+
+    let (lane, _is_voice) = classify_stream_lane(cfg.stream_type, cfg.input, &cfg.audio_type);
+    let keys = derive_data_stream_keys(&cfg.shared_secret, cfg.stream_connection_id);
+    let stop = Arc::new(AtomicBool::new(false));
+    let log_cb = Arc::new(on_log);
+
+    mixer.on_stream_opened(lane);
+
+    // 1. Spawn Downlink RTP RX thread
+    let stop_rx = Arc::clone(&stop);
+    let mixer_rx = mixer.clone();
+    let log_rx = Arc::clone(&log_cb);
+    let spf = cfg.spf;
+    let stype = cfg.stream_type;
+    let rx_key = keys.server_read_key;
+
+    thread::Builder::new()
+        .name(format!("cprx-aud-rx-{stype}"))
+        .spawn(move || {
+            let mut decoder = match DownlinkDecoder::new(spec, spf) {
+                Ok(d) => d,
+                Err(e) => {
+                    log_rx(&format!("audio rx stream {stype} decoder init failed: {e}"));
+                    mixer_rx.on_stream_closed(lane);
+                    return;
+                }
+            };
+            let mut resampler = Stereo48kResampler::new(spec.sample_rate, spec.channels);
+            let mut pkt_buf = [0u8; 8192];
+            let mut pcm_raw: Vec<i16> = Vec::with_capacity(4096);
+            let mut pcm_48k: Vec<i16> = Vec::with_capacity(8192);
+            let mut last_seq: Option<u16> = None;
+
+            while !stop_rx.load(Ordering::Relaxed) {
+                let n = match sock.recv(&mut pkt_buf) {
+                    Ok(n) => n,
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+
+                let Some((_pt, seq, _ts, payload)) =
+                    decrypt_rtp_in_place(&rx_key, &mut pkt_buf[..n])
+                else {
+                    continue;
+                };
+
+                // Opus PLC on small packet loss gaps (1..=3 missing packets)
+                if spec.codec == AudioCodecKind::Opus
+                    && let Some(prev) = last_seq
+                {
+                    let gap = seq.wrapping_sub(prev);
+                    if (2..=4).contains(&gap) {
+                        for _ in 0..(gap - 1) {
+                            if decoder.decode_plc(&mut pcm_raw) && !pcm_raw.is_empty() {
+                                resampler.process(&pcm_raw, &mut pcm_48k);
+                                mixer_rx.push_pcm(lane, &pcm_48k);
+                            }
+                        }
+                    }
+                }
+                last_seq = Some(seq);
+
+                if decoder.decode(payload, &mut pcm_raw).is_ok() && !pcm_raw.is_empty() {
+                    resampler.process(&pcm_raw, &mut pcm_48k);
+                    mixer_rx.push_pcm(lane, &pcm_48k);
+                }
+            }
+
+            mixer_rx.on_stream_closed(lane);
+        })?;
+
+    // 2. Spawn Duplex Uplink Microphone TX thread (when `cfg.input == true`)
+    if cfg.input
+        && let Some(peer_port) = cfg.peer_data_port
+        && peer_port > 0
+    {
+        let stop_tx = Arc::clone(&stop);
+        let log_tx = Arc::clone(&log_cb);
+        let tx_key = keys.server_write_key;
+        let peer_addr = match cfg.peer_ip {
+            IpAddr::V4(v4) => SocketAddr::new(IpAddr::V4(v4), peer_port),
+            IpAddr::V6(v6) => {
+                SocketAddr::V6(SocketAddrV6::new(v6, peer_port, 0, cfg.peer_scope_id))
+            }
+        };
+        let alsa_dev = cfg.alsa_dev.clone();
+        let sndbuf = cfg.mic_tx_sndbuf;
+
+        let _ = thread::Builder::new()
+            .name("cprx-mic-tx".into())
+            .spawn(move || {
+                run_uplink_mic_tx(
+                    spec,
+                    spf,
+                    tx_key,
+                    peer_addr,
+                    &alsa_dev,
+                    sndbuf,
+                    stop_tx,
+                    &*log_tx,
+                );
+            });
+    }
+
+    Ok((
+        local_port,
+        RtpAudioStreamHandle {
+            stream_type: stype,
+            lane,
+            stop,
+        },
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_uplink_mic_tx(
+    spec: AudioFormatSpec,
+    spf: u32,
+    tx_key: [u8; 32],
+    peer_addr: SocketAddr,
+    alsa_dev: &str,
+    mic_tx_sndbuf: u32,
+    stop: Arc<AtomicBool>,
+    on_log: &dyn Fn(&str),
+) {
+    let bind_addr = if peer_addr.is_ipv6() {
+        "[::]:0"
+    } else {
+        "0.0.0.0:0"
+    };
+    let Ok(sock) = UdpSocket::bind(bind_addr) else {
+        on_log("mic tx UDP bind failed");
+        return;
+    };
+
+    // Bounded 32 KiB SO_SNDBUF + WMM AC_BE (IP_TOS/IPV6_TCLASS = 0x00) per WIRE_SPEC §11.1
+    let fd = sock.as_raw_fd();
+    let sz = mic_tx_sndbuf.clamp(8_192, 262_144) as libc::c_int;
+    let tos_be: libc::c_int = 0x00;
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &sz as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        if peer_addr.is_ipv6() {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_TCLASS,
+                &tos_be as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        } else {
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_IP,
+                libc::IP_TOS,
+                &tos_be as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+
+    let Ok(mut encoder) = UplinkEncoder::new(spec, spf) else {
+        on_log("mic tx encoder init failed");
+        return;
+    };
+
+    #[cfg(target_os = "linux")]
+    let mut cap_pcm = {
+        let (card, dev) = crate::alsa::parse_alsa_card_dev(alsa_dev);
+        match crate::alsa::linux::KernelAlsaPcm::open_capture(card, dev, 48_000, 2, 480, 4) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                on_log(&format!(
+                    "ALSA capture hw:{card},{dev} open failed ({e}); transmitting silence"
+                ));
+                None
+            }
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let _ = alsa_dev;
+
+    let target_pkt_frames: usize = match spec.codec {
+        AudioCodecKind::Opus => {
+            if spf > 0 {
+                (spf as usize).clamp(160, 960)
+            } else {
+                (spec.sample_rate / 50) as usize
+            }
+        }
+        _ => L16_MAX_UPLINK_FRAMES.min((spec.sample_rate / 50).max(160) as usize),
+    };
+
+    let mut raw_cap = vec![0i16; 480 * 2];
+    let mut mono_acc: Vec<i16> = Vec::with_capacity(target_pkt_frames * 2);
+    let mut encoded: Vec<u8> = Vec::with_capacity(1024);
+    let mut rtp_wire: Vec<u8> = Vec::with_capacity(1100);
+    let mut seq: u16 = 0;
+    let mut rtp_ts: u32 = 0;
+    let mut nonce_ctr: u64 = 0;
+    let mut first_pkt = true;
+    let mut acc_started_ms: Option<u64> = None;
+
+    while !stop.load(Ordering::Relaxed) {
+        let now_ms = mono_ms();
+
+        #[cfg(target_os = "linux")]
+        let cap_ch: u16 = if let Some(ref mut p) = cap_pcm {
+            let need = p.period_frames.min(480) * usize::from(p.channels);
+            if raw_cap.len() != need {
+                raw_cap.resize(need, 0);
+            }
+            if p.read_interleaved(&mut raw_cap).is_err() {
+                raw_cap.fill(0);
+                thread::sleep(Duration::from_millis(10));
+            }
+            p.channels
+        } else {
+            raw_cap.resize(480 * 2, 0);
+            raw_cap.fill(0);
+            thread::sleep(Duration::from_millis(10));
+            2
+        };
+
+        #[cfg(not(target_os = "linux"))]
+        let cap_ch: u16 = {
+            raw_cap.resize(480 * 2, 0);
+            raw_cap.fill(0);
+            thread::sleep(Duration::from_millis(10));
+            2
+        };
+
+        if acc_started_ms.is_none() {
+            acc_started_ms = Some(now_ms);
+        }
+        downsample_48k_to_mono(&raw_cap, cap_ch, spec.sample_rate, &mut mono_acc);
+
+        while mono_acc.len() >= target_pkt_frames {
+            let frame: Vec<i16> = mono_acc.drain(..target_pkt_frames).collect();
+            let send_now = mono_ms();
+            let age = acc_started_ms
+                .map(|t| send_now.saturating_sub(t))
+                .unwrap_or(0);
+            acc_started_ms = (!mono_acc.is_empty()).then_some(send_now);
+
+            // Real-time stale mic drop (>160 ms old) per WIRE_SPEC §11.1
+            if age > MIC_MAX_FRAME_AGE_MS {
+                rtp_ts = rtp_ts.wrapping_add(target_pkt_frames as u32);
+                continue;
+            }
+
+            if encoder.encode(&frame, &mut encoded).is_ok() && !encoded.is_empty() {
+                // PT = 100 (0x64) MainAudio uplink mic
+                encrypt_rtp_packet(
+                    &tx_key,
+                    100,
+                    first_pkt,
+                    seq,
+                    rtp_ts,
+                    0,
+                    nonce_ctr,
+                    &encoded,
+                    &mut rtp_wire,
+                );
+                let _ = sock.send_to(&rtp_wire, peer_addr);
+                first_pkt = false;
+                seq = seq.wrapping_add(1);
+                nonce_ctr = nonce_ctr.wrapping_add(1);
+            }
+            rtp_ts = rtp_ts.wrapping_add(target_pkt_frames as u32);
+        }
+    }
+}
+
+fn mono_ms() -> u64 {
+    unsafe {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        if libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) == 0 && ts.tv_sec >= 0 {
+            return (ts.tv_sec as u64)
+                .saturating_mul(1_000)
+                .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000);
+        }
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vector_7_rtp_chacha20_poly1305_encrypt_decrypt_and_aad_binding() {
+        let key = [0x42u8; 32];
+        let l16_wire = [0x12u8, 0x34, 0xFF, 0xFF];
+        let mut pkt = Vec::new();
+        encrypt_rtp_packet(&key, 100, true, 1, 960, 0x1234_5678, 0, &l16_wire, &mut pkt);
+
+        // Exact Vector 7 12-byte RTP header
+        assert_eq!(
+            &pkt[..12],
+            &[0x80, 0xE4, 0x00, 0x01, 0x00, 0x00, 0x03, 0xC0, 0x12, 0x34, 0x56, 0x78]
+        );
+        // Exact total length N + 36
+        assert_eq!(pkt.len(), l16_wire.len() + 36);
+        // Trailing 8-byte LE counter = 0
+        assert_eq!(&pkt[pkt.len() - 8..], &[0u8; 8]);
+
+        // Tampering with timestamp (AAD) must fail authentication
+        let mut tampered = pkt.clone();
+        tampered[7] ^= 0x01;
+        assert!(decrypt_rtp_in_place(&key, &mut tampered).is_none());
+
+        // Valid decrypt returns exact PT=100, seq=1, ts=960, L16 BE payload
+        let (pt, seq, ts, pt_bytes) = decrypt_rtp_in_place(&key, &mut pkt).unwrap();
+        assert_eq!((pt, seq, ts), (100, 1, 960));
+        assert_eq!(pt_bytes, &l16_wire);
+    }
+}

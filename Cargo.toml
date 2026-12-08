@@ -19,7 +19,7 @@ license = "GPL-3.0-or-later"
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-ed25519-dalek = { version = "2", default-features = false, features = ["fast"] }
+ed25519-dalek = { version = "2", default-features = false }
 x25519-dalek = { version = "2", default-features = false, features = ["static_secrets"] }
 sha2 = { version = "0.10", default-features = false }
 sha1 = { version = "0.10", default-features = false }
@@ -35,6 +35,7 @@ subtle = { version = "2", default-features = false }
 dbus = "0.9"
 symphonia-core = { version = "0.5", default-features = false }
 symphonia-codec-aac = { version = "0.5", default-features = false }
+opus-pure = "0.2"
 
 cprx-mfi = { path = "crates/cprx-mfi" }
 cprx-hap = { path = "crates/cprx-hap" }
@@ -50,12 +51,6 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Optimize hot crypto and real-time audio/video/resampling loops for speed.
-[profile.release.package.cprx-hap]
-opt-level = 3
-
-[profile.release.package.cprx-media]
-opt-level = 3
-
+# Keep the whole daemon compact (<2 MiB stripped ARMv7); NEON ChaCha20 & L16 swap are hand-tuned asm!.
 [profile.release.package.cprx-hid]
-opt-level = 3
+opt-level = 2

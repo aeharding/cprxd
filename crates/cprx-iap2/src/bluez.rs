@@ -26,7 +26,8 @@ pub mod dbus_impl {
     pub const CARPLAY_ACCESSORY_EIR_UUID: &str = "ec884348-cd41-40a2-9727-575d50bf1fd3";
     pub const IAP2_RFCOMM_CHANNEL: u16 = 19;
 
-    const IAP2_PROFILE_PATH: &str = "/org/cprxd/iap2";
+    const IAP2_SERVER_PROFILE_PATH: &str = "/org/bluez/iap_server";
+    const IAP2_CLIENT_PROFILE_PATH: &str = "/org/bluez/iap_client";
     const CARPLAY_EIR_PROFILE_PATH: &str = "/org/cprxd/carplay_eir";
     const AGENT_PATH: &str = "/org/cprxd/agent";
 
@@ -332,14 +333,13 @@ pub mod dbus_impl {
             );
         }
 
-        // Register iAP2 Accessory Server Profile (channel 19 + SDP XML)
-        if let Ok(prof_path) = dbus::Path::new(IAP2_PROFILE_PATH) {
+        // Register iAP2 Accessory Server Profile (inbound from iPhone, ch 19 + SDP XML)
+        if let Ok(srv_path) = dbus::Path::new(IAP2_SERVER_PROFILE_PATH) {
             let mut opts: PropMap = HashMap::new();
             opts.insert("Role".into(), Variant(Box::new("server".to_string()) as Box<dyn RefArg>));
             opts.insert("Channel".into(), Variant(Box::new(IAP2_RFCOMM_CHANNEL) as Box<dyn RefArg>));
             opts.insert("RequireAuthentication".into(), Variant(Box::new(true) as Box<dyn RefArg>));
             opts.insert("RequireAuthorization".into(), Variant(Box::new(false) as Box<dyn RefArg>));
-            opts.insert("AutoConnect".into(), Variant(Box::new(true) as Box<dyn RefArg>));
             opts.insert(
                 "ServiceRecord".into(),
                 Variant(Box::new(IAP2_SDP_XML.to_string()) as Box<dyn RefArg>),
@@ -347,9 +347,28 @@ pub mod dbus_impl {
             if let Err(e) = bluez_root.method_call::<(), _, _, _>(
                 "org.bluez.ProfileManager1",
                 "RegisterProfile",
-                (prof_path, IAP2_ACCESSORY_UUID, opts),
+                (srv_path, IAP2_ACCESSORY_UUID, opts),
             ) {
-                on_status(BtStatusEvent::Error(format!("RegisterProfile iAP2 failed: {e}")));
+                on_status(BtStatusEvent::Error(format!(
+                    "RegisterProfile iAP2 server failed: {e}"
+                )));
+            }
+        }
+
+        // Register iAP2 Phone Client Profile (outbound ConnectProfile to iPhone ...deafdecacafe)
+        // Must NOT include Channel or ServiceRecord so BlueZ resolves iPhone's RFCOMM channel via SDP!
+        if let Ok(cli_path) = dbus::Path::new(IAP2_CLIENT_PROFILE_PATH) {
+            let mut cli_opts: PropMap = HashMap::new();
+            cli_opts.insert("Role".into(), Variant(Box::new("client".to_string()) as Box<dyn RefArg>));
+            cli_opts.insert("AutoConnect".into(), Variant(Box::new(true) as Box<dyn RefArg>));
+            if let Err(e) = bluez_root.method_call::<(), _, _, _>(
+                "org.bluez.ProfileManager1",
+                "RegisterProfile",
+                (cli_path, IAP2_PHONE_UUID, cli_opts),
+            ) {
+                on_status(BtStatusEvent::Error(format!(
+                    "RegisterProfile iAP2 client failed: {e}"
+                )));
             }
         }
 
@@ -369,14 +388,16 @@ pub mod dbus_impl {
             adapter_mac: adapter_mac.clone(),
         });
 
-        // Main D-Bus dispatch + stepped active BT pager loop
+        // Main D-Bus dispatch + non-blocking separate-connection active BT pager loop
         let backoff_ms: [u64; 5] = [0, 650, 1300, 2200, 3200];
         let mut backoff_idx: usize = 0;
-        let mut next_page_at = Instant::now();
+        let next_page_at = Arc::new(Mutex::new(Instant::now()));
+        let page_in_flight = Arc::new(AtomicBool::new(false));
         let mut prev_wifi_active = false;
 
         while !stop.load(Ordering::Relaxed) {
-            let _ = conn.process(Duration::from_millis(100));
+            // Keep main D-Bus loop responsive at all times so Profile1.NewConnection never deadlocks!
+            let _ = conn.process(Duration::from_millis(50));
 
             let wifi_now = wifi_carplay_active.load(Ordering::Relaxed);
             if wifi_now != prev_wifi_active {
@@ -387,7 +408,9 @@ pub mod dbus_impl {
                 let _ = adapter_proxy.set("org.bluez.Adapter1", "Discoverable", !wifi_now);
                 if !wifi_now {
                     backoff_idx = 0;
-                    next_page_at = Instant::now() + Duration::from_millis(500);
+                    if let Ok(mut g) = next_page_at.lock() {
+                        *g = Instant::now() + Duration::from_millis(500);
+                    }
                 }
             }
 
@@ -402,15 +425,25 @@ pub mod dbus_impl {
                     .or_else(|| read_bt_last(&cfg.bt_cache_path));
                 if let Some(mac) = target_mac {
                     let dev_path = mac_to_device_path(&cfg.hci, &mac);
-                    let dev_proxy = conn.with_proxy("org.bluez", &dev_path, Duration::from_secs(2));
-                    let _: Result<(), _> = dev_proxy.method_call("org.bluez.Device1", "Disconnect", ());
+                    let _ = thread::Builder::new().name("cprx-bt-disc".into()).spawn(move || {
+                        if let Ok(c) = Connection::new_system() {
+                            let dev_proxy = c.with_proxy("org.bluez", &dev_path, Duration::from_secs(2));
+                            let _: Result<(), _> =
+                                dev_proxy.method_call("org.bluez.Device1", "Disconnect", ());
+                        }
+                    });
                 }
             }
 
-            // Race-free active BT paging toward cached/bonded iPhone when Wi-Fi CarPlay is idle
+            // Race-free active BT paging via ConnectProfile(IAP2_PHONE_UUID) on a separate D-Bus conn
+            let ready_to_page = next_page_at
+                .lock()
+                .map(|g| Instant::now() >= *g)
+                .unwrap_or(false);
             if !wifi_now
                 && !active_rfcomm.load(Ordering::Relaxed)
-                && Instant::now() >= next_page_at
+                && !page_in_flight.load(Ordering::Relaxed)
+                && ready_to_page
             {
                 let target = read_bt_last(&cfg.bt_cache_path)
                     .or_else(|| cfg.explicit_bt_mac.clone())
@@ -422,28 +455,60 @@ pub mod dbus_impl {
 
                 if let Some(peer_mac) = target {
                     let dev_path = mac_to_device_path(&cfg.hci, &peer_mac);
-                    let dev_proxy = conn.with_proxy("org.bluez", &dev_path, Duration::from_millis(4500));
+                    let wait_ms = backoff_ms.get(backoff_idx).copied().unwrap_or(5000).max(650);
+                    backoff_idx = (backoff_idx + 1).min(backoff_ms.len());
+
+                    page_in_flight.store(true, Ordering::SeqCst);
                     on_status(BtStatusEvent::PageSent {
                         peer_mac: peer_mac.clone(),
                     });
-                    let res: Result<(), dbus::Error> =
-                        dev_proxy.method_call("org.bluez.Device1", "Connect", ());
-                    let err_msg = res.err().map(|e| e.to_string()).unwrap_or_default();
-                    if err_msg.contains("InProgress") || err_msg.contains("busy") {
-                        // Yield 900 ms so inbound iPhone ACL connection wins cleanly
-                        next_page_at = Instant::now() + Duration::from_millis(900);
-                    } else if err_msg.contains("Authentication") || err_msg.contains("UnknownObject") {
-                        next_page_at = Instant::now() + Duration::from_secs(5);
-                    } else {
-                        let wait = backoff_ms
-                            .get(backoff_idx)
-                            .copied()
-                            .unwrap_or(5000);
-                        backoff_idx = (backoff_idx + 1).min(backoff_ms.len());
-                        next_page_at = Instant::now() + Duration::from_millis(wait.max(650));
-                    }
-                } else {
-                    next_page_at = Instant::now() + Duration::from_secs(2);
+
+                    let pif = Arc::clone(&page_in_flight);
+                    let npa = Arc::clone(&next_page_at);
+                    let _ = thread::Builder::new().name("cprx-bt-page".into()).spawn(move || {
+                        let delay = if let Ok(c) = Connection::new_system() {
+                            let dev_proxy =
+                                c.with_proxy("org.bluez", &dev_path, Duration::from_millis(6000));
+                            let res: Result<(), dbus::Error> = dev_proxy.method_call(
+                                "org.bluez.Device1",
+                                "ConnectProfile",
+                                (IAP2_PHONE_UUID,),
+                            );
+                            match res {
+                                Ok(()) => Duration::from_millis(1200),
+                                Err(e) => {
+                                    let msg = e.to_string();
+                                    if msg.contains("InProgress") || msg.contains("busy") {
+                                        Duration::from_millis(900)
+                                    } else if msg.contains("Authentication")
+                                        || msg.contains("UnknownObject")
+                                    {
+                                        Duration::from_secs(5)
+                                    } else if msg.contains("DoesNotExist")
+                                        || msg.contains("NotSupported")
+                                    {
+                                        // Fallback to generic Device1.Connect() if phone SDP hasn't cached ...cafe yet
+                                        let _: Result<(), _> = dev_proxy.method_call(
+                                            "org.bluez.Device1",
+                                            "Connect",
+                                            (),
+                                        );
+                                        Duration::from_millis(wait_ms)
+                                    } else {
+                                        Duration::from_millis(wait_ms)
+                                    }
+                                }
+                            }
+                        } else {
+                            Duration::from_millis(wait_ms)
+                        };
+                        if let Ok(mut g) = npa.lock() {
+                            *g = Instant::now() + delay;
+                        }
+                        pif.store(false, Ordering::SeqCst);
+                    });
+                } else if let Ok(mut g) = next_page_at.lock() {
+                    *g = Instant::now() + Duration::from_secs(2);
                 }
             }
         }

@@ -14,7 +14,7 @@ docker run --rm \
   -v greenlight-cargo-reg:/root/.cargo/registry \
   -w /work \
   -e CARGO_TARGET_DIR=/target \
-  -e RUSTFLAGS="-C target-cpu=cortex-a9" \
+  -e RUSTFLAGS="-C target-cpu=cortex-a9 -C force-unwind-tables=no" \
   "$IMAGE" \
   sh -eu -c "
     cargo build --release --target armv7-unknown-linux-gnueabihf -p cprxd --features '$FEATURES'
