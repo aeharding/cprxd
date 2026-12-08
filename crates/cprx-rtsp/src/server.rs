@@ -69,28 +69,43 @@ impl WireModesState {
         if let Some(resources) = params.get("resources").and_then(Plist::as_array) {
             for r in resources {
                 let rid = r.get("resourceID").and_then(Plist::as_u64).unwrap_or(0);
+                let tt = r.get("transferType").and_then(Plist::as_u64).map(|v| v as u8);
                 let ent = r.get("entity").and_then(Plist::as_u64).map(|v| v as u8);
                 let perm = r
                     .get("permanentEntity")
                     .and_then(Plist::as_u64)
                     .map(|v| v as u8);
+                let apply_res = |e: &mut u8, p: &mut u8| {
+                    if let Some(t) = tt {
+                        // Inbound changeModes is from Controller (entity = 1)
+                        match t {
+                            1 => {
+                                *e = 1;
+                                *p = 1;
+                            }
+                            2 => {
+                                *e = 2;
+                                *p = 2;
+                            }
+                            3 => {
+                                *e = 1;
+                            }
+                            4 => {
+                                *e = *p;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(v) = ent {
+                        *e = v;
+                    }
+                    if let Some(v) = perm {
+                        *p = v;
+                    }
+                };
                 match rid {
-                    1 => {
-                        if let Some(e) = ent {
-                            self.screen_entity = e;
-                        }
-                        if let Some(p) = perm {
-                            self.screen_permanent = p;
-                        }
-                    }
-                    2 => {
-                        if let Some(e) = ent {
-                            self.main_audio_entity = e;
-                        }
-                        if let Some(p) = perm {
-                            self.main_audio_permanent = p;
-                        }
-                    }
+                    1 => apply_res(&mut self.screen_entity, &mut self.screen_permanent),
+                    2 => apply_res(&mut self.main_audio_entity, &mut self.main_audio_permanent),
                     _ => {}
                 }
             }
@@ -385,19 +400,27 @@ fn handle_rtsp_connection(
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    // Generous 5 s read timeout so multi-chunk HAP records never split on a short idle poll
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
-    let peer_ip = peer_addr.ip();
-    let peer_scope = match peer_addr {
+    let (peer_ip, peer_scope) = match peer_addr {
+        SocketAddr::V4(v4) => (IpAddr::V4(*v4.ip()), 0u32),
         SocketAddr::V6(v6) => {
-            if v6.scope_id() != 0 {
-                v6.scope_id()
+            if let Some(v4) = v6.ip().to_ipv4_mapped() {
+                (IpAddr::V4(v4), 0u32)
             } else {
-                iface_index
+                let is_ll = (v6.ip().segments()[0] & 0xffc0) == 0xfe80;
+                let scope = if !is_ll {
+                    0
+                } else if v6.scope_id() != 0 {
+                    v6.scope_id()
+                } else {
+                    iface_index
+                };
+                (IpAddr::V6(*v6.ip()), scope)
             }
         }
-        SocketAddr::V4(_) => 0,
     };
 
     cb.on_log_info(&format!("RTSP TCP client connected from {peer_addr}"));
@@ -419,6 +442,31 @@ fn handle_rtsp_connection(
     let mut disconnect_reason = "eof";
 
     while !sess_stop.load(Ordering::Relaxed) && !daemon_stop.load(Ordering::Relaxed) {
+        if !conn.has_buffered_data() {
+            let mut pfd = libc::pollfd {
+                fd: conn.raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let prc = unsafe { libc::poll(&mut pfd, 1, 250) };
+            if prc == 0 {
+                // Keepalive watchdog once session is live (feedback arrives every ~2 s; 15 s grace)
+                if session_live && last_activity.elapsed() >= Duration::from_secs(15) {
+                    disconnect_reason = "keepalive_timeout";
+                    break;
+                }
+                continue;
+            }
+            if prc < 0 {
+                let err = io::Error::last_os_error();
+                if err.kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                disconnect_reason = "poll_error";
+                break;
+            }
+        }
+
         let req = match conn.read_request() {
             Ok(Some(r)) => {
                 last_activity = Instant::now();
@@ -434,7 +482,6 @@ fn handle_rtsp_connection(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                // Keepalive watchdog once session is live (feedback arrives every ~2 s; 15 s grace)
                 if session_live && last_activity.elapsed() >= Duration::from_secs(15) {
                     disconnect_reason = "keepalive_timeout";
                     break;
@@ -704,25 +751,26 @@ fn handle_setup(
 
         for s in streams {
             let stype = s.get("type").and_then(Plist::as_u64).unwrap_or(0) as u8;
-            let conn_id_i64 = s
+            let conn_id_val = s
                 .get("streamConnectionID")
-                .and_then(Plist::as_i64)
+                .cloned()
+                .unwrap_or(Plist::UInt(0));
+            let conn_id_u64 = conn_id_val
+                .as_u64()
+                .or_else(|| conn_id_val.as_i64().map(|v| v as u64))
                 .unwrap_or(0);
-            let conn_id_u64 = s
-                .get("streamConnectionID")
-                .and_then(Plist::as_u64)
-                .unwrap_or(conn_id_i64 as u64);
 
             match stype {
-                110 => {
-                    if let Ok(data_port) = cb.on_setup_screen(secret, conn_id_u64) {
+                110 => match cb.on_setup_screen(secret, conn_id_u64) {
+                    Ok(data_port) => {
                         resp_streams.push(Plist::dict(vec![
                             ("type", Plist::UInt(110)),
                             ("dataPort", Plist::UInt(u64::from(data_port))),
-                            ("streamConnectionID", Plist::Int(conn_id_i64)),
+                            ("streamConnectionID", conn_id_val),
                         ]));
                     }
-                }
+                    Err(e) => cb.on_log_info(&format!("SETUP screen(110) failed: {e}")),
+                },
                 100..=102 => {
                     let setup = AudioStreamSetup {
                         stream_type: stype,
@@ -751,12 +799,15 @@ fn handle_setup(
                             .map(|p| p as u16),
                         shared_secret: secret,
                     };
-                    if let Ok(data_port) = cb.on_setup_audio(setup) {
-                        resp_streams.push(Plist::dict(vec![
-                            ("type", Plist::UInt(u64::from(stype))),
-                            ("dataPort", Plist::UInt(u64::from(data_port))),
-                            ("streamConnectionID", Plist::Int(conn_id_i64)),
-                        ]));
+                    match cb.on_setup_audio(setup) {
+                        Ok(data_port) => {
+                            resp_streams.push(Plist::dict(vec![
+                                ("type", Plist::UInt(u64::from(stype))),
+                                ("dataPort", Plist::UInt(u64::from(data_port))),
+                                ("streamConnectionID", conn_id_val),
+                            ]));
+                        }
+                        Err(e) => cb.on_log_info(&format!("SETUP audio({stype}) failed: {e}")),
                     }
                 }
                 _ => {}
@@ -1030,4 +1081,62 @@ pub fn build_change_modes_plist(
         entries.push(("appStates", Plist::Array(app_states)));
     }
     Plist::dict(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn controller_change_modes_updates_screen_and_audio_ownership() {
+        let mut m = WireModesState::initial();
+        assert_eq!(m.main_audio_entity, 2); // Accessory initially
+
+        // Controller requests Take MainAudio (transferType=1)
+        let req = Plist::dict(vec![(
+            "resources",
+            Plist::Array(vec![Plist::dict(vec![
+                ("resourceID", Plist::UInt(2)),
+                ("transferType", Plist::UInt(1)),
+            ])]),
+        )]);
+        m.update_from_plist(&req);
+        assert_eq!(m.main_audio_entity, 1);
+        assert_eq!(m.main_audio_permanent, 1);
+
+        // Controller requests Untake MainAudio (transferType=2)
+        let untake = Plist::dict(vec![(
+            "resources",
+            Plist::Array(vec![Plist::dict(vec![
+                ("resourceID", Plist::UInt(2)),
+                ("transferType", Plist::UInt(2)),
+            ])]),
+        )]);
+        m.update_from_plist(&untake);
+        assert_eq!(m.main_audio_entity, 2);
+        assert_eq!(m.main_audio_permanent, 2);
+
+        // Controller borrows MainAudio (transferType=3), then unborrows (transferType=4)
+        let borrow = Plist::dict(vec![(
+            "resources",
+            Plist::Array(vec![Plist::dict(vec![
+                ("resourceID", Plist::UInt(2)),
+                ("transferType", Plist::UInt(3)),
+            ])]),
+        )]);
+        m.update_from_plist(&borrow);
+        assert_eq!(m.main_audio_entity, 1);
+        assert_eq!(m.main_audio_permanent, 2);
+
+        let unborrow = Plist::dict(vec![(
+            "resources",
+            Plist::Array(vec![Plist::dict(vec![
+                ("resourceID", Plist::UInt(2)),
+                ("transferType", Plist::UInt(4)),
+            ])]),
+        )]);
+        m.update_from_plist(&unborrow);
+        assert_eq!(m.main_audio_entity, 2);
+        assert_eq!(m.main_audio_permanent, 2);
+    }
 }

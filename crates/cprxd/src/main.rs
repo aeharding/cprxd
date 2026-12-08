@@ -218,10 +218,11 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} iface={} rtsp_port={} primary_input={:?} ev_stop_wait={} alsa_dev={} bose_nav_split={}",
+        "version={} neon={} iface={} hci={} rtsp_port={} primary_input={:?} ev_stop_wait={} alsa_dev={} bose_nav_split={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg.iface,
+        cfg.hci,
         cfg.rtsp_port,
         cfg.primary_input,
         cfg.ev_stop_wait,

@@ -43,7 +43,7 @@ impl RtspResponse {
     pub fn ok(cseq: &str, content_type: Option<&str>, body: Vec<u8>) -> Self {
         let mut headers = vec![
             ("CSeq".to_string(), cseq.to_string()),
-            ("Server".to_string(), "AirTunes/366.0".to_string()),
+            ("Server".to_string(), "AirTunes/320.20".to_string()),
         ];
         if let Some(ct) = content_type {
             headers.push(("Content-Type".to_string(), ct.to_string()));
@@ -65,7 +65,7 @@ impl RtspResponse {
             reason: reason.to_string(),
             headers: vec![
                 ("CSeq".to_string(), cseq.to_string()),
-                ("Server".to_string(), "AirTunes/366.0".to_string()),
+                ("Server".to_string(), "AirTunes/320.20".to_string()),
             ],
             body: Vec::new(),
         }
@@ -133,6 +133,14 @@ impl RtspConn {
         self.cipher.is_some()
     }
 
+    pub fn has_buffered_data(&self) -> bool {
+        !self.rx_buf.is_empty()
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.stream.as_raw_fd()
+    }
+
     pub fn write_all_rtsp(&mut self, bytes: &[u8]) -> Result<(), HapError> {
         if let Some(ref mut c) = self.cipher {
             c.write_encrypted(&mut self.stream, bytes)?;
@@ -166,7 +174,7 @@ impl RtspConn {
         Ok(n)
     }
 
-    /// Reads one complete RTSP request; returns `Ok(None)` on clean EOF.
+    /// Reads one complete RTSP request atomically; returns `Ok(None)` on clean EOF.
     pub fn read_request(&mut self) -> Result<Option<RtspRequest>, HapError> {
         let Some((header_end, first_line, headers, content_len)) = self.read_headers()? else {
             return Ok(None);
@@ -181,8 +189,9 @@ impl RtspConn {
             .ok_or_else(|| HapError::InvalidFormat("missing RTSP URI".into()))?
             .to_string();
 
+        self.ensure_buffered(header_end + content_len)?;
         self.rx_buf.drain(..header_end);
-        let body = self.read_body(content_len)?;
+        let body: Vec<u8> = self.rx_buf.drain(..content_len).collect();
         Ok(Some(RtspRequest {
             method,
             uri,
@@ -191,7 +200,7 @@ impl RtspConn {
         }))
     }
 
-    /// Reads one complete RTSP response; returns `Ok(None)` on clean EOF.
+    /// Reads one complete RTSP response atomically; returns `Ok(None)` on clean EOF.
     pub fn read_response(&mut self) -> Result<Option<RtspResponse>, HapError> {
         let Some((header_end, first_line, headers, content_len)) = self.read_headers()? else {
             return Ok(None);
@@ -204,8 +213,9 @@ impl RtspConn {
             .ok_or_else(|| HapError::InvalidFormat(format!("bad RTSP status: {first_line}")))?;
         let reason = parts.next().unwrap_or("").to_string();
 
+        self.ensure_buffered(header_end + content_len)?;
         self.rx_buf.drain(..header_end);
-        let body = self.read_body(content_len)?;
+        let body: Vec<u8> = self.rx_buf.drain(..content_len).collect();
         Ok(Some(RtspResponse {
             status_code,
             reason,
@@ -260,8 +270,8 @@ impl RtspConn {
         }
     }
 
-    fn read_body(&mut self, content_len: usize) -> Result<Vec<u8>, HapError> {
-        while self.rx_buf.len() < content_len {
+    fn ensure_buffered(&mut self, needed: usize) -> Result<(), HapError> {
+        while self.rx_buf.len() < needed {
             let n = self.fill_more()?;
             if n == 0 {
                 return Err(HapError::Io(io::Error::new(
@@ -270,7 +280,7 @@ impl RtspConn {
                 )));
             }
         }
-        Ok(self.rx_buf.drain(..content_len).collect())
+        Ok(())
     }
 }
 
