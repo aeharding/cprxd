@@ -359,8 +359,7 @@ impl TouchResampler {
     pub fn encode_report(&self) -> Vec<u8> {
         if self.cfg.multitouch {
             let mut out = vec![0u8; 24];
-            for i in 0..MAX_SLOTS {
-                let s = &self.slots[i];
+            for (i, s) in self.slots.iter().enumerate() {
                 let base = i * 6;
                 out[base] = i as u8;
                 out[base + 1] = u8::from(s.active);

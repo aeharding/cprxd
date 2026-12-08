@@ -872,13 +872,13 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
             let mut udp_buf = [0u8; 8192];
 
             while !stop.load(Ordering::Relaxed) {
-                if client.is_none() {
-                    if let Ok(mut c) = ContinuityClient::connect(&state.cfg.continuity_sock) {
-                        let _ = c.set_nonblocking(true);
-                        if c.send_hello(log::mono_ms()).is_ok() {
-                            cprx_info!("Continuity Unix IPC connected");
-                            client = Some(c);
-                        }
+                if client.is_none()
+                    && let Ok(mut c) = ContinuityClient::connect(&state.cfg.continuity_sock)
+                {
+                    let _ = c.set_nonblocking(true);
+                    if c.send_hello(log::mono_ms()).is_ok() {
+                        cprx_info!("Continuity Unix IPC connected");
+                        client = Some(c);
                     }
                 }
 

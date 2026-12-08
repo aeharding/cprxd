@@ -102,7 +102,7 @@ pub fn decode(data: &[u8]) -> Result<Vec<TlvItem>, HapError> {
     Ok(items)
 }
 
-pub fn find<'a>(items: &'a [TlvItem], tag: u8) -> Option<&'a [u8]> {
+pub fn find(items: &[TlvItem], tag: u8) -> Option<&[u8]> {
     items.iter().find(|it| it.tag == tag).map(|it| it.value.as_slice())
 }
 

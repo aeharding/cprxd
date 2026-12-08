@@ -97,6 +97,7 @@ pub fn decrypt_rtp_in_place<'a>(
 
 /// Encrypts an uplink microphone RTP packet (`WIRE_SPEC.md` §11.1, Vector 7).
 /// Writes `hdr(12) || ciphertext(N) || tag(16) || nonce_le(8)` into `out`.
+#[allow(clippy::too_many_arguments)]
 pub fn encrypt_rtp_packet(
     key: &[u8; 32],
     pt: u8,

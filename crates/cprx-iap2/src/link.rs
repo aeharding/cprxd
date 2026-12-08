@@ -233,7 +233,7 @@ impl LinkStreamParser {
                     continue;
                 }
                 let total_len = usize::from(u16::from_be_bytes([self.buf[2], self.buf[3]]));
-                if total_len < 9 || total_len > 65525 {
+                if !(9..=65525).contains(&total_len) {
                     self.buf.drain(..2);
                     continue;
                 }

@@ -98,10 +98,10 @@ pub fn encode_avcc_to_vpu_frame(
     cfg: Option<&AvccConfig>,
     force_prepend_sps_pps: bool,
     out_buf: &mut Vec<u8>,
-) -> Result<bool, ()> {
+) -> Option<bool> {
     let nal_size_len = cfg.map(|c| c.nal_size_len).unwrap_or(4);
     if !(1..=4).contains(&nal_size_len) || avcc.is_empty() {
-        return Err(());
+        return None;
     }
 
     // First scan NAL units to detect whether an IDR (type 5) is present
@@ -112,7 +112,7 @@ pub fn encode_avcc_to_vpu_frame(
         let nal_len = read_be_nal_len(&avcc[off..off + nal_size_len]);
         off += nal_size_len;
         if nal_len == 0 || off + nal_len > avcc.len() {
-            return Err(());
+            return None;
         }
         let nal_type = avcc[off] & 0x1F;
         if nal_type == 5 {
@@ -122,7 +122,7 @@ pub fn encode_avcc_to_vpu_frame(
         off += nal_len;
     }
     if !has_any_nal {
-        return Err(());
+        return None;
     }
 
     out_buf.clear();
@@ -139,7 +139,7 @@ pub fn encode_avcc_to_vpu_frame(
         let nal_len = read_be_nal_len(&avcc[off..off + nal_size_len]);
         off += nal_size_len;
         if nal_len == 0 || off + nal_len > avcc.len() {
-            return Err(());
+            return None;
         }
         out_buf.extend_from_slice(&ANNEX_B_SC);
         out_buf.extend_from_slice(&avcc[off..off + nal_len]);
@@ -148,10 +148,10 @@ pub fn encode_avcc_to_vpu_frame(
 
     let body_len = out_buf.len() - 4;
     if body_len == 0 || body_len > MAX_VPU_FRAME_BYTES {
-        return Err(());
+        return None;
     }
     out_buf[0..4].copy_from_slice(&(body_len as u32).to_le_bytes());
-    Ok(contains_idr)
+    Some(contains_idr)
 }
 
 #[inline]
@@ -523,7 +523,7 @@ where
                             want_sps,
                             &mut vpu_buf,
                         )
-                        .is_ok()
+                        .is_some()
                         {
                             if vpu_sink.is_none()
                                 && let Ok(s) =

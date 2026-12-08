@@ -10,6 +10,8 @@ use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 pub const MAX_RTSP_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_RTSP_BODY_BYTES: usize = 4 * 1024 * 1024;
 
+type ParsedRtspHeaders = (usize, String, Vec<(String, String)>, usize);
+
 #[derive(Debug, Clone)]
 pub struct RtspRequest {
     pub method: String,
@@ -224,7 +226,7 @@ impl RtspConn {
         }))
     }
 
-    fn read_headers(&mut self) -> Result<Option<(usize, String, Vec<(String, String)>, usize)>, HapError> {
+    fn read_headers(&mut self) -> Result<Option<ParsedRtspHeaders>, HapError> {
         loop {
             if let Some(pos) = find_crlf_crlf(&self.rx_buf) {
                 let header_end = pos + 4;

@@ -159,11 +159,11 @@ pub fn encode_i16_to_l16_be(src: &[i16], out: &mut Vec<u8>) {
 pub enum DownlinkDecoder {
     L16Be,
     AacLc {
-        dec: AacDecoder,
+        dec: Box<AacDecoder>,
         sample_buf: Option<SampleBuffer<i16>>,
     },
     Opus {
-        dec: OpusDecoder,
+        dec: Box<OpusDecoder>,
         spf: usize,
     },
 }
@@ -186,7 +186,7 @@ impl DownlinkDecoder {
                 let dec = AacDecoder::try_new(&params, &DecoderOptions::default())
                     .map_err(|e| format!("AAC-LC init failed: {e}"))?;
                 Ok(Self::AacLc {
-                    dec,
+                    dec: Box::new(dec),
                     sample_buf: None,
                 })
             }
@@ -200,7 +200,7 @@ impl DownlinkDecoder {
                 let default_spf = (spec.sample_rate / 50) as usize; // 20 ms
                 let frame_spf = if spf > 0 { spf as usize } else { default_spf };
                 Ok(Self::Opus {
-                    dec,
+                    dec: Box::new(dec),
                     spf: frame_spf.clamp(120, 2880),
                 })
             }
@@ -266,7 +266,7 @@ impl DownlinkDecoder {
 /// Uplink microphone encoder (Opus VoIP preferred or L16 BE PCM).
 pub enum UplinkEncoder {
     L16Be,
-    Opus { enc: OpusEncoder, spf: usize },
+    Opus { enc: Box<OpusEncoder>, spf: usize },
 }
 
 impl UplinkEncoder {
@@ -288,7 +288,7 @@ impl UplinkEncoder {
                 let default_spf = (spec.sample_rate / 50) as usize;
                 let frame_spf = if spf > 0 { spf as usize } else { default_spf };
                 Ok(Self::Opus {
-                    enc,
+                    enc: Box::new(enc),
                     spf: frame_spf.clamp(160, 960),
                 })
             }

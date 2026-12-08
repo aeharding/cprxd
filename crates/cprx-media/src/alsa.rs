@@ -128,7 +128,7 @@ pub mod linux {
     }
 
     const fn ioc(dir: u32, ty: u8, nr: u8, sz: usize) -> libc::c_ulong {
-        (((dir as u32) << 30) | ((sz as u32) << 16) | ((ty as u32) << 8) | (nr as u32))
+        ((dir << 30) | ((sz as u32) << 16) | ((ty as u32) << 8) | (nr as u32))
             as libc::c_ulong
     }
 
