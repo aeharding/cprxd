@@ -495,9 +495,14 @@ where
                         }
                     }
                     OPCODE_VIDEO_FRAME => {
-                        let read_len = body_size + TAG_LEN;
-                        rx_buf.resize(read_len, 0);
-                        match read_exact_stoppable(&mut stream, &mut rx_buf[..read_len], &stop) {
+                        if body_size < TAG_LEN {
+                            on_error(format!(
+                                "screen encrypted VideoFrame body_size {body_size} < 16"
+                            ));
+                            break;
+                        }
+                        rx_buf.resize(body_size, 0);
+                        match read_exact_stoppable(&mut stream, &mut rx_buf[..body_size], &stop) {
                             Ok(true) => {}
                             Ok(false) => break,
                             Err(e) => {
@@ -507,12 +512,13 @@ where
                         }
                         quickack(stream.as_raw_fd());
 
-                        let (payload, tag_slice) = rx_buf[..read_len].split_at_mut(body_size);
+                        let ct_len = body_size - TAG_LEN;
+                        let (payload, tag_slice) = rx_buf[..body_size].split_at_mut(ct_len);
                         let tag: [u8; TAG_LEN] = tag_slice.try_into().unwrap();
                         let nonce = hap_counter_nonce(frame_counter);
                         if aead::open_in_place(&decrypt_key, &nonce, &hdr, payload, &tag).is_err() {
                             on_error(format!(
-                                "screen ChaCha20-Poly1305 auth failed at frame {frame_counter}"
+                                "screen ChaCha20-Poly1305 auth failed at frame {frame_counter} (body_size={body_size})"
                             ));
                             break;
                         }
@@ -602,10 +608,10 @@ mod tests {
         let cfg = parse_avcc_config(&avcc_rec).expect("parse avcc config");
         assert_eq!(cfg.nal_size_len, 4);
 
-        // Vector 6 exact AVCC IDR frame: 00 00 00 06 65 88 84 01 02 03 (10 bytes)
+        // Vector 6 exact AVCC IDR frame: 00 00 00 06 65 88 84 01 02 03 (10 B + 16 B tag = 26 B)
         let mut pt = [0x00, 0x00, 0x00, 0x06, 0x65, 0x88, 0x84, 0x01, 0x02, 0x03];
         let mut hdr = [0u8; 128];
-        hdr[0..4].copy_from_slice(&10u32.to_le_bytes());
+        hdr[0..4].copy_from_slice(&((pt.len() + TAG_LEN) as u32).to_le_bytes());
         hdr[4] = OPCODE_VIDEO_FRAME;
         hdr[5] = 0x04;
 

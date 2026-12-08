@@ -14,7 +14,7 @@ use cprx_hap::store::PairingStore;
 use cprx_hap::stream::HapStreamCipher;
 use cprx_hap::tlv8;
 use cprx_iap2::control::{Iap2ControlSession, Iap2Event, Iap2SessionConfig};
-use cprx_iap2::link::{IAP2_DETECT, Iap2Link, LinkStreamParser};
+use cprx_iap2::link::{Iap2Link, LinkStreamParser};
 use cprx_mfi::MfiProvider;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
@@ -987,10 +987,8 @@ fn handle_command(
                 let mut link_guard = wifi_iap2_link.lock().unwrap_or_else(|p| p.into_inner());
                 let link = link_guard.get_or_insert_with(|| Iap2Link::new(0x01));
 
-                // If iPhone sent detect first, echo detect back before SYN
-                if data == IAP2_DETECT {
-                    tx.send_iap2_message(&IAP2_DETECT);
-                }
+                // Never echo IAP2_DETECT back in a loop; LinkStreamParser + link.on_item(Detect)
+                // transitions cleanly from Detecting -> SynSent (sending Link SYN once).
                 wifi_iap2_parser.push(data);
                 while let Some(item) = wifi_iap2_parser.next_item() {
                     let (link_tx, csm_opt) = link.on_item(item);

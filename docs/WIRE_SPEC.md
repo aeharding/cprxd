@@ -891,7 +891,7 @@ Every Screen TCP message starts with an **unencrypted 128-byte header**:
 
 | Offset | Size | Field | Type | Description |
 |---:|---:|---|---|---|
-| `0..4` | 4 | `bodySize` | `u32 LE` | Payload byte length immediately following the 128-byte header (hard cap: reject `> 4 MiB` = `4,194,304` B). **For ChaCha20-Poly1305 encrypted `VideoFrame` (`opcode == 0`), `bodySize` does NOT include the trailing 16-byte Poly1305 tag — read `bodySize + 16` bytes after the header!** |
+| `0..4` | 4 | `bodySize` | `u32 LE` | Payload byte length immediately following the 128-byte header (hard cap: reject `> 4 MiB` = `4,194,304` B). **For ChaCha20-Poly1305 encrypted `VideoFrame` (`opcode == 0`), `bodySize` ALREADY INCLUDES the trailing 16-byte Poly1305 tag — read exactly `bodySize` bytes (`>= 16`), where ciphertext is `[0 .. bodySize - 16]` and tag is `[bodySize - 16 .. bodySize]`!** |
 | `4` | 1 | `opcode` | `u8` | `0` = `VideoFrame` (H.264 AVCC slice/IDR), `1` = `VideoConfig` (AVCC `AVCDecoderConfigurationRecord` SPS+PPS), `2` = `KeepAlive`, `3` = `ForceKeyFrame`, `4` = `Ignore`, `5` = `KeepAliveWithBody` |
 | `5..8` | 3 | `smallParam` | `[u8; 3]` | `smallParam[0]` = flags (`bit 0` ShowHUD, `bit 1` RespectTimestamps, `bit 2` Encrypted, `bit 3` UseFormatDescription, `bit 5` Suspended, `bit 6` ClearScreen, `bit 7` InterestingFrame); `[1..3]` reserved |
 | `8..16` | 8 | `params[0]` | `u64 LE` | For `opcode == 0` (`VideoFrame`): presentation timestamp (`NTP u64`, 32.32 fixed-point) |
@@ -903,7 +903,7 @@ Every Screen TCP message starts with an **unencrypted 128-byte header**:
 After Pair-Verify, **only `opcode == 0` (`VideoFrame`) payloads are encrypted** (headers and `opcode == 1` `VideoConfig` AVCC records are transmitted in plaintext!).
 - **Key:** `DataStream-Output-Encryption-Key` derived with salt `"DataStream-Salt<streamConnectionID>"` (§7.4).
 - **AAD:** The exact raw 128-byte header `[0..128]`.
-- **Ciphertext + Tag:** `[128 .. 128 + bodySize]` (ciphertext) followed immediately by `[128 + bodySize .. 128 + bodySize + 16]` (16-byte Poly1305 tag).
+- **Ciphertext + Tag:** Read `bodySize` bytes (`>= 16`): `[128 .. 128 + bodySize - 16]` (ciphertext) followed immediately by `[128 + bodySize - 16 .. 128 + bodySize]` (16-byte Poly1305 tag).
 - **Nonce:** `[0, 0, 0, 0] || frame_counter.to_le_bytes()`, where `frame_counter: u64` starts at `0` on the Screen TCP connection and increments by `1` for each decrypted `VideoFrame` (`opcode == 0`).
 
 ### 10.3 AVCC → H.264 Annex-B Conversion & VPU Delivery
@@ -1093,8 +1093,8 @@ All test vectors below are deterministic and SHOULD be codified as unit tests in
   - Wire bytes = `[0x05, 0x00] || ChaCha20Poly1305.seal(key, nonce, aad, b"hello")` (23 bytes total).
 
 ### Vector 6: Screen TCP 128-Byte Header + AVCC → Annex-B
-- **Header:** `bodySize = 10` (`0A 00 00 00`), `opcode = 0x00` (`VideoFrame`), `smallParam = [0x04, 0x00, 0x00]` (`Encrypted`), `params[0] = NTP u64 LE`, remaining 112 bytes zeroed.
-- **Encrypted Wire Bytes:** `128 B header + 10 B ciphertext + 16 B Poly1305 tag = 154 B`.
+- **Header:** `bodySize = 26` (`1A 00 00 00`, 10 B ciphertext + 16 B Poly1305 tag inclusive), `opcode = 0x00` (`VideoFrame`), `smallParam = [0x04, 0x00, 0x00]` (`Encrypted`), `params[0] = NTP u64 LE`, remaining 112 bytes zeroed.
+- **Encrypted Wire Bytes:** `128 B header + 26 B body (10 B ciphertext + 16 B Poly1305 tag) = 154 B`.
 - **Decrypted AVCC (`nal_size_len = 4`):** `00 00 00 06 65 88 84 01 02 03` (IDR NAL type `0x65 & 0x1F == 5`).
 - **Expected VPU Output Frame:**
   `[u32_le total_len] [00 00 00 01 <cached SPS>] [00 00 00 01 <cached PPS>] [00 00 00 01 65 88 84 01 02 03]`.

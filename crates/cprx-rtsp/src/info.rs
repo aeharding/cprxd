@@ -118,37 +118,45 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
             ("uuid", Plist::String(HID_TOUCH_UUID.into())),
             ("displayUUID", Plist::String(DISPLAY_MAIN_UUID.into())),
             ("name", Plist::String("Touchscreen".into())),
-            ("hidVendorID", Plist::UInt(0x0001)),
-            ("hidProductID", Plist::UInt(0x0001)),
+            ("hidCountryCode", Plist::UInt(0)),
+            ("hidVendorID", Plist::UInt(0x1209)),
+            ("hidProductID", Plist::UInt(0x1001)),
             ("hidDescriptor", Plist::Data(touch_desc)),
         ]),
         Plist::dict(vec![
             ("uuid", Plist::String(HID_KNOB_UUID.into())),
             ("displayUUID", Plist::String(DISPLAY_MAIN_UUID.into())),
             ("name", Plist::String("Knob".into())),
-            ("hidVendorID", Plist::UInt(0x0001)),
-            ("hidProductID", Plist::UInt(0x0002)),
+            ("hidCountryCode", Plist::UInt(0)),
+            ("hidVendorID", Plist::UInt(0x1209)),
+            ("hidProductID", Plist::UInt(0x1002)),
             ("hidDescriptor", Plist::Data(knob_desc.to_vec())),
         ]),
         Plist::dict(vec![
             ("uuid", Plist::String(HID_MEDIA_UUID.into())),
+            ("displayUUID", Plist::String(DISPLAY_MAIN_UUID.into())),
             ("name", Plist::String("Media".into())),
-            ("hidVendorID", Plist::UInt(0x0001)),
-            ("hidProductID", Plist::UInt(0x0003)),
+            ("hidCountryCode", Plist::UInt(0)),
+            ("hidVendorID", Plist::UInt(0x1209)),
+            ("hidProductID", Plist::UInt(0x1003)),
             ("hidDescriptor", Plist::Data(MEDIA_DESCRIPTOR.to_vec())),
         ]),
         Plist::dict(vec![
             ("uuid", Plist::String(HID_TELEPHONY_UUID.into())),
+            ("displayUUID", Plist::String(DISPLAY_MAIN_UUID.into())),
             ("name", Plist::String("Telephony".into())),
-            ("hidVendorID", Plist::UInt(0x0001)),
-            ("hidProductID", Plist::UInt(0x0004)),
+            ("hidCountryCode", Plist::UInt(0)),
+            ("hidVendorID", Plist::UInt(0x1209)),
+            ("hidProductID", Plist::UInt(0x1004)),
             ("hidDescriptor", Plist::Data(TELEPHONY_DESCRIPTOR.to_vec())),
         ]),
         Plist::dict(vec![
             ("uuid", Plist::String(HID_AC_HOME_UUID.into())),
+            ("displayUUID", Plist::String(DISPLAY_MAIN_UUID.into())),
             ("name", Plist::String("ACHome".into())),
-            ("hidVendorID", Plist::UInt(0x0001)),
-            ("hidProductID", Plist::UInt(0x0005)),
+            ("hidCountryCode", Plist::UInt(0)),
+            ("hidVendorID", Plist::UInt(0x1209)),
+            ("hidProductID", Plist::UInt(0x1005)),
             ("hidDescriptor", Plist::Data(AC_HOME_DESCRIPTOR.to_vec())),
         ]),
     ];
@@ -171,17 +179,16 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
             "appStates",
             Plist::Array(vec![
                 Plist::dict(vec![
-                    ("appStateID", Plist::UInt(1)), // Speech
-                    ("entity", Plist::UInt(0)),
-                    ("speechMode", Plist::Int(-1)),
-                ]),
-                Plist::dict(vec![
                     ("appStateID", Plist::UInt(2)), // PhoneCall
-                    ("entity", Plist::UInt(0)),
+                    ("state", Plist::Bool(false)),
                 ]),
                 Plist::dict(vec![
                     ("appStateID", Plist::UInt(3)), // TurnByTurn
-                    ("entity", Plist::UInt(0)),
+                    ("state", Plist::Bool(false)),
+                ]),
+                Plist::dict(vec![
+                    ("appStateID", Plist::UInt(1)), // Speech
+                    ("speechMode", Plist::Int(-1)),
                 ]),
             ]),
         ),
@@ -190,13 +197,31 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
             Plist::Array(vec![
                 Plist::dict(vec![
                     ("resourceID", Plist::UInt(1)), // MainScreen
-                    ("permanentEntity", Plist::UInt(1)), // Controller
-                    ("entity", Plist::UInt(1)),
+                    ("transferType", Plist::UInt(1)), // Take
+                    ("transferPriority", Plist::UInt(100)), // NiceToHave
+                    ("takeConstraint", Plist::UInt(100)), // Anytime
+                    ("borrowConstraint", Plist::UInt(100)), // Anytime
                 ]),
                 Plist::dict(vec![
                     ("resourceID", Plist::UInt(2)), // MainAudio
-                    ("permanentEntity", Plist::UInt(2)), // Accessory
-                    ("entity", Plist::UInt(2)),
+                    ("transferType", Plist::UInt(1)), // Take
+                    ("transferPriority", Plist::UInt(100)), // NiceToHave
+                    ("takeConstraint", Plist::UInt(100)), // Anytime
+                    ("borrowConstraint", Plist::UInt(100)), // Anytime
+                ]),
+            ]),
+        ),
+        ("reasonStr", Plist::String("initial".into())),
+        (
+            "initialPermanentEntity",
+            Plist::Array(vec![
+                Plist::dict(vec![
+                    ("resourceID", Plist::UInt(2)),
+                    ("permanentEntity", Plist::UInt(1)), // Controller
+                ]),
+                Plist::dict(vec![
+                    ("resourceID", Plist::UInt(1)),
+                    ("permanentEntity", Plist::UInt(1)), // Controller
                 ]),
             ]),
         ),
