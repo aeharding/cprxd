@@ -898,7 +898,7 @@ impl SharedRuntimeState {
                 if let Ok(g) = self.bt_ctl.lock()
                     && let Some(ref ctl) = *g
                 {
-                    ctl.request_disconnect(bt_mac, clear_flag);
+                    ctl.request_disconnect_with_hold(bt_mac, clear_flag, Duration::from_secs(25));
                 }
                 self.session_ctl.disconnect_active();
                 self.restore_bt_coex("disconnect_cmd");

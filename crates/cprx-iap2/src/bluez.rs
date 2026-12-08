@@ -64,6 +64,10 @@ impl AdapterPairingTracker {
         self.window_active
     }
 
+    pub fn is_discoverable(&self) -> bool {
+        self.discoverable
+    }
+
     /// Applies updated `Discoverable` and/or `Pairable` properties.
     /// Returns `Some(new_state)` when `window_active` changes OR on a fresh `Discoverable: false -> true`
     /// edge (so a second *Pair Phone* click re-notifies even if an earlier grace period was cleared early).
@@ -89,6 +93,58 @@ impl AdapterPairingTracker {
         } else {
             None
         }
+    }
+}
+
+/// Tracks the post-`DisconnectSession` outbound paging hold and per-peer `Device1` re-trigger
+/// suppression so an explicitly disconnected phone (e.g. Phone A during *Settings -> Pair New Phone*)
+/// is never re-paged or re-triggered back into CarPlay, while any *other* newly paired peer (Phone B)
+/// immediately clears the hold and triggers iAP2 connect.
+#[derive(Debug, Default)]
+pub struct DisconnectHoldState {
+    hold_until: Option<std::time::Instant>,
+    suppressed_mac: Option<String>,
+}
+
+impl DisconnectHoldState {
+    pub fn arm(
+        &mut self,
+        mac: Option<&str>,
+        now: std::time::Instant,
+        dur: std::time::Duration,
+    ) {
+        self.hold_until = Some(now + dur);
+        self.suppressed_mac = mac
+            .map(|m| m.to_ascii_uppercase())
+            .filter(|m| parse_mac(m).is_some());
+    }
+
+    pub fn clear(&mut self) {
+        self.hold_until = None;
+        self.suppressed_mac = None;
+    }
+
+    pub fn is_paging_suppressed(&self, now: std::time::Instant) -> bool {
+        self.hold_until.is_some_and(|until| now < until)
+    }
+
+    /// Evaluates an incoming `Device1.Connected=true` / `ServicesResolved=true` event for `peer_mac`.
+    /// - Returns `false` if the hold is active and `peer_mac` matches the disconnected `suppressed_mac`.
+    /// - Returns `true` and clears the hold if the hold expired, no specific peer was disconnected
+    ///   (e.g. fresh zero-bond car entering *Pair Phone*), OR `peer_mac` is a *different* peer
+    ///   (e.g. newly paired Phone B during *Pair New Phone*).
+    pub fn on_device_connected(&mut self, peer_mac: &str, now: std::time::Instant) -> bool {
+        if !self.is_paging_suppressed(now) {
+            self.clear();
+            return true;
+        }
+        let up = peer_mac.to_ascii_uppercase();
+        if self.suppressed_mac.as_deref() != Some(up.as_str()) {
+            // Different (newly paired) phone or fresh-car pairing -> immediately release hold!
+            self.clear();
+            return true;
+        }
+        false
     }
 }
 
@@ -191,12 +247,17 @@ pub mod dbus_impl {
         bt_cache_path: PathBuf,
         wifi_carplay_active: Arc<AtomicBool>,
         pause_paging_until: Arc<Mutex<Option<Instant>>>,
+        last_connected_mac: Arc<Mutex<Option<String>>>,
+        disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
         disconnect_req: DisconnectReqSlot,
     }
 
     impl BluezControl {
         pub fn set_wifi_carplay_active(&self, active: bool) {
             self.wifi_carplay_active.store(active, Ordering::SeqCst);
+            if active && let Ok(mut h) = self.disconnect_hold.lock() {
+                h.clear();
+            }
         }
 
         /// Temporarily pauses outbound BT paging (e.g. for 6 s after `WifiCredentialsSent`
@@ -218,6 +279,25 @@ pub mod dbus_impl {
                 // Pause briefly so a forgotten phone is never re-paged before Disconnect completes
                 self.pause_paging_for(Duration::from_secs(2));
             }
+        }
+
+        /// Disconnects the target BT peer and arms a bounded outbound-paging & per-peer `Device1`
+        /// re-trigger hold (`hold_dur`, e.g. 25 s on explicit `DisconnectSession` / *Pair New Phone*)
+        /// while still allowing any *other* newly paired peer to connect immediately.
+        pub fn request_disconnect_with_hold(
+            &self,
+            mac: Option<String>,
+            clear_cache: bool,
+            hold_dur: Duration,
+        ) {
+            let resolved_mac = mac
+                .clone()
+                .or_else(|| self.last_connected_mac.lock().ok().and_then(|g| g.clone()))
+                .or_else(|| read_bt_last(&self.bt_cache_path));
+            if let Ok(mut h) = self.disconnect_hold.lock() {
+                h.arm(resolved_mac.as_deref(), Instant::now(), hold_dur);
+            }
+            self.request_disconnect(mac, clear_cache);
         }
 
         pub fn hci(&self) -> &str {
@@ -253,6 +333,8 @@ pub mod dbus_impl {
     {
         let wifi_carplay_active = Arc::new(AtomicBool::new(false));
         let pause_paging_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let last_connected_mac: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let disconnect_hold = Arc::new(Mutex::new(super::DisconnectHoldState::default()));
         let disconnect_req: DisconnectReqSlot = Arc::new(Mutex::new(None));
 
         let control = BluezControl {
@@ -260,6 +342,8 @@ pub mod dbus_impl {
             bt_cache_path: cfg.bt_cache_path.clone(),
             wifi_carplay_active: Arc::clone(&wifi_carplay_active),
             pause_paging_until: Arc::clone(&pause_paging_until),
+            last_connected_mac: Arc::clone(&last_connected_mac),
+            disconnect_hold: Arc::clone(&disconnect_hold),
             disconnect_req: Arc::clone(&disconnect_req),
         };
 
@@ -273,6 +357,8 @@ pub mod dbus_impl {
                     stop,
                     wifi_carplay_active,
                     pause_paging_until,
+                    last_connected_mac,
+                    disconnect_hold,
                     disconnect_req,
                     on_status,
                 );
@@ -282,12 +368,15 @@ pub mod dbus_impl {
         control
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn run_bluez_loop(
         cfg: BluezConfig,
         mfi: Arc<dyn MfiProvider>,
         stop: Arc<AtomicBool>,
         wifi_carplay_active: Arc<AtomicBool>,
         pause_paging_until: Arc<Mutex<Option<Instant>>>,
+        last_connected_mac: Arc<Mutex<Option<String>>>,
+        disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
         disconnect_req: DisconnectReqSlot,
         on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
     ) {
@@ -331,14 +420,15 @@ pub mod dbus_impl {
         let pairing_tracker = Arc::new(Mutex::new(super::AdapterPairingTracker::new(
             init_disc, init_pair,
         )));
-        if init_disc {
+        // Only treat Adapter1.Discoverable as an external *Pair Phone* window when `greenlightd`
+        // owns discoverability (`!cfg.manage_discoverable`); standalone mode toggles it itself!
+        if !cfg.manage_discoverable && init_disc {
             on_status(BtStatusEvent::AdapterPairingWindow { active: true });
         }
 
         let adapter_mac_bytes = parse_mac(&adapter_mac).unwrap_or([0u8; 6]);
         let active_rfcomm = Arc::new(AtomicBool::new(false));
         let immediate_page = Arc::new(AtomicBool::new(false));
-        let last_connected_mac: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let next_page_at = Arc::new(Mutex::new(Instant::now()));
 
         // Subscribe to BlueZ Device1 PropertiesChanged(Connected=true | ServicesResolved=true)
@@ -351,6 +441,9 @@ pub mod dbus_impl {
             let last_mac_sig = Arc::clone(&last_connected_mac);
             let active_rf_sig = Arc::clone(&active_rfcomm);
             let wifi_sig = Arc::clone(&wifi_carplay_active);
+            let pause_sig = Arc::clone(&pause_paging_until);
+            let hold_sig = Arc::clone(&disconnect_hold);
+            let manage_disc = cfg.manage_discoverable;
             let adapter_path_sig = adapter_path.clone();
             let pairing_tr_sig = Arc::clone(&pairing_tracker);
             let on_status_sig = Arc::clone(&on_status);
@@ -382,18 +475,35 @@ pub mod dbus_impl {
                             && !wifi_sig.load(Ordering::Relaxed)
                             && !active_rf_sig.load(Ordering::Relaxed)
                         {
-                            if let Some(path) = msg.path()
-                                && let Some(mac) = device_path_to_mac(&path)
-                                && let Ok(mut g) = last_mac_sig.lock()
-                            {
-                                *g = Some(mac);
-                            }
-                            imm_sig.store(true, Ordering::SeqCst);
-                            if let Ok(mut g) = npa_sig.lock() {
-                                *g = Instant::now();
+                            let peer_mac = msg.path().and_then(|p| device_path_to_mac(&p));
+                            let allowed = match peer_mac.as_deref() {
+                                Some(mac) => hold_sig
+                                    .lock()
+                                    .map(|mut h| h.on_device_connected(mac, Instant::now()))
+                                    .unwrap_or(true),
+                                None => !hold_sig
+                                    .lock()
+                                    .map(|h| h.is_paging_suppressed(Instant::now()))
+                                    .unwrap_or(false),
+                            };
+                            if allowed {
+                                if let Some(mac) = peer_mac
+                                    && let Ok(mut g) = last_mac_sig.lock()
+                                {
+                                    *g = Some(mac);
+                                }
+                                // A newly connected/paired peer clears any short paging pause
+                                if let Ok(mut p) = pause_sig.lock() {
+                                    *p = None;
+                                }
+                                imm_sig.store(true, Ordering::SeqCst);
+                                if let Ok(mut g) = npa_sig.lock() {
+                                    *g = Instant::now();
+                                }
                             }
                         }
-                    } else if iface_name == "org.bluez.Adapter1"
+                    } else if !manage_disc
+                        && iface_name == "org.bluez.Adapter1"
                         && msg.path().is_some_and(|p| *p == adapter_path_sig)
                         && let Some(mut arr) = iter.recurse(ArgType::Array)
                     {
@@ -708,18 +818,36 @@ pub mod dbus_impl {
                 primary_attempts = 0;
                 rr_index = 1;
             }
+            let now = Instant::now();
             let ready_to_page = triggered_now
                 || next_page_at
                     .lock()
-                    .map(|g| Instant::now() >= *g)
+                    .map(|g| now >= *g)
                     .unwrap_or(false);
             let paging_paused = pause_paging_until
                 .lock()
                 .ok()
                 .and_then(|g| *g)
-                .is_some_and(|until| Instant::now() < until);
+                .is_some_and(|until| now < until);
+            let hold_active = disconnect_hold
+                .lock()
+                .map(|h| h.is_paging_suppressed(now))
+                .unwrap_or(false);
+            let disc_suppress = !cfg.manage_discoverable
+                && pairing_tracker
+                    .lock()
+                    .map(|t| t.is_discoverable())
+                    .unwrap_or(false);
+            // Suppress unprompted background paging while a DisconnectSession hold OR external
+            // *Pair Phone* Discoverable window is active; allow event-driven `triggered_now`
+            // from a newly paired peer (which already cleared `disconnect_hold` & `pause_paging`).
+            let allow_page = if triggered_now {
+                !paging_paused && !hold_active
+            } else {
+                !paging_paused && !hold_active && !disc_suppress
+            };
             if !wifi_now
-                && !paging_paused
+                && allow_page
                 && !active_rfcomm.load(Ordering::Relaxed)
                 && !page_in_flight.load(Ordering::Relaxed)
                 && ready_to_page
@@ -884,5 +1012,45 @@ mod tests {
         assert_eq!(tr.update(Some(true), Some(true)), Some(true));
         assert_eq!(tr.update(Some(false), Some(false)), Some(false));
         assert!(!tr.is_active());
+    }
+
+    #[test]
+    fn disconnect_hold_blocks_old_phone_but_immediately_allows_newly_paired_peer() {
+        let mut hold = DisconnectHoldState::default();
+        let t0 = std::time::Instant::now();
+        let dur = std::time::Duration::from_secs(25);
+
+        assert!(!hold.is_paging_suppressed(t0));
+        hold.arm(Some("aa:bb:cc:dd:ee:01"), t0, dur);
+        assert!(hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(1)));
+
+        // Disconnected Phone A bouncing Connected/ServicesResolved MUST be suppressed (case-insensitive)
+        assert!(!hold.on_device_connected(
+            "AA:BB:CC:DD:EE:01",
+            t0 + std::time::Duration::from_secs(2)
+        ));
+        assert!(hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(2)));
+
+        // Newly paired Phone B connecting MUST immediately clear hold and return true!
+        assert!(hold.on_device_connected(
+            "AA:BB:CC:DD:EE:02",
+            t0 + std::time::Duration::from_secs(3)
+        ));
+        assert!(!hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(3)));
+
+        // After 25 s hold expires, Phone A is allowed to reconnect cleanly
+        hold.arm(Some("AA:BB:CC:DD:EE:01"), t0, dur);
+        assert!(!hold.is_paging_suppressed(t0 + dur));
+        assert!(hold.on_device_connected("AA:BB:CC:DD:EE:01", t0 + dur));
+
+        // Fresh zero-bond car (suppressed_mac = None): background paging is paused, yet the first
+        // newly paired phone connecting immediately clears hold and is allowed!
+        hold.arm(None, t0, dur);
+        assert!(hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(1)));
+        assert!(hold.on_device_connected(
+            "AA:BB:CC:DD:EE:03",
+            t0 + std::time::Duration::from_secs(2)
+        ));
+        assert!(!hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(2)));
     }
 }
