@@ -807,6 +807,7 @@ where
             let mut last_reannounce = Instant::now();
             let mut last_addr_refresh = Instant::now();
             let mut last_ctrl_query = Instant::now();
+            let mut last_ctrl_announce: Option<Instant> = None;
             let mut peer_cache = MdnsPeerCache::default();
             let mut buf = [0u8; 2048];
 
@@ -857,6 +858,15 @@ where
                             let dst = if want_uc { peer } else { mcast_v6 };
                             let _ = s.send_to(&resp, dst);
                         } else if let Some(ctrl) = peer_cache.ingest(pkt, Some(peer.ip())) {
+                            // Announce `_airplay._tcp` immediately BEFORE triggering `/ctrl-int/1/connect`
+                            // so iOS `pendingAutoconnect` resolves in 0 ms with zero announce gap!
+                            if is_idle()
+                                && last_ctrl_announce
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+                            {
+                                send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                                last_ctrl_announce = Some(Instant::now());
+                            }
                             on_ctrl_peer(ctrl);
                         }
                     }
@@ -870,6 +880,15 @@ where
                             let dst = if want_uc { peer } else { mcast_v4 };
                             let _ = s.send_to(&resp, dst);
                         } else if let Some(ctrl) = peer_cache.ingest(pkt, Some(peer.ip())) {
+                            // Announce `_airplay._tcp` immediately BEFORE triggering `/ctrl-int/1/connect`
+                            // so iOS `pendingAutoconnect` resolves in 0 ms with zero announce gap!
+                            if is_idle()
+                                && last_ctrl_announce
+                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
+                            {
+                                send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                                last_ctrl_announce = Some(Instant::now());
+                            }
                             on_ctrl_peer(ctrl);
                         }
                     }
@@ -935,6 +954,11 @@ where
                         };
                         if last_ctrl_query.elapsed() >= query_iv {
                             last_ctrl_query = Instant::now();
+                            if boosted {
+                                send_announce(
+                                    &sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false,
+                                );
+                            }
                             send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
                         }
                     }

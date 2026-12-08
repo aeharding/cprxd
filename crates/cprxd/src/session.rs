@@ -68,8 +68,50 @@ impl ContinuityOutbox {
 
 type InfoCacheEntry = ((bool, String, String, String, usize), Vec<u8>);
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct BtCoexState {
+    path: Option<std::path::PathBuf>,
+    off: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn discover_wl12xx_bt_coex_path() -> Option<std::path::PathBuf> {
+    if let Ok(entries) = std::fs::read_dir("/sys/bus/platform/devices") {
+        for entry in entries.flatten() {
+            if let Some(name) = entry.file_name().to_str()
+                && name.starts_with("wl12xx")
+            {
+                let p = entry.path().join("bt_coex_state");
+                if p.exists() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    if let Ok(sdio_devs) = std::fs::read_dir("/sys/bus/sdio/devices") {
+        for dev in sdio_devs.flatten() {
+            if let Ok(children) = std::fs::read_dir(dev.path()) {
+                for child in children.flatten() {
+                    if let Some(name) = child.file_name().to_str()
+                        && name.starts_with("wl12xx")
+                    {
+                        let p = child.path().join("bt_coex_state");
+                        if p.exists() {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 pub struct SharedRuntimeState {
     pub cfg: EnvConfig,
+    #[allow(dead_code)]
+    pub stop: Arc<AtomicBool>,
     pub wifi_mac_upper: Mutex<String>,
     pub wifi_bssid: Mutex<[u8; 6]>,
     pub bt_mac_upper: Mutex<String>,
@@ -92,13 +134,19 @@ pub struct SharedRuntimeState {
     pub store: Arc<Mutex<PairingStore>>,
     #[cfg(target_os = "linux")]
     pub mdns_ctl: Mutex<Option<cprx_rtsp::mdns::MdnsControl>>,
+    #[cfg(target_os = "linux")]
+    bt_coex: Mutex<BtCoexState>,
+    #[cfg(target_os = "linux")]
+    coex_gen: AtomicU32,
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
     pub bt_ctl: Mutex<Option<cprx_iap2::bluez::dbus_impl::BluezControl>>,
 }
 
 impl SharedRuntimeState {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cfg: EnvConfig,
+        stop: Arc<AtomicBool>,
         wifi_mac_upper: String,
         wifi_bssid: [u8; 6],
         bt_mac_upper: String,
@@ -110,6 +158,7 @@ impl SharedRuntimeState {
         let oem_label = cfg.oem_icon_label.clone();
         Arc::new(Self {
             cfg,
+            stop,
             wifi_mac_upper: Mutex::new(wifi_mac_upper),
             wifi_bssid: Mutex::new(wifi_bssid),
             bt_mac_upper: Mutex::new(bt_mac_upper),
@@ -132,6 +181,13 @@ impl SharedRuntimeState {
             store,
             #[cfg(target_os = "linux")]
             mdns_ctl: Mutex::new(None),
+            #[cfg(target_os = "linux")]
+            bt_coex: Mutex::new(BtCoexState {
+                path: discover_wl12xx_bt_coex_path(),
+                off: false,
+            }),
+            #[cfg(target_os = "linux")]
+            coex_gen: AtomicU32::new(0),
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             bt_ctl: Mutex::new(None),
         })
@@ -191,6 +247,151 @@ impl SharedRuntimeState {
             && let Some(ref ctl) = *g
         {
             ctl.request_disconnect(None, false);
+        }
+    }
+
+    /// Disables WL12xx Wi-Fi/BT TDM coex (`bt_coex_state=0`) so 2.4 GHz `wlan0` gets 100% airtime
+    /// during Wi-Fi join, mDNS, RTSP, and active CarPlay. Returns `Some(new_gen)` ONLY on an actual
+    /// `1 -> 0` transition (never disturbing an active connect watchdog if already `0`).
+    #[cfg(target_os = "linux")]
+    fn set_bt_coex_off_inner(&self, reason: &str, expected_gen: Option<u32>) -> Option<u32> {
+        let mut st = self.bt_coex.lock().ok()?;
+        if let Some(eg) = expected_gen
+            && self.coex_gen.load(Ordering::SeqCst) != eg
+        {
+            return None;
+        }
+        if st.off {
+            return None;
+        }
+        if st.path.is_none() {
+            st.path = discover_wl12xx_bt_coex_path();
+        }
+        let path = st.path.as_ref()?;
+        if std::fs::write(path, "0\n").is_ok() {
+            cprx_life!("BT_COEX", "state=0 reason={reason} path={}", path.display());
+            st.off = true;
+            let new_gen = if let Some(eg) = expected_gen {
+                eg
+            } else {
+                self.coex_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1)
+            };
+            return Some(new_gen);
+        }
+        None
+    }
+
+    /// Always restores WL12xx `bt_coex_state=1` (if we disabled it) and cancels any pending handoff
+    /// delay or 8 s connect watchdog. Safe to call from any lifecycle exit or shutdown path.
+    pub fn restore_bt_coex(&self, reason: &str) {
+        #[cfg(target_os = "linux")]
+        {
+            self.coex_gen.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut st) = self.bt_coex.lock()
+                && st.off
+            {
+                st.off = false;
+                if let Some(ref p) = st.path {
+                    let _ = std::fs::write(p, "1\n");
+                }
+                cprx_life!("BT_COEX", "state=1 reason={reason}");
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = reason;
+    }
+
+    /// Immediately sets `bt_coex_state=0` (if not already off) and arms an 8 s connect watchdog
+    /// that automatically restores `1` if RTSP never reaches `RECORD`.
+    pub fn enter_wifi_coex_off(self: &Arc<Self>, reason: &str) {
+        #[cfg(target_os = "linux")]
+        {
+            let Some(my_gen) = self.set_bt_coex_off_inner(reason, None) else {
+                return;
+            };
+            if self.session_ctl.is_active() {
+                return;
+            }
+            let st_wd = Arc::clone(self);
+            if thread::Builder::new()
+                .name("cprx-coex-wd".into())
+                .spawn(move || {
+                    for _ in 0..40 {
+                        thread::sleep(Duration::from_millis(200));
+                        if st_wd.stop.load(Ordering::Relaxed)
+                            || st_wd.coex_gen.load(Ordering::SeqCst) != my_gen
+                            || st_wd.session_ctl.is_active()
+                        {
+                            return;
+                        }
+                    }
+                    if st_wd.coex_gen.load(Ordering::SeqCst) == my_gen
+                        && !st_wd.session_ctl.is_active()
+                    {
+                        st_wd.restore_bt_coex("connect_watchdog");
+                    }
+                })
+                .is_err()
+            {
+                self.restore_bt_coex("watchdog_spawn_failed");
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = reason;
+    }
+
+    /// Scheduled right after BT iAP2 `WifiCredentialsSent`:
+    /// 1) Immediately pauses BT paging 8 s + boosts mDNS discovery.
+    /// 2) After 280 ms (once iOS `carkitd` finishes absorbing `0x5703`), disconnects BT ACL cleanly
+    ///    (preserving `bt-last.txt`) and sets `bt_coex_state=0` BEFORE Wi-Fi join / DHCP / mDNS / RTSP.
+    /// 3) Guards with an 8 s connect watchdog restoring `bt_coex_state=1` if RTSP never opens.
+    #[allow(dead_code)]
+    pub fn schedule_post_creds_handoff(self: &Arc<Self>) {
+        self.pause_bt_paging(Duration::from_secs(8));
+        #[cfg(target_os = "linux")]
+        {
+            self.boost_mdns_discovery();
+            let my_gen = self.coex_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+            let st = Arc::clone(self);
+            let _ = thread::Builder::new()
+                .name("cprx-coex-handoff".into())
+                .spawn(move || {
+                    for _ in 0..7 {
+                        thread::sleep(Duration::from_millis(40));
+                        if st.stop.load(Ordering::Relaxed)
+                            || st.coex_gen.load(Ordering::SeqCst) != my_gen
+                            || st.session_ctl.is_active()
+                        {
+                            return;
+                        }
+                    }
+                    if st.stop.load(Ordering::Relaxed)
+                        || st.coex_gen.load(Ordering::SeqCst) != my_gen
+                    {
+                        return;
+                    }
+                    st.disconnect_bt_acl_keep_cache();
+                    let off_now = st
+                        .set_bt_coex_off_inner("post_wifi_creds", Some(my_gen))
+                        .is_some();
+                    if !off_now {
+                        return;
+                    }
+                    for _ in 0..40 {
+                        thread::sleep(Duration::from_millis(200));
+                        if st.stop.load(Ordering::Relaxed)
+                            || st.coex_gen.load(Ordering::SeqCst) != my_gen
+                            || st.session_ctl.is_active()
+                        {
+                            return;
+                        }
+                    }
+                    if st.coex_gen.load(Ordering::SeqCst) == my_gen
+                        && !st.session_ctl.is_active()
+                    {
+                        st.restore_bt_coex("connect_watchdog");
+                    }
+                });
         }
     }
 
@@ -460,6 +661,7 @@ impl SharedRuntimeState {
                 {
                     ctl.request_disconnect(bt_mac, clear_flag);
                 }
+                self.restore_bt_coex("disconnect_cmd");
                 self.session_ctl.disconnect_active();
             }
         }
@@ -618,6 +820,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     fn on_rtsp_accepted(&self, peer: &str) {
         log::emit_boot_stage("rtsp_accept", Some(peer));
         self.state.pause_bt_paging(Duration::from_secs(6));
+        self.state.enter_wifi_coex_off("rtsp_accept");
     }
 
     fn on_pair_verify_ok(&self, controller_id: &str) {
@@ -647,6 +850,12 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             "device={device_name:?} wireless=true"
         );
         self.state.hid_session_reset.store(true, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        {
+            // Cancel any pending connect watchdog and ensure coex stays off for the live session.
+            self.state.coex_gen.fetch_add(1, Ordering::SeqCst);
+            let _ = self.state.set_bt_coex_off_inner("session_live", None);
+        }
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
             && let Some(ref ctl) = *g
@@ -708,6 +917,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         }
         #[cfg(target_os = "linux")]
         self.state.boost_mdns_discovery();
+        self.state.restore_bt_coex("session_ended");
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
             && let Some(ref ctl) = *g

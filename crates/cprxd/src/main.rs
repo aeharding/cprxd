@@ -283,6 +283,7 @@ fn main() -> ExitCode {
 
     let state = SharedRuntimeState::new(
         cfg.clone(),
+        Arc::clone(&stop),
         wifi_mac_upper.clone(),
         wifi_bssid,
         bt_mac_upper,
@@ -449,13 +450,14 @@ fn main() -> ExitCode {
                 // Phone is live on Wi-Fi -> release BT ACL once per 5 s while session is still
                 // connecting so 2.4 GHz radio is 100% clear for RTSP/Screen (with automatic 6 s
                 // paging recovery if RTSP never reaches RECORD).
-                if !state_for_ctrl.session_ctl.is_active()
-                    && let Ok(mut last) = last_ctrl_bt_disc.lock()
-                    && last
-                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5))
-                {
-                    *last = Some(std::time::Instant::now());
-                    state_for_ctrl.disconnect_bt_acl_keep_cache();
+                if !state_for_ctrl.session_ctl.is_active() {
+                    state_for_ctrl.enter_wifi_coex_off("mdns_ctrl_found");
+                    if let Ok(mut last) = last_ctrl_bt_disc.lock()
+                        && last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+                    {
+                        *last = Some(std::time::Instant::now());
+                        state_for_ctrl.disconnect_bt_acl_keep_cache();
+                    }
                 }
                 state_for_ctrl.pause_bt_paging(std::time::Duration::from_secs(6));
                 cprx_info!(
@@ -521,10 +523,9 @@ fn main() -> ExitCode {
                         }
                         cprx_iap2::control::Iap2Event::WifiCredentialsSent => {
                             log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
-                            // Pause BT paging for 6 s (keeping ACL alive for carkitd validation!)
-                            // and blast mDNS announce + _carplay-ctrl queries!
-                            state_bt.pause_bt_paging(std::time::Duration::from_secs(6));
-                            state_bt.boost_mdns_discovery();
+                            // Pause BT paging 8 s, boost mDNS, then at +280 ms disconnect BT ACL
+                            // cleanly & set wl12xx bt_coex_state=0 (w/ 8 s auto-restore watchdog)!
+                            state_bt.schedule_post_creds_handoff();
                         }
                         _ => {}
                     }
@@ -546,6 +547,7 @@ fn main() -> ExitCode {
 
     cprx_life!("DAEMON_SHUTDOWN", "reason=signal");
     session_ctl.disconnect_active();
+    state.restore_bt_coex("shutdown");
     stop.store(true, Ordering::SeqCst);
     std::thread::sleep(std::time::Duration::from_millis(200));
     ExitCode::SUCCESS
