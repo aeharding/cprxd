@@ -753,27 +753,31 @@ where
                 cfg.device_id_mac = info.mac_upper_colon();
             }
 
-            let sock_v6 = bind_mdns_v6(info.if_index).ok();
-            let mut sock_v4 = info.ipv4.and_then(|v4| bind_mdns_v4(info.if_index, v4).ok());
+            let mut cur_if_index = info.if_index;
             let mut cur_ipv4 = info.ipv4;
             let mut cur_ipv6 = info.ipv6_link_local;
+            // Only bind sock_v6 once a non-tentative fe80:: address actually exists; re-bind below
+            // the instant fe80:: transitions from None -> Some (fixes cold-boot IPv6 deaf bug!).
+            let mut sock_v6 = cur_ipv6.and_then(|_| bind_mdns_v6(cur_if_index).ok());
+            let mut sock_v4 = cur_ipv4.and_then(|v4| bind_mdns_v4(cur_if_index, v4).ok());
 
             let mcast_v4 = SocketAddr::V4(SocketAddrV4::new(MDNS_MCAST_V4, MDNS_PORT));
-            let mcast_v6 = SocketAddr::V6(SocketAddrV6::new(
+            let mut mcast_v6 = SocketAddr::V6(SocketAddrV6::new(
                 MDNS_MCAST_V6,
                 MDNS_PORT,
                 0,
-                info.if_index,
+                cur_if_index,
             ));
 
             let send_announce = |v4_sock: &Option<UdpSocket>,
                                  v6_sock: &Option<UdpSocket>,
                                  v4: Option<Ipv4Addr>,
                                  v6: Option<Ipv6Addr>,
+                                 v6_dst: SocketAddr,
                                  goodbye: bool| {
                 let pkt = build_airplay_response(&cfg, v4, v6, goodbye);
                 if let Some(s) = v6_sock {
-                    let _ = s.send_to(&pkt, mcast_v6);
+                    let _ = s.send_to(&pkt, v6_dst);
                 }
                 if let Some(s) = v4_sock {
                     let _ = s.send_to(&pkt, mcast_v4);
@@ -781,23 +785,24 @@ where
             };
 
             let query_pkt = build_carplay_ctrl_query();
-            let send_ctrl_query = |v4_sock: &Option<UdpSocket>, v6_sock: &Option<UdpSocket>| {
-                if let Some(s) = v6_sock {
-                    let _ = s.send_to(&query_pkt, mcast_v6);
-                }
-                if let Some(s) = v4_sock {
-                    let _ = s.send_to(&query_pkt, mcast_v4);
-                }
-            };
+            let send_ctrl_query =
+                |v4_sock: &Option<UdpSocket>, v6_sock: &Option<UdpSocket>, v6_dst: SocketAddr| {
+                    if let Some(s) = v6_sock {
+                        let _ = s.send_to(&query_pkt, v6_dst);
+                    }
+                    if let Some(s) = v4_sock {
+                        let _ = s.send_to(&query_pkt, mcast_v4);
+                    }
+                };
 
             // Immediate announcement + `_carplay-ctrl` query at t=0
-            send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, false);
+            send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
             on_announced(&info);
-            send_ctrl_query(&sock_v4, &sock_v6);
+            send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
 
             let mut burst_origin = Instant::now();
             let mut burst_idx: usize = 0;
-            const BURST_SCHEDULE_MS: [u64; 4] = [150, 350, 700, 1200];
+            const BURST_SCHEDULE_MS: [u64; 4] = [150, 300, 500, 800];
 
             let mut last_reannounce = Instant::now();
             let mut last_addr_refresh = Instant::now();
@@ -817,14 +822,18 @@ where
                     burst_origin = now;
                     burst_idx = 0;
                     if is_idle() {
-                        send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, false);
-                        send_ctrl_query(&sock_v4, &sock_v6);
+                        send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                        send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
                         last_ctrl_query = now;
                     }
                 }
 
-                // Poll sockets cleanly (25 ms while actively boosting cold-boot/Wi-Fi join, 100 ms steady)
-                let poll_ms = if boosted && is_idle() { 25 } else { 100 };
+                // Poll sockets cleanly (25 ms while waiting for fe80:: or boosting cold-boot/Wi-Fi join)
+                let poll_ms = if (boosted && is_idle()) || cur_ipv6.is_none() {
+                    25
+                } else {
+                    100
+                };
                 let mut pfds = [
                     libc::pollfd {
                         fd: sock_v6.as_ref().map(|s| s.as_raw_fd()).unwrap_or(-1),
@@ -866,59 +875,79 @@ where
                     }
                 }
 
-                // Refresh wlan0 IPv4/IPv6 quickly (200 ms) until both addresses are up, then 1 s
+                // Refresh wlan0 IPv4/IPv6 aggressively (50 ms) until both fe80:: and IPv4 are live, then 1 s!
                 let refresh_iv = if cur_ipv4.is_none() || cur_ipv6.is_none() {
-                    Duration::from_millis(200)
+                    Duration::from_millis(50)
                 } else {
                     Duration::from_secs(1)
                 };
                 if last_addr_refresh.elapsed() >= refresh_iv {
                     last_addr_refresh = Instant::now();
                     let fresh = query_iface(&cfg.iface);
-                    if fresh.ipv4 != cur_ipv4 || fresh.ipv6_link_local != cur_ipv6 {
+                    let if_changed = fresh.if_index > 0 && fresh.if_index != cur_if_index;
+                    let v6_changed = fresh.ipv6_link_local != cur_ipv6;
+                    let v4_changed = fresh.ipv4 != cur_ipv4;
+                    if if_changed || v4_changed || v6_changed {
+                        if fresh.if_index > 0 {
+                            cur_if_index = fresh.if_index;
+                            mcast_v6 = SocketAddr::V6(SocketAddrV6::new(
+                                MDNS_MCAST_V6,
+                                MDNS_PORT,
+                                0,
+                                cur_if_index,
+                            ));
+                        }
                         cur_ipv4 = fresh.ipv4;
                         cur_ipv6 = fresh.ipv6_link_local;
-                        if sock_v4.is_none()
+                        if (sock_v4.is_none() || if_changed)
                             && let Some(v4) = cur_ipv4
                         {
-                            sock_v4 = bind_mdns_v4(info.if_index, v4).ok();
+                            sock_v4 = bind_mdns_v4(cur_if_index, v4).ok();
                         }
-                        send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, false);
+                        if (sock_v6.is_none() || v6_changed || if_changed)
+                            && cur_ipv6.is_some()
+                        {
+                            sock_v6 = bind_mdns_v6(cur_if_index).ok();
+                        }
+                        send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                        if is_idle() {
+                            send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+                        }
                         on_announced(&fresh);
                     }
                 }
 
                 // Aggressive initial/post-WiFi-handoff announce + `_carplay-ctrl` burst
-                // (150 / 350 / 700 / 1200 ms), then 350 ms while boosted, 1500 ms steady idle.
+                // (150 / 300 / 500 / 800 ms), then 300 ms while boosted, 1500 ms steady idle.
                 if is_idle() {
                     if burst_idx < BURST_SCHEDULE_MS.len()
                         && burst_origin.elapsed() >= Duration::from_millis(BURST_SCHEDULE_MS[burst_idx])
                     {
                         burst_idx += 1;
-                        send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, false);
-                        send_ctrl_query(&sock_v4, &sock_v6);
+                        send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                        send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
                         last_ctrl_query = Instant::now();
                     } else {
                         let query_iv = if boosted {
-                            Duration::from_millis(350)
+                            Duration::from_millis(300)
                         } else {
                             Duration::from_millis(1500)
                         };
                         if last_ctrl_query.elapsed() >= query_iv {
                             last_ctrl_query = Instant::now();
-                            send_ctrl_query(&sock_v4, &sock_v6);
+                            send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
                         }
                     }
                 }
 
                 if last_reannounce.elapsed() >= Duration::from_secs(30) {
                     last_reannounce = Instant::now();
-                    send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, false);
+                    send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
                 }
             }
 
             // Send TTL=0 goodbye packet on clean shutdown
-            send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, true);
+            send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, true);
         })
         .expect("spawn cprx-mdns thread");
 

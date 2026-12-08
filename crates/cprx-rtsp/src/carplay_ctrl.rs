@@ -214,13 +214,13 @@ impl CarPlayCtrlInviter {
                                 }
                             }
                         }
-                        // Retry fast (300 ms) if invite errored or returned non-200
+                        // Retry fast (200 ms) if invite errored or returned non-200
                         if !got_200 {
                             let (lock, _) = &*peers_t;
                             if let Ok(mut map) = lock.lock()
                                 && let Some(rec) = map.get_mut(&key)
                             {
-                                rec.next_try = Instant::now() + Duration::from_millis(300);
+                                rec.next_try = Instant::now() + Duration::from_millis(200);
                             }
                         }
                     }

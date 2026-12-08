@@ -3,6 +3,7 @@
 //! (`docs/WIRE_SPEC.md` §5.3).
 
 use cprx_mfi::MfiProvider;
+use std::time::{Duration, Instant};
 
 pub const CSM_START: [u8; 2] = [0x40, 0x40];
 
@@ -252,6 +253,7 @@ pub enum Iap2Event {
 pub struct Iap2ControlSession {
     cfg: Iap2SessionConfig,
     last_guidance: RouteGuidanceUpdateData,
+    last_wifi_creds_sent: Option<Instant>,
 }
 
 impl Iap2ControlSession {
@@ -269,6 +271,7 @@ impl Iap2ControlSession {
                 exit_number: None,
                 road_name: None,
             },
+            last_wifi_creds_sent: None,
         }
     }
 
@@ -323,8 +326,16 @@ impl Iap2ControlSession {
                 events.push(Iap2Event::IdentificationRejected);
             }
             MSG_REQUEST_WIFI_CONFIG => {
-                out.push(self.build_wifi_config_info().encode());
-                events.push(Iap2Event::WifiCredentialsSent);
+                // Debounce duplicate 0x5702 requests within 5 s so we NEVER send a second 0x5703
+                // mid-scan (which triggers iOS WiFiDeviceAbortScan / -3925 AssociationFailure).
+                let recently_sent = self
+                    .last_wifi_creds_sent
+                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+                if !recently_sent {
+                    self.last_wifi_creds_sent = Some(Instant::now());
+                    out.push(self.build_wifi_config_info().encode());
+                    events.push(Iap2Event::WifiCredentialsSent);
+                }
             }
             MSG_START_LOCATION => {
                 let mut mask = LocationMask::default();
@@ -607,5 +618,12 @@ mod tests {
         assert_eq!(wifi.find_str(0x0001).as_deref(), Some("Greenlight-CarPlay"));
         assert_eq!(wifi.find_u8(0x0003), Some(0x02));
         assert_eq!(wifi.find_u8(0x0004), Some(6));
+
+        // 5. Duplicate 0x5702 within 5 s must be debounced (zero 2nd 0x5703 -> zero iOS scan abort!)
+        let (out2, evs2) = sess
+            .handle_message(&CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(), &mfi)
+            .unwrap();
+        assert!(out2.is_empty());
+        assert!(evs2.is_empty());
     }
 }

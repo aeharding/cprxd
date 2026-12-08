@@ -280,6 +280,7 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
         ("macAddress", Plist::String(cfg.device_id_mac.clone())),
         ("features", Plist::UInt(cfg.features)),
         ("statusFlags", Plist::UInt(u64::from(cfg.status_flags))),
+        ("manufacturer", Plist::String("Greenlight".into())),
         ("model", Plist::String(cfg.model.clone())),
         ("name", Plist::String(cfg.name.clone())),
         ("sourceVersion", Plist::String(cfg.source_version.clone())),
