@@ -641,17 +641,26 @@ Exact top-level binary plist keys returned by `cprxd` for the `800×480 @ 60 Hz`
 **GPL-3.0 License Constraint:** Fraunhofer **`fdk-aac` is GPL-3.0 incompatible** and MUST NOT be linked into `cprxd`. Fortunately, **iOS Wireless CarPlay (`iOS 15.8.8` through `iOS 26`) works natively and completely cleanly WITHOUT `fdk-aac` or `AAC-ELD`** using a 100% GPL-3.0-compatible codec stack:
 
 1. **L16 PCM (Zero dependencies — instant Phase 1 bring-up):** Supported by iOS for `MainAudio` (`100`: `media`, `alert`, `default`, `telephony`, `speechRecognition`) and `AltAudio` (`101`), at `44.1/48 kHz` stereo and `16/24/48 kHz` mono. Ideal for immediate bring-up; costs `1.536 Mbps` for uncompressed `48 kHz` stereo media over 2.4 GHz Wi-Fi.
-2. **Opus (BSD-3-Clause `libopus` — 100% GPL-3.0 compatible):** Apple's **preferred** low-latency Wireless CarPlay voice/prompt codec on iOS 15–26 (`16 kHz`, `24 kHz`, `48 kHz` mono, bits `28..30`) for `AltAudio` (`101`), Siri `speechRecognition` duplex (downlink + uplink mic!), `telephony` duplex, and `alert` prompts at ~24–48 kbps with built-in packet-loss concealment (PLC). Eliminates `AAC-ELD` / `fdk-aac` completely!
+2. **Opus (Pure-Rust BSD-3-Clause `opus-pure` or `libopus` — 100% GPL-3.0 compatible):** Apple's **preferred** low-latency Wireless CarPlay voice/prompt codec on iOS 15–26 (`16 kHz`, `24 kHz`, `48 kHz` mono, bits `28..30`) for `AltAudio` (`101`), Siri `speechRecognition` duplex (downlink + uplink mic!), `telephony` duplex, and `alert` prompts at ~24–48 kbps with built-in packet-loss concealment (PLC). Eliminates `AAC-ELD` / `fdk-aac` completely!
 3. **AAC-LC (Pure-Rust MPL-2.0 `symphonia-codec-aac` — 100% GPL-3.0 compatible):** Advertised on `MainHighAudio` (`102`, `44.1 kHz` / `48 kHz` stereo, bits `22..23`) so iOS streams wireless music at ~128–256 kbps instead of `1.536 Mbps` uncompressed PCM, freeing >1.2 Mbps of 2.4 GHz Wi-Fi airtime for 60 fps H.264 video!
 
-Every entry in `audioFormats[]` is a dictionary `{ "type": <StreamType u8>, "audioType"?: "<str>", "audioInputFormats"?: <u64>, "audioOutputFormats": <u64> }`. Advertise **ONLY** codec bits compiled into `cprxd` (never advertise `AAC_ELD` bits if no GPL-compatible AAC-ELD codec is present!):
+**CRITICAL iOS `APEndpointCarPlay` Parsing Rules (Live-Silicon Verified):**
+- `audioFormats[]` **MUST** be split into explicit per-`(type, audioType)` entries (9 entries total when `MainHighAudio 102` AAC-LC is enabled, 8 entries without `102`).
+- Each entry **MUST** advertise **at most ONE compressed codec family** alongside L16 PCM — combining both `Opus` and `AAC-LC` in the same `(type, audioType)` entry triggers iOS `mediaserverd` error `"Multiple compression formats specified"` and aborts ALL audio stream registration (`starkPort = 0`)!
+- **Omit `"audioInputFormats"` completely** on output-only entries (never emit `0`).
+- **Omit `"inputLatencyMicros"` completely** on output-only `audioLatencies[]` entries.
 
-| Stream `type` | Stream Name | Phase 1 Bring-Up (`L16 PCM` Only) | Recommended Full GPL-3.0 Production (`PCM + Opus + AAC-LC`) |
-|---:|---|---|---|
-| `100` | `MainAudio` (output) | `PCM_48000_STEREO \| PCM_44100_STEREO \| PCM_24000_MONO \| PCM_16000_MONO` (`0x8850`) | `PCM_48000_STEREO \| PCM_44100_STEREO \| PCM_24000_MONO \| PCM_16000_MONO \| OPUS_48000_MONO \| OPUS_24000_MONO \| OPUS_16000_MONO \| AAC_LC_48000_STEREO \| AAC_LC_44100_STEREO` (`0x70C08850`) |
-| `100` | `MainAudio` (input mic) | `PCM_24000_MONO \| PCM_16000_MONO` (`0x50`) | `PCM_24000_MONO \| PCM_16000_MONO \| OPUS_24000_MONO \| OPUS_16000_MONO` (`0x30000050`) |
-| `101` | `AltAudio` (output) | `PCM_48000_STEREO \| PCM_44100_STEREO \| PCM_24000_MONO \| PCM_16000_MONO` (`0x8850`) | `PCM_48000_STEREO \| PCM_44100_STEREO \| PCM_24000_MONO \| PCM_16000_MONO \| OPUS_48000_MONO \| OPUS_24000_MONO \| OPUS_16000_MONO` (`0x70008850`) |
-| `102` | `MainHighAudio` (output) | *(omit entry if AAC-LC not yet wired; iOS falls back to `MainAudio 100` PCM)* | `PCM_48000_STEREO \| PCM_44100_STEREO \| AAC_LC_48000_STEREO \| AAC_LC_44100_STEREO` (`0x00C08800`) |
+| `#` | Stream `type` | `"audioType"` | `"audioInputFormats"` | `"audioOutputFormats"` |
+|---:|---:|---|---|---|
+| 1 | `100` (`MainAudio`) | `"compatibility"` | `PCM_8K\|16K\|24K_MONO` (`0x54`) | `PCM_48K\|44.1K_STEREO \| PCM_8K\|16K\|24K_MONO` (`0x8854`) |
+| 2 | `101` (`AltAudio`) | `"compatibility"` | *(omit)* | `PCM_48K\|44.1K_STEREO` (`0x8800`) |
+| 3 | `100` (`MainAudio`) | `"alert"` | *(omit)* | `PCM_48K\|44.1K_STEREO \| OPUS_48K_MONO` (`0x40008800`) |
+| 4 | `100` (`MainAudio`) | `"default"` | `PCM_16K\|24K_MONO \| OPUS_16K\|24K_MONO` (`0x30000050`) | `PCM_16K\|24K_MONO \| OPUS_16K\|24K_MONO` (`0x30000050`) |
+| 5 | `100` (`MainAudio`) | `"media"` | *(omit)* | `PCM_48K\|44.1K_STEREO` (`0x8800`) |
+| 6 | `100` (`MainAudio`) | `"telephony"` | `PCM_16K\|24K\|32K_MONO \| OPUS_16K\|24K_MONO` (`0x30000150`) | `PCM_16K\|24K\|32K_MONO \| OPUS_16K\|24K_MONO` (`0x30000150`) |
+| 7 | `100` (`MainAudio`) | `"speechRecognition"` | `PCM_24K_MONO \| OPUS_24K_MONO` (`0x20000040`) | `PCM_24K_MONO \| OPUS_24K_MONO` (`0x20000040`) |
+| 8 | `101` (`AltAudio`) | `"default"` | *(omit)* | `PCM_48K\|44.1K_STEREO \| OPUS_16K\|24K\|48K_MONO` (`0x70008800`) |
+| 9 | `102` (`MainHighAudio`) | `"media"` | *(omit)* | `AAC_LC_48K\|44.1K_STEREO` (`0x00C00000`) *(omit entry if AAC-LC disabled)* |
 
 **Complete `AudioFormat` Wire Bitmask Reference (`1 << bit`):**
 
@@ -671,9 +680,9 @@ Every entry in `audioFormats[]` is a dictionary `{ "type": <StreamType u8>, "aud
 | 25 | `0x0200_0000` | AAC-ELD 48000 Hz Stereo | Reference only (**DO NOT link `fdk-aac`**) |
 | 26 | `0x0400_0000` | AAC-ELD 16000 Hz Mono | Reference only (**DO NOT link `fdk-aac`**) |
 | 27 | `0x0800_0000` | AAC-ELD 24000 Hz Mono | Reference only (**DO NOT link `fdk-aac`**) |
-| 28 | `0x1000_0000` | **Opus 16000 Hz Mono** | **Supported (BSD-3-Clause `libopus`)** |
-| 29 | `0x2000_0000` | **Opus 24000 Hz Mono** | **Supported (BSD-3-Clause `libopus`)** |
-| 30 | `0x4000_0000` | **Opus 48000 Hz Mono** | **Supported (BSD-3-Clause `libopus`)** |
+| 28 | `0x1000_0000` | **Opus 16000 Hz Mono** | **Supported (Pure-Rust BSD-3-Clause `opus-pure`)** |
+| 29 | `0x2000_0000` | **Opus 24000 Hz Mono** | **Supported (Pure-Rust BSD-3-Clause `opus-pure`)** |
+| 30 | `0x4000_0000` | **Opus 48000 Hz Mono** | **Supported (Pure-Rust BSD-3-Clause `opus-pure`)** |
 | 31 | `0x8000_0000` | AAC-ELD 44100 Hz Mono | Reference only (**DO NOT link `fdk-aac`**) |
 | 32 | `0x1_0000_0000` | AAC-ELD 48000 Hz Mono | Reference only (**DO NOT link `fdk-aac`**) |
 
@@ -681,8 +690,17 @@ Every entry in `audioFormats[]` is a dictionary `{ "type": <StreamType u8>, "aud
 
 #### `audioLatencies` Array Entries
 
-Each entry is `{ "type": <u8>, "audioType": "<string>", "inputLatencyMicros": <u64>, "outputLatencyMicros": <u64> }`:
-- Advertise entries for `(100, "default")`, `(100, "media")`, `(100, "alert")`, `(100, "telephony")`, `(100, "speechRecognition")`, `(101, "default")`, `(102, "media")` with `outputLatencyMicros = 50000` (50 ms) and `inputLatencyMicros = 25000` (25 ms for `telephony`/`speechRecognition`, `0` otherwise).
+Each entry is `{ "type": <u8>, "audioType"?: "<string>", "inputLatencyMicros"?: <u64>, "outputLatencyMicros": <u64> }`:
+- Advertise all 9 matching entries (omitting `"inputLatencyMicros"` on output-only entries, and omitting `"audioType"` on the base fallback entries):
+  1. `(100, None)` — `inputLatencyMicros: 0`, `outputLatencyMicros: 0`
+  2. `(100, "default")` — `inputLatencyMicros: 0`, `outputLatencyMicros: 0`
+  3. `(100, "media")` — `outputLatencyMicros: 0` *(omit `inputLatencyMicros`)*
+  4. `(100, "telephony")` — `inputLatencyMicros: 0`, `outputLatencyMicros: 0`
+  5. `(100, "speechRecognition")` — `inputLatencyMicros: 0`, `outputLatencyMicros: 0`
+  6. `(100, "alert")` — `outputLatencyMicros: 0` *(omit `inputLatencyMicros`)*
+  7. `(101, None)` — `outputLatencyMicros: 0` *(omit `inputLatencyMicros`)*
+  8. `(101, "default")` — `outputLatencyMicros: 0` *(omit `inputLatencyMicros`)*
+  9. `(102, "media")` — `outputLatencyMicros: 0` *(omit `inputLatencyMicros`; omit entire entry if `MainHighAudio 102` is disabled)*
 
 ### 8.3 `SETUP` Requests & Responses
 
@@ -762,11 +780,12 @@ Advertise **5 separate HID devices** inside `GET /info` → `hidDevices[]`, each
 ```text
 {
   "uuid": "<stable device UUID>",
+  "displayUUID": "e5f7a68d-7b0f-4305-984b-974f677a150b",   // include on ALL 5 HID devices
+  "hidCountryCode": 0,                                    // include on ALL 5 HID devices
   "hidDescriptor": <raw USB HID 1.11 report descriptor bytes>,
   "hidProductID": <u16>,
   "hidVendorID": <u16>,
-  "name": "<device name>",
-  "displayUUID": "e5f7a68d-7b0f-4305-984b-974f677a150b"   // required on Touch & Knob
+  "name": "<device name>"
 }
 ```
 All descriptors below are **100% byte-aligned, single-report USB HID 1.11 descriptors** (no Report ID prefix byte).
@@ -966,7 +985,7 @@ All CarPlay audio streams (`MainAudio 100`, `AltAudio 101`, `MainHighAudio 102`,
 | Codec | RTP Payload Framing (Post-Decryption) | Frame Size & Timestamp Step | Notes |
 |---|---|---|---|
 | **L16 PCM** (RFC 3551) | Raw interleaved signed **16-bit BIG-ENDIAN** PCM samples (`L_be, R_be, ...` or mono `S_be, ...`). Zero framing header. | Downlink: `payload_bytes / (2 * channels)` frames. Uplink TX: pack up to **`352` frames/packet** (`704` B mono). | **CRITICAL:** Byte-swap (`swap_bytes()` / ARMv7 NEON `vrev16q_u8`) between wire BE and ARMv7 LE ALSA `S16_LE`! |
-| **Opus** (RFC 6716, BSD-3-Clause `libopus`) | **1 raw Opus packet per RTP datagram** (direct TOC byte + payload; no extra wrapper header). | `20 ms` (`spf = 320` @ 16 kHz, `480` @ 24 kHz, `960` @ 48 kHz; matches `SETUP` `spf`). | Supports native PLC on lost packets (`opus_decode(NULL, 0, ...)`). Preferred by iOS 15–26 for `AltAudio`, Siri duplex, Telephony, Alerts! |
+| **Opus** (RFC 6716, Pure-Rust BSD-3-Clause `opus-pure`) | **1 raw Opus packet per RTP datagram** (direct TOC byte + payload; no extra wrapper header). | `20 ms` (`spf = 320` @ 16 kHz, `480` @ 24 kHz, `960` @ 48 kHz; matches `SETUP` `spf`). | Supports native PLC on lost packets (`decode(None, ...)`). Preferred by iOS 15–26 for `AltAudio`, Siri duplex, Telephony, Alerts! |
 | **AAC-LC** (ISO 14496-3, MPL-2.0 `symphonia-codec-aac`) | **1 raw AAC-LC Access Unit (`Transport::Raw`) per RTP datagram** — **NO ADTS header, NO RFC 3640 AU-header!** | `1024` frames/packet (`44.1 kHz` or `48 kHz` stereo). | Configure decoder out-of-band with 2-byte ISO 14496-3 `AudioSpecificConfig`: **`[0x11, 0x90]`** for 48 kHz stereo, **`[0x12, 0x10]`** for 44.1 kHz stereo. |
 
 **Uplink Microphone (`MainAudio 100` with `input == true`):**
