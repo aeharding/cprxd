@@ -443,6 +443,13 @@ fn main() -> ExitCode {
                 );
             },
             move |peer| {
+                if state_for_ctrl.is_mdns_autoconnect_suppressed() {
+                    cprx_info!(
+                        "Suppressing _carplay-ctrl auto-invite & coex=0 during DisconnectSession/BT-pairing window (peer={})",
+                        peer.instance
+                    );
+                    return;
+                }
                 if !ctrl_found_logged.swap(true, Ordering::Relaxed) {
                     log::emit_boot_stage("mdns_ctrl_found", Some(&peer.instance));
                 }
@@ -498,6 +505,10 @@ fn main() -> ExitCode {
             move |ev| match ev {
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::ProfilesReady => {
                     log::emit_boot_stage("bluez_profiles_ready", None);
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::AdapterPairingWindow { active } => {
+                    state_bt.set_bt_pairing_window(active);
+                    cprx_life!("BT_PAIRING_WINDOW", "active={active}");
                 }
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::HciReady { adapter_mac } => {
                     if let Some(bytes) = parse_mac(&adapter_mac) {

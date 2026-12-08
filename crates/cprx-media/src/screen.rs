@@ -327,6 +327,7 @@ fn bind_screen_listener() -> io::Result<TcpListener> {
 
 fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
     let tos: libc::c_int = 0x80; // WMM AC_VI (DSCP CS4)
+    let one: libc::c_int = 1;
     unsafe {
         libc::setsockopt(
             fd,
@@ -342,6 +343,48 @@ fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
             &tos as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let idle: libc::c_int = 5;
+            let intvl: libc::c_int = 2;
+            let cnt: libc::c_int = 3;
+            let user_to_ms: libc::c_uint = 10_000;
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                &idle as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                &intvl as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                &cnt as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                &user_to_ms as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
         // Leave SO_RCVBUF unlocked (Linux TCP DRS) unless explicitly overridden via GL_SCREEN_RCVBUF > 0
         if rcvbuf > 0 {
             let sz = rcvbuf as libc::c_int;
@@ -354,6 +397,7 @@ fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
             );
         }
     }
+    quickack(fd);
 }
 
 #[inline]
@@ -389,21 +433,39 @@ fn mono_us() -> u64 {
 }
 
 fn read_exact_stoppable(stream: &mut TcpStream, buf: &mut [u8], stop: &AtomicBool) -> io::Result<bool> {
+    let fd = stream.as_raw_fd();
     let mut off = 0usize;
+    let mut stalled_ticks = 0u8;
     while off < buf.len() {
         if stop.load(Ordering::Relaxed) {
             return Ok(false);
         }
         match stream.read(&mut buf[off..]) {
             Ok(0) => return Ok(false),
-            Ok(n) => off += n,
+            Ok(n) => {
+                off += n;
+                stalled_ticks = 0;
+                // Linux `TCP_QUICKACK` is one-shot; re-arm per segment during multi-packet
+                // 20-60 KB video frames so the kernel never falls back to 40 ms delayed-ACK!
+                quickack(fd);
+            }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) =>
+                if e.raw_os_error() != Some(libc::ETIMEDOUT)
+                    && matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
             {
+                if off > 0 {
+                    stalled_ticks = stalled_ticks.saturating_add(1);
+                    if stalled_ticks >= 20 {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "screen mid-frame read stalled",
+                        ));
+                    }
+                }
                 continue;
             }
             Err(e) => return Err(e),

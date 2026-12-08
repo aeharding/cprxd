@@ -393,3 +393,53 @@ pub fn set_tcp_quickack(fd: RawFd) {
     #[cfg(not(target_os = "linux"))]
     let _ = fd;
 }
+
+/// Enables kernel TCP keepalive (`5 s` idle + `3 x 2 s` probes = `11 s`) and Linux
+/// `TCP_USER_TIMEOUT = 10 s` so silent half-open Wi-Fi blackholes tear down cleanly.
+pub fn set_tcp_keepalive(fd: RawFd) {
+    unsafe {
+        let one: libc::c_int = 1;
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        #[cfg(target_os = "linux")]
+        {
+            let idle: libc::c_int = 5;
+            let intvl: libc::c_int = 2;
+            let cnt: libc::c_int = 3;
+            let user_to_ms: libc::c_uint = 10_000;
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                &idle as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                &intvl as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                &cnt as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_USER_TIMEOUT,
+                &user_to_ms as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
+            );
+        }
+    }
+}

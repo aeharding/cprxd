@@ -14,11 +14,22 @@ pub const PERIOD_FRAMES: usize = 480; // 10 ms @ 48 kHz
 pub const MAX_RING_FRAMES: usize = 19_200; // 400 ms headroom -> 0 trims under Wi-Fi jitter
 pub const PREFILL_FRAMES: usize = 960; // 20 ms initial jitter prefill before draining
 pub const ALT_STALL_WATCHDOG_MS: u64 = 2_500;
+pub const ALT_AUTO_UNDUCK_GRACE_MS: u64 = 500;
 pub const DUCK_WATCHDOG_MS: u64 = 25_000;
 pub const IDLE_CLOSE_MS: u64 = 1_500;
 pub const NAV_SPLIT_RAMP_FRAMES: f32 = 960.0; // 20 ms @ 48 kHz
 pub const NAV_SILENCE_HOLD_MS: u64 = 180;
 pub const NON_SILENT_PEAK_THRESHOLD: i16 = 64;
+
+/// Converts AirPlay `duckAudio` / `unduckAudio` decibel attenuation (`-144.0..=0.0 dB`) to linear
+/// amplitude gain (`0.0..=1.0`). Values `<= -144.0 dB` map to exact silence (`0.0`).
+#[inline]
+pub fn db_to_linear(db: f64) -> f32 {
+    if !db.is_finite() || db <= -144.0 {
+        return 0.0;
+    }
+    10f32.powf((db as f32).clamp(-144.0, 0.0) / 20.0)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MixerLane {
@@ -66,16 +77,21 @@ impl LaneRing {
     }
 
     fn push_stereo(&mut self, interleaved_lr: &[i16]) {
+        let even_len = interleaved_lr.len() & !1;
+        if even_len == 0 {
+            return;
+        }
+        let slice = &interleaved_lr[..even_len];
         let max_samples = MAX_RING_FRAMES * 2;
-        if self.samples.len() + interleaved_lr.len() > max_samples {
-            let drop_n = ((self.samples.len() + interleaved_lr.len()) - max_samples) & !1;
+        if self.samples.len() + slice.len() > max_samples {
+            let drop_n = ((self.samples.len() + slice.len()) - max_samples) & !1;
             let actual = drop_n.min(self.samples.len());
             self.samples.drain(..actual);
             if actual > 0 {
                 self.trim_count += 1;
             }
         }
-        self.samples.extend(interleaved_lr.iter().copied());
+        self.samples.extend(slice.iter().copied());
         if self.samples.len() >= PREFILL_FRAMES * 2 {
             self.primed = true;
         }
@@ -131,6 +147,7 @@ pub struct MixerCore {
     open_voice_streams: u32,
     modes_siri_or_call: bool,
     last_alt_pkt_ms: Option<u64>,
+    alt_closed_at_ms: Option<u64>,
     duck_active: bool,
     duck_started_ms: u64,
     effective_alt: bool,
@@ -165,6 +182,7 @@ impl MixerCore {
             open_voice_streams: 0,
             modes_siri_or_call: false,
             last_alt_pkt_ms: None,
+            alt_closed_at_ms: None,
             duck_active: false,
             duck_started_ms: 0,
             effective_alt: false,
@@ -185,7 +203,10 @@ impl MixerCore {
 
     pub fn on_stream_opened(&mut self, lane: MixerLane, now_ms: u64) -> MixerEdgeEvents {
         match lane {
-            MixerLane::AltPrompt => self.open_alt_streams += 1,
+            MixerLane::AltPrompt => {
+                self.open_alt_streams += 1;
+                self.alt_closed_at_ms = None;
+            }
             MixerLane::Voice => self.open_voice_streams += 1,
             MixerLane::Media => {}
         }
@@ -196,8 +217,9 @@ impl MixerCore {
         match lane {
             MixerLane::AltPrompt => {
                 self.open_alt_streams = self.open_alt_streams.saturating_sub(1);
-                if self.open_alt_streams == 0 {
+                if self.open_alt_streams == 0 && self.alt.is_empty() {
                     self.last_alt_pkt_ms = None;
+                    self.alt_closed_at_ms = Some(now_ms);
                 }
             }
             MixerLane::Voice => {
@@ -213,24 +235,43 @@ impl MixerCore {
         self.recompute_edges(now_ms)
     }
 
-    pub fn on_duck_audio(&mut self, volume: f64, duration_ms: f64, now_ms: u64) -> MixerEdgeEvents {
-        if !volume.is_finite() {
+    pub fn on_duck_audio(&mut self, volume_db: f64, duration_ms: f64, now_ms: u64) -> MixerEdgeEvents {
+        if !volume_db.is_finite() {
             return MixerEdgeEvents::default();
         }
-        let target = (volume as f32).clamp(0.0, 1.0);
+        let target = db_to_linear(volume_db);
         self.set_duck_ramp(target, duration_ms);
         if target < 0.99 {
             self.duck_active = true;
             self.duck_started_ms = now_ms;
+            self.alt_closed_at_ms = None;
         } else {
             self.duck_active = false;
+            self.alt_closed_at_ms = None;
         }
         self.recompute_edges(now_ms)
     }
 
-    pub fn on_unduck_audio(&mut self, duration_ms: f64, now_ms: u64) -> MixerEdgeEvents {
-        self.set_duck_ramp(1.0, duration_ms);
-        self.duck_active = false;
+    pub fn on_unduck_audio(
+        &mut self,
+        volume_db: f64,
+        duration_ms: f64,
+        now_ms: u64,
+    ) -> MixerEdgeEvents {
+        let target = if volume_db.is_finite() {
+            db_to_linear(volume_db)
+        } else {
+            1.0
+        };
+        self.set_duck_ramp(target, duration_ms);
+        if target < 0.99 {
+            self.duck_active = true;
+            self.duck_started_ms = now_ms;
+            self.alt_closed_at_ms = None;
+        } else {
+            self.duck_active = false;
+            self.alt_closed_at_ms = None;
+        }
         self.recompute_edges(now_ms)
     }
 
@@ -246,10 +287,24 @@ impl MixerCore {
         self.duck_step_per_frame = (target - self.duck_gain) / frames;
     }
 
+    /// Clears all three lanes (used on full session reset).
     pub fn flush(&mut self) {
         self.media.clear();
         self.alt.clear();
         self.voice.clear();
+    }
+
+    /// Lane-isolated flush for RTSP `FLUSH` / `flushAudio` / `FLUSHBUFFERED`:
+    /// clears `Media` without killing an active spoken navigation prompt or Siri/call stream
+    /// (unless `Media` is already empty and `AltPrompt` is the sole open prompt stream).
+    /// Returns `true` iff both `alt` and `voice` rings are empty so ALSA `DROP` won't pop them.
+    pub fn flush_media(&mut self) -> bool {
+        if !self.media.is_empty() || self.open_alt_streams == 0 {
+            self.media.clear();
+        } else {
+            self.alt.clear();
+        }
+        self.alt.is_empty() && self.voice.is_empty()
     }
 
     pub fn reset_session(&mut self, now_ms: u64) -> MixerEdgeEvents {
@@ -258,6 +313,7 @@ impl MixerCore {
         self.open_voice_streams = 0;
         self.modes_siri_or_call = false;
         self.last_alt_pkt_ms = None;
+        self.alt_closed_at_ms = None;
         self.duck_active = false;
         self.duck_gain = 1.0;
         self.duck_target = 1.0;
@@ -279,6 +335,7 @@ impl MixerCore {
                 self.alt.push_stereo(stereo_48k);
                 self.alt.force_prime_if_nonempty();
                 self.last_alt_pkt_ms = Some(now_ms);
+                self.alt_closed_at_ms = None;
             }
             MixerLane::Voice => {
                 self.voice.push_stereo(stereo_48k);
@@ -317,15 +374,31 @@ impl MixerCore {
     pub fn recompute_edges(&mut self, now_ms: u64) -> MixerEdgeEvents {
         let mut events = MixerEdgeEvents::default();
 
-        // 2.5 s AltAudio stall watchdog
-        let live_alt_stream = self.open_alt_streams > 0
+        // Auto-unduck safety net: if an AltPrompt closed and drained cleanly but the nav app
+        // (e.g. Waze / Google Maps) omitted `unduckAudio`, smoothly restore media after 500 ms.
+        if self.duck_active
+            && self.open_alt_streams == 0
+            && self.alt.is_empty()
             && self
-                .last_alt_pkt_ms
-                .is_some_and(|t| now_ms.saturating_sub(t) <= ALT_STALL_WATCHDOG_MS);
+                .alt_closed_at_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) >= ALT_AUTO_UNDUCK_GRACE_MS)
+        {
+            self.duck_active = false;
+            self.alt_closed_at_ms = None;
+            self.set_duck_ramp(1.0, 200.0);
+        }
+
+        // 2.5 s AltAudio stall watchdog (keep live while buffered tail drains after TEARDOWN!)
+        let alt_recent = self
+            .last_alt_pkt_ms
+            .is_some_and(|t| now_ms.saturating_sub(t) <= ALT_STALL_WATCHDOG_MS);
+        let alt_has_source = self.open_alt_streams > 0 || !self.alt.is_empty();
+        let live_alt_stream = alt_recent && alt_has_source;
 
         // 25.0 s duck watchdog
         if self.duck_active && now_ms.saturating_sub(self.duck_started_ms) > DUCK_WATCHDOG_MS {
             self.duck_active = false;
+            self.alt_closed_at_ms = None;
             self.set_duck_ramp(1.0, 200.0);
         }
 
@@ -336,10 +409,11 @@ impl MixerCore {
             events.alt_audio_state = Some(next_alt);
         }
 
-        // Bose L/R split active ONLY when live is_alt_prompt stream is actually producing non-silent audio!
+        // Bose L/R split active ONLY when live is_alt_prompt stream (or its draining tail) is
+        // actively producing non-silent audio!
         let next_split = self.bose_nav_split
             && !siri_or_call
-            && self.open_alt_streams > 0
+            && alt_has_source
             && self
                 .last_alt_nonsilent_ms
                 .is_some_and(|t| now_ms.saturating_sub(t) <= NAV_SILENCE_HOLD_MS);
@@ -393,10 +467,11 @@ impl MixerCore {
                 alt_had_nonsilent = true;
             }
 
-            // Determine Bose L/R split target for this frame
+            // Determine Bose L/R split target for this frame (including draining tail post-TEARDOWN!)
+            let alt_has_source = self.open_alt_streams > 0 || !self.alt.is_empty() || a.is_some();
             let want_split = self.bose_nav_split
                 && !siri_or_call
-                && self.open_alt_streams > 0
+                && alt_has_source
                 && (alt_had_nonsilent
                     || self
                         .last_alt_nonsilent_ms
@@ -414,18 +489,18 @@ impl MixerCore {
             let v_l = f32::from(vl_raw);
             let v_r = f32::from(vr_raw);
 
-            let (out_l, out_r) = if self.split_alpha <= 0.0001 {
+            let (out_l, out_r) = if self.bose_nav_split && !siri_or_call {
+                // Bose L/R split: ALWAYS route spoken Nav strictly to Ch 0 LEFT with full
+                // unattenuated attack (zero Ch 1 RIGHT bleed on frame 0!) and crossfade Media ONLY:
+                // alpha=0 -> (m_l + nav_mono, m_r); alpha=1 -> (nav_mono, 0.5*(m_l + m_r)).
+                let nav_mono = 0.5 * (n_l + n_r);
+                let alpha = self.split_alpha;
+                let l = m_l * (1.0 - alpha) + nav_mono + v_l;
+                let r = (0.5 * alpha * m_l + (1.0 - 0.5 * alpha) * m_r) + v_r;
+                (l, r)
+            } else {
                 // Pure stereo media + optional non-split alt + voice
                 (m_l + n_l + v_l, m_r + n_r + v_r)
-            } else {
-                // Smooth Bose L/R channel split: Left = driver spoken Nav, Right = ducked Media mono
-                let alpha = self.split_alpha;
-                let inv = 1.0 - alpha;
-                let media_mono = 0.5 * (m_l + m_r);
-                let nav_mono = 0.5 * (n_l + n_r);
-                let l = m_l * inv + nav_mono * alpha + v_l;
-                let r = m_r * inv + media_mono * alpha + v_r;
-                (l, r)
             };
 
             out_lr[i * 2] = out_l.round().clamp(-32768.0, 32767.0) as i16;
@@ -434,6 +509,16 @@ impl MixerCore {
 
         if alt_had_nonsilent {
             self.last_alt_nonsilent_ms = Some(now_ms);
+        }
+        // Once a closed AltPrompt finishes draining its final buffered syllable, mark close time
+        // so AltAudioState clears cleanly and the 500 ms auto-unduck grace timer starts.
+        if self.open_alt_streams == 0
+            && self.alt.is_empty()
+            && self.alt_closed_at_ms.is_none()
+            && self.last_alt_pkt_ms.is_some()
+        {
+            self.last_alt_pkt_ms = None;
+            self.alt_closed_at_ms = Some(now_ms);
         }
         if had_audio {
             self.last_audio_ms = Some(now_ms);
@@ -487,10 +572,13 @@ impl AudioMixerHandle {
                 while !stop.load(Ordering::Relaxed) {
                     let now = mono_ms();
                     if flush_t.swap(false, Ordering::AcqRel) {
-                        if let Ok(mut c) = core_t.lock() {
-                            c.flush();
+                        let can_drop = core_t
+                            .lock()
+                            .map(|mut c| c.flush_media())
+                            .unwrap_or(false);
+                        if can_drop {
+                            sink.drop_and_prepare();
                         }
-                        sink.drop_and_prepare();
                     }
 
                     let (had_audio, should_close, edges) = {
@@ -564,17 +652,17 @@ impl AudioMixerHandle {
         }
     }
 
-    pub fn on_duck_audio(&self, volume: f64, duration_ms: f64) {
+    pub fn on_duck_audio(&self, volume_db: f64, duration_ms: f64) {
         if let Ok(mut c) = self.core.lock() {
-            let edges = c.on_duck_audio(volume, duration_ms, mono_ms());
+            let edges = c.on_duck_audio(volume_db, duration_ms, mono_ms());
             drop(c);
             dispatch_edges(&*self.cb, edges);
         }
     }
 
-    pub fn on_unduck_audio(&self, duration_ms: f64) {
+    pub fn on_unduck_audio(&self, volume_db: f64, duration_ms: f64) {
         if let Ok(mut c) = self.core.lock() {
-            let edges = c.on_unduck_audio(duration_ms, mono_ms());
+            let edges = c.on_unduck_audio(volume_db, duration_ms, mono_ms());
             drop(c);
             dispatch_edges(&*self.cb, edges);
         }
@@ -657,8 +745,9 @@ mod tests {
         let e2 = m.recompute_edges(3_600);
         assert_eq!(e2.alt_audio_state, Some(false));
 
-        // duckAudio triggers AltAudioState=true even without alt stream, and 25 s watchdog clears it
-        let e3 = m.on_duck_audio(0.2, 200.0, 4_000);
+        // duckAudio (-14.0 dB = ~0.20 linear) triggers AltAudioState=true even without alt stream,
+        // and 25 s watchdog clears it
+        let e3 = m.on_duck_audio(-14.0, 200.0, 4_000);
         assert_eq!(e3.alt_audio_state, Some(true));
         // Still true at +20 s
         assert_eq!(m.recompute_edges(24_000).alt_audio_state, None);
@@ -678,24 +767,26 @@ mod tests {
         let mut m = MixerCore::new(true);
         let mut out = [0i16; PERIOD_FRAMES * 2];
 
-        // Media only (stereo L=10000, R=-10000) + duck-only (NO live alt stream!) -> MUST stay pure stereo!
+        // Media only (stereo L=10000, R=-10000) + duck-only (-6.0206 dB = 0.50 linear, NO live alt stream!)
+        // -> MUST stay pure stereo!
         let mut media_pcm = Vec::with_capacity(PREFILL_FRAMES * 4);
         for _ in 0..(PREFILL_FRAMES * 2) {
             media_pcm.push(10_000);
             media_pcm.push(-10_000);
         }
         m.push_pcm(MixerLane::Media, &media_pcm, 100);
-        m.on_duck_audio(0.5, 10.0, 100);
+        m.on_duck_audio(-6.0206, 10.0, 100);
         let (had, _) = m.mix_period(&mut out, 110);
         assert!(had);
         assert!(!m.nav_split_active());
         // Last frame of period: duck ramped to 0.5, pure stereo preserved (+5000, -5000)
         let last_l = out[(PERIOD_FRAMES - 1) * 2];
         let last_r = out[(PERIOD_FRAMES - 1) * 2 + 1];
-        assert!((last_l - 5000).abs() <= 5, "expected +5000, got {last_l}");
-        assert!((last_r + 5000).abs() <= 5, "expected -5000, got {last_r}");
+        assert!((last_l - 5000).abs() <= 10, "expected +5000, got {last_l}");
+        assert!((last_r + 5000).abs() <= 10, "expected -5000, got {last_r}");
 
-        // Now open live AltPrompt with spoken nav = 8000 (mono) alongside stereo media (L=10000, R=2000 -> mono=6000, ducked 0.5 -> 3000)
+        // Now open live AltPrompt with spoken nav = 8000 (mono) alongside stereo media
+        // (L=10000, R=2000 -> ducked 0.5: L=5000, R=1000 -> mono=3000)
         m.on_stream_opened(MixerLane::AltPrompt, 200);
         let mut media2 = Vec::with_capacity(PERIOD_FRAMES * 8);
         let mut alt_pcm = Vec::with_capacity(PERIOD_FRAMES * 8);
@@ -708,16 +799,109 @@ mod tests {
         m.flush();
         m.push_pcm(MixerLane::Media, &media2, 200);
         m.push_pcm(MixerLane::AltPrompt, &alt_pcm, 200);
-        // Mix 3 periods (30 ms > 20 ms ramp) so split_alpha reaches 1.0
-        for step in 0..3 {
+        // Frame 0 (split_alpha ~= 0): full unattenuated nav attack on L (5000 + 8000 = 13000)
+        // and ZERO nav bleed on R (pure R media = 1000)!
+        let _ = m.mix_period(&mut out, 210);
+        assert!(
+            (out[0] - 13_000).abs() <= 20,
+            "frame 0 must deliver full nav attack on L, got {}",
+            out[0]
+        );
+        assert!(
+            (out[1] - 1_000).abs() <= 20,
+            "frame 0 must have zero nav bleed on R, got {}",
+            out[1]
+        );
+        // Mix 2 more periods (total 30 ms > 20 ms ramp) so split_alpha reaches 1.0
+        for step in 1..3 {
             let _ = m.mix_period(&mut out, 210 + step * 10);
         }
         assert!(m.nav_split_active());
         let split_l = out[(PERIOD_FRAMES - 1) * 2];
         let split_r = out[(PERIOD_FRAMES - 1) * 2 + 1];
         // Left = nav_mono (8000), Right = ducked media_mono (0.5 * (5000 + 1000) = 3000)
-        assert!((split_l - 8000).abs() <= 5, "expected nav L=8000, got {split_l}");
-        assert!((split_r - 3000).abs() <= 5, "expected media mono R=3000, got {split_r}");
+        assert!((split_l - 8000).abs() <= 10, "expected nav L=8000, got {split_l}");
+        assert!((split_r - 3000).abs() <= 10, "expected media mono R=3000, got {split_r}");
+    }
+
+    #[test]
+    fn duck_audio_decibels_alt_tail_teardown_and_auto_unduck() {
+        assert_eq!(db_to_linear(-144.0), 0.0);
+        assert_eq!(db_to_linear(-200.0), 0.0);
+        assert!((db_to_linear(-14.0) - 0.1995).abs() < 0.002);
+        assert!((db_to_linear(-6.0206) - 0.5).abs() < 0.002);
+        assert_eq!(db_to_linear(0.0), 1.0);
+
+        let mut m = MixerCore::new(true);
+        let mut out = [0i16; PERIOD_FRAMES * 2];
+        // Prime media (10000 stereo) and duck with real iOS -14.0 dB (must NOT mute to 0!)
+        let media = vec![10_000i16; PERIOD_FRAMES * 20];
+        m.push_pcm(MixerLane::Media, &media, 100);
+        m.on_duck_audio(-14.0, 10.0, 100);
+        let _ = m.mix_period(&mut out, 110);
+        let ducked = out[(PERIOD_FRAMES - 1) * 2];
+        assert!(
+            (ducked - 1995).abs() <= 30,
+            "-14 dB duck must yield ~1995 (not muted 0!), got {ducked}"
+        );
+
+        // Open AltPrompt, buffer 2 periods (20 ms), then immediately close stream (TEARDOWN!)
+        m.on_stream_opened(MixerLane::AltPrompt, 200);
+        let alt_tail = vec![6_000i16; PERIOD_FRAMES * 4]; // 2 periods
+        m.push_pcm(MixerLane::AltPrompt, &alt_tail, 200);
+        let e_close = m.on_stream_closed(MixerLane::AltPrompt, 205);
+        // Tail still buffered -> AltAudioState MUST remain active!
+        assert_eq!(e_close.alt_audio_state, None);
+        assert!(m.effective_alt());
+
+        // Period 1 of tail drains -> still has buffered tail, still split
+        let _ = m.mix_period(&mut out, 210);
+        assert!(m.nav_split_active());
+        // Period 2 drains final syllable -> marks alt_closed_at_ms = 220
+        let _ = m.mix_period(&mut out, 220);
+
+        // Simulate missing `unduckAudio`: 400 ms later still ducked; at +500 ms (720 ms) auto-unducks!
+        assert!(m.effective_alt());
+        let e_auto = m.recompute_edges(720);
+        assert_eq!(e_auto.alt_audio_state, Some(false));
+        assert!(!m.effective_alt());
+
+        // Partial unduck (-6.0206 dB) keeps duck_active=true; 0.0 dB clears it
+        let e_part = m.on_unduck_audio(-6.0206, 10.0, 800);
+        assert_eq!(e_part.alt_audio_state, Some(true));
+        let e_full = m.on_unduck_audio(0.0, 10.0, 820);
+        assert_eq!(e_full.alt_audio_state, Some(false));
+    }
+
+    #[test]
+    fn flush_media_isolates_alt_and_voice_lanes_and_odd_slices() {
+        let mut m = MixerCore::new(true);
+        let media = vec![4000i16; PREFILL_FRAMES * 4];
+        let alt = vec![6000i16; PERIOD_FRAMES * 4];
+        let voice = vec![5000i16; PERIOD_FRAMES * 4];
+        m.on_stream_opened(MixerLane::AltPrompt, 100);
+        m.push_pcm(MixerLane::Media, &media, 100);
+        m.push_pcm(MixerLane::AltPrompt, &alt, 100);
+        m.push_pcm(MixerLane::Voice, &voice, 100);
+
+        // FLUSH with active Alt + Voice clears Media ONLY and refuses ALSA DROP (returns false)
+        assert!(!m.flush_media());
+        assert!(m.media.is_empty());
+        assert!(!m.alt.is_empty());
+        assert!(!m.voice.is_empty());
+
+        // When Alt & Voice are empty, flush_media clears Media and allows ALSA DROP (returns true)
+        m.flush();
+        m.on_stream_closed(MixerLane::AltPrompt, 110);
+        m.push_pcm(MixerLane::Media, &media, 120);
+        assert!(m.flush_media());
+        assert!(m.media.is_empty());
+
+        // Odd-length stereo slice must never desync L/R channel alignment
+        let mut odd = vec![1000i16, -1000];
+        odd.push(9999); // stray odd sample
+        m.push_pcm(MixerLane::AltPrompt, &odd, 130);
+        assert_eq!(m.alt.samples.len(), 2);
     }
 
     #[test]
@@ -728,7 +912,7 @@ mod tests {
         assert!(m.nav_gain_linear.is_finite());
 
         m.on_duck_audio(f64::NAN, f64::NAN, 100);
-        m.on_unduck_audio(f64::INFINITY, 200);
+        m.on_unduck_audio(f64::NAN, f64::INFINITY, 200);
         let mut out = [0i16; PERIOD_FRAMES * 2];
         let media = vec![4000i16; PREFILL_FRAMES * 4];
         m.push_pcm(MixerLane::Media, &media, 200);

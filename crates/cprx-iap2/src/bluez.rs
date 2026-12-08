@@ -40,6 +40,58 @@ pub fn collect_paging_candidates(
     candidates
 }
 
+/// Tracks BlueZ `Adapter1.Discoverable` / `Pairable` transitions to detect an active user
+/// pairing window (including `greenlightd`'s `POST_SSP_HANDOFF_GRACE_MS` where `Discoverable`
+/// turns `false` while `Pairable` remains `true`) without false-triggering on stock BlueZ's
+/// default `Pairable=true, Discoverable=false` boot state.
+#[derive(Debug, Default)]
+pub struct AdapterPairingTracker {
+    discoverable: bool,
+    pairable: bool,
+    window_active: bool,
+}
+
+impl AdapterPairingTracker {
+    pub fn new(initial_discoverable: bool, initial_pairable: bool) -> Self {
+        Self {
+            discoverable: initial_discoverable,
+            pairable: initial_pairable,
+            window_active: initial_discoverable,
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.window_active
+    }
+
+    /// Applies updated `Discoverable` and/or `Pairable` properties.
+    /// Returns `Some(new_state)` when `window_active` changes OR on a fresh `Discoverable: false -> true`
+    /// edge (so a second *Pair Phone* click re-notifies even if an earlier grace period was cleared early).
+    pub fn update(&mut self, discoverable: Option<bool>, pairable: Option<bool>) -> Option<bool> {
+        let entered_disc = !self.discoverable && discoverable == Some(true);
+        if let Some(d) = discoverable {
+            self.discoverable = d;
+        }
+        if let Some(p) = pairable {
+            self.pairable = p;
+        }
+        let next = if self.discoverable {
+            true
+        } else if self.window_active {
+            // Stay active through post-SSP handoff grace ONLY while Pairable remains true
+            self.pairable
+        } else {
+            false
+        };
+        if next != self.window_active || entered_disc {
+            self.window_active = next;
+            Some(next)
+        } else {
+            None
+        }
+    }
+}
+
 #[cfg(feature = "bluez-dbus")]
 pub mod dbus_impl {
     use crate::bt_cache::{clear_bt_last, list_bonded_peers, parse_mac, read_bt_last, write_bt_last};
@@ -104,6 +156,7 @@ pub mod dbus_impl {
     pub enum BtStatusEvent {
         HciReady { adapter_mac: String },
         ProfilesReady,
+        AdapterPairingWindow { active: bool },
         PageSent { peer_mac: String },
         AclConnected { peer_mac: String },
         Iap2Event { peer_mac: String, event: Iap2Event },
@@ -250,7 +303,7 @@ pub mod dbus_impl {
         };
 
         let adapter_path = format!("/org/bluez/{}", cfg.hci);
-        let adapter_mac = loop {
+        let (adapter_mac, init_disc, init_pair) = loop {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
@@ -264,10 +317,23 @@ pub mod dbus_impl {
                     let _ = proxy.set("org.bluez.Adapter1", "Pairable", true);
                     let _ = proxy.set("org.bluez.Adapter1", "Discoverable", true);
                 }
-                break addr.to_ascii_uppercase();
+                let d = proxy
+                    .get::<bool>("org.bluez.Adapter1", "Discoverable")
+                    .unwrap_or(false);
+                let p = proxy
+                    .get::<bool>("org.bluez.Adapter1", "Pairable")
+                    .unwrap_or(false);
+                break (addr.to_ascii_uppercase(), d, p);
             }
             thread::sleep(Duration::from_millis(50));
         };
+
+        let pairing_tracker = Arc::new(Mutex::new(super::AdapterPairingTracker::new(
+            init_disc, init_pair,
+        )));
+        if init_disc {
+            on_status(BtStatusEvent::AdapterPairingWindow { active: true });
+        }
 
         let adapter_mac_bytes = parse_mac(&adapter_mac).unwrap_or([0u8; 6]);
         let active_rfcomm = Arc::new(AtomicBool::new(false));
@@ -285,6 +351,9 @@ pub mod dbus_impl {
             let last_mac_sig = Arc::clone(&last_connected_mac);
             let active_rf_sig = Arc::clone(&active_rfcomm);
             let wifi_sig = Arc::clone(&wifi_carplay_active);
+            let adapter_path_sig = adapter_path.clone();
+            let pairing_tr_sig = Arc::clone(&pairing_tracker);
+            let on_status_sig = Arc::clone(&on_status);
             let mr = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged");
             let _ = conn.add_match_no_cb(&mr.match_str());
             conn.start_receive(
@@ -323,6 +392,34 @@ pub mod dbus_impl {
                             if let Ok(mut g) = npa_sig.lock() {
                                 *g = Instant::now();
                             }
+                        }
+                    } else if iface_name == "org.bluez.Adapter1"
+                        && msg.path().is_some_and(|p| *p == adapter_path_sig)
+                        && let Some(mut arr) = iter.recurse(ArgType::Array)
+                    {
+                        let mut disc_upd = None;
+                        let mut pair_upd = None;
+                        while let Some(mut entry) = arr.recurse(ArgType::DictEntry) {
+                            let key = entry.read::<&str>().unwrap_or("");
+                            if (key == "Discoverable" || key == "Pairable")
+                                && let Some(mut var) = entry.recurse(ArgType::Variant)
+                                && let Some(val) = var.get::<bool>()
+                            {
+                                if key == "Discoverable" {
+                                    disc_upd = Some(val);
+                                } else {
+                                    pair_upd = Some(val);
+                                }
+                            }
+                            if !arr.next() {
+                                break;
+                            }
+                        }
+                        if (disc_upd.is_some() || pair_upd.is_some())
+                            && let Ok(mut tr) = pairing_tr_sig.lock()
+                            && let Some(active) = tr.update(disc_upd, pair_upd)
+                        {
+                            on_status_sig(BtStatusEvent::AdapterPairingWindow { active });
                         }
                     }
                     true
@@ -761,5 +858,31 @@ mod tests {
         // When ONLY local adapter MAC is present, candidate list must be empty (never self-page!)
         let empty = collect_paging_candidates(adapter, Some(adapter), None, Some(adapter), &[]);
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn adapter_pairing_tracker_handles_ssp_grace_and_stock_bluez_defaults() {
+        // Stock BlueZ boot (Discoverable=false, Pairable=true) MUST NOT trigger pairing window!
+        let mut tr = AdapterPairingTracker::new(false, true);
+        assert!(!tr.is_active());
+        assert_eq!(tr.update(None, Some(true)), None);
+        assert!(!tr.is_active());
+
+        // greenlightd *Settings -> Pair Phone*: Discoverable=true enters pairing window
+        assert_eq!(tr.update(Some(true), Some(true)), Some(true));
+        assert!(tr.is_active());
+
+        // SSP Accept: Discoverable=false while Pairable stays true during POST_SSP_HANDOFF_GRACE_MS
+        assert_eq!(tr.update(Some(false), None), None);
+        assert!(tr.is_active());
+
+        // Grace ends / Pairable=false exits pairing window
+        assert_eq!(tr.update(None, Some(false)), Some(false));
+        assert!(!tr.is_active());
+
+        // Cancel sets both false in one signal -> exits immediately
+        assert_eq!(tr.update(Some(true), Some(true)), Some(true));
+        assert_eq!(tr.update(Some(false), Some(false)), Some(false));
+        assert!(!tr.is_active());
     }
 }

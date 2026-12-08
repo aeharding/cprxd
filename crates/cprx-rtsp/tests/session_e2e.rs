@@ -38,6 +38,10 @@ struct MockCallbacks {
     oem_return_taps: AtomicU32,
     duck_events: AtomicU32,
     unduck_events: AtomicU32,
+    flush_events: AtomicU32,
+    last_duck_db: Mutex<Option<f64>>,
+    last_unduck_db: Mutex<Option<f64>>,
+    last_oem_modes: Mutex<Option<WireModesState>>,
     event_tx: Mutex<Option<ReverseEventSender>>,
     last_modes: Mutex<Option<WireModesState>>,
 }
@@ -105,13 +109,17 @@ impl RtspCallbacks for MockCallbacks {
     fn on_teardown_audio(&self, _stream_type: u8) {
         self.audio_teardowns.fetch_add(1, Ordering::SeqCst);
     }
-    fn on_flush_audio(&self) {}
+    fn on_flush_audio(&self) {
+        self.flush_events.fetch_add(1, Ordering::SeqCst);
+    }
 
-    fn on_duck_audio(&self, _volume: f64, _duration_ms: f64) {
+    fn on_duck_audio(&self, volume_db: f64, _duration_ms: f64) {
+        *self.last_duck_db.lock().unwrap() = Some(volume_db);
         self.duck_events.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn on_unduck_audio(&self, _duration_ms: f64) {
+    fn on_unduck_audio(&self, volume_db: f64, _duration_ms: f64) {
+        *self.last_unduck_db.lock().unwrap() = Some(volume_db);
         self.unduck_events.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -119,7 +127,8 @@ impl RtspCallbacks for MockCallbacks {
         *self.last_modes.lock().unwrap() = Some(modes.clone());
     }
 
-    fn on_oem_return_icon(&self) {
+    fn on_oem_return_icon(&self, modes: &WireModesState) {
+        *self.last_oem_modes.lock().unwrap() = Some(modes.clone());
         self.oem_return_taps.fetch_add(1, Ordering::SeqCst);
     }
 
@@ -162,6 +171,10 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
         oem_return_taps: AtomicU32::new(0),
         duck_events: AtomicU32::new(0),
         unduck_events: AtomicU32::new(0),
+        flush_events: AtomicU32::new(0),
+        last_duck_db: Mutex::new(None),
+        last_unduck_db: Mutex::new(None),
+        last_oem_modes: Mutex::new(None),
         event_tx: Mutex::new(None),
         last_modes: Mutex::new(None),
     });
@@ -254,6 +267,31 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
         info_pl.get("hidDevices").and_then(Plist::as_array).unwrap().len(),
         5
     );
+
+    // 3b. P1-7: GET /info with qualifier=["txtAirPlay"] must return DNS-SD TXT bytes
+    let txt_req = bplist::encode(&Plist::dict(vec![(
+        "qualifier",
+        Plist::Array(vec![Plist::String("txtAirPlay".into())]),
+    )]))
+    .unwrap();
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "GET",
+        "/info",
+        30,
+        Some("application/x-apple-binary-plist"),
+        &txt_req,
+    ))
+    .unwrap();
+    let r_txt = conn.read_response().unwrap().unwrap();
+    assert_eq!(r_txt.status_code, 200);
+    let txt_pl = bplist::decode(&r_txt.body).unwrap();
+    let txt_bytes = txt_pl
+        .get("txtAirPlay")
+        .and_then(Plist::as_data)
+        .expect("txtAirPlay bytes");
+    let txt_str = String::from_utf8_lossy(txt_bytes);
+    assert!(txt_str.contains("deviceid=02:11:22:33:44:56"));
+    assert!(txt_str.contains("features=0x"));
 
     // 4. Encrypted Initial SETUP with local mock TimeSync UDP responder
     let ts_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
@@ -394,6 +432,81 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     .unwrap();
     assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
     assert_eq!(cb.oem_return_taps.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        cb.last_oem_modes
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .main_audio_entity,
+        1
+    );
+
+    // 7a. P0-1 & P1-7: duckAudio (-14 dB), unduckAudio (0 dB), PAUSE, FLUSHBUFFERED, GET_PARAMETER volume
+    let duck_body = bplist::encode(&Plist::dict(vec![
+        ("type", Plist::String("duckAudio".into())),
+        (
+            "params",
+            Plist::dict(vec![
+                ("volume", Plist::Real(-14.0)),
+                ("durationMs", Plist::Real(250.0)),
+            ]),
+        ),
+    ]))
+    .unwrap();
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/command",
+        71,
+        Some("application/x-apple-binary-plist"),
+        &duck_body,
+    ))
+    .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+    assert_eq!(*cb.last_duck_db.lock().unwrap(), Some(-14.0));
+
+    let unduck_body = bplist::encode(&Plist::dict(vec![
+        ("type", Plist::String("unduckAudio".into())),
+        ("params", Plist::dict(vec![("durationMs", Plist::Real(250.0))])),
+    ]))
+    .unwrap();
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/command",
+        72,
+        Some("application/x-apple-binary-plist"),
+        &unduck_body,
+    ))
+    .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+    assert_eq!(*cb.last_unduck_db.lock().unwrap(), Some(0.0));
+
+    conn.write_all_rtsp(&encode_rtsp_request("PAUSE", "rtsp://127.0.0.1/1", 73, None, &[]))
+        .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "FLUSHBUFFERED",
+        "rtsp://127.0.0.1/1",
+        74,
+        None,
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+    assert_eq!(cb.flush_events.load(Ordering::SeqCst), 1);
+
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "GET_PARAMETER",
+        "rtsp://127.0.0.1/1",
+        75,
+        Some("text/parameters"),
+        b"volume\r\n",
+    ))
+    .unwrap();
+    let r_vol = conn.read_response().unwrap().unwrap();
+    assert_eq!(r_vol.status_code, 200);
+    assert_eq!(r_vol.body, b"volume: 0.000000\r\n");
 
     // 7b. Security check (P0-1): stray unauthenticated TCP client trying SETUP/TEARDOWN/RECORD
     //     MUST receive 470 and MUST NOT hijack or tear down the active CarPlay session!
@@ -407,9 +520,12 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
             ("SETUP", "rtsp://127.0.0.1/1", 1),
             ("RECORD", "rtsp://127.0.0.1/1", 2),
             ("FLUSH", "rtsp://127.0.0.1/1", 3),
-            ("POST", "/feedback", 4),
-            ("POST", "/command", 5),
-            ("TEARDOWN", "rtsp://127.0.0.1/1", 6),
+            ("FLUSHBUFFERED", "rtsp://127.0.0.1/1", 4),
+            ("PAUSE", "rtsp://127.0.0.1/1", 5),
+            ("GET_PARAMETER", "rtsp://127.0.0.1/1", 6),
+            ("POST", "/feedback", 7),
+            ("POST", "/command", 8),
+            ("TEARDOWN", "rtsp://127.0.0.1/1", 9),
         ] {
             stray_conn
                 .write_all_rtsp(&encode_rtsp_request(method, uri, cseq, None, &[]))
@@ -476,6 +592,10 @@ fn disconnect_active_triggers_full_screen_audio_and_session_teardown() {
         oem_return_taps: AtomicU32::new(0),
         duck_events: AtomicU32::new(0),
         unduck_events: AtomicU32::new(0),
+        flush_events: AtomicU32::new(0),
+        last_duck_db: Mutex::new(None),
+        last_unduck_db: Mutex::new(None),
+        last_oem_modes: Mutex::new(None),
         event_tx: Mutex::new(None),
         last_modes: Mutex::new(None),
     });

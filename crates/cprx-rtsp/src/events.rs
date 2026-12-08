@@ -6,7 +6,10 @@
 //! (`AC_VO`), and one-shot `TCP_QUICKACK`.
 
 use crate::bplist::{self, Plist};
-use crate::rtsp_wire::{RtspConn, bind_dual_stack_tcp, encode_rtsp_request, set_socket_qos};
+use crate::rtsp_wire::{
+    RtspConn, bind_dual_stack_tcp, encode_rtsp_request, set_socket_qos, set_tcp_keepalive,
+    set_tcp_quickack,
+};
 use cprx_hap::hkdf::derive_event_keys;
 use cprx_hap::stream::HapStreamCipher;
 use std::collections::VecDeque;
@@ -15,7 +18,7 @@ use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventPriority {
@@ -261,9 +264,15 @@ where
         .name("cprx-events".into())
         .spawn(move || {
             // Wait up to 15 s for iPhone to connect to eventPort
+            let accept_deadline = Instant::now() + Duration::from_secs(15);
             let stream = loop {
                 if stop.load(Ordering::Relaxed) {
                     sender_t.close();
+                    return;
+                }
+                if Instant::now() >= accept_deadline {
+                    sender_t.close();
+                    on_disconnect();
                     return;
                 }
                 match listener.accept() {
@@ -283,6 +292,8 @@ where
             let _ = stream.set_nodelay(true);
             let _ = stream.set_read_timeout(Some(Duration::from_millis(5000)));
             let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
+            set_tcp_keepalive(stream.as_raw_fd());
+            set_tcp_quickack(stream.as_raw_fd());
             if ac_vo_enabled {
                 set_socket_qos(stream.as_raw_fd(), 0xC0); // WMM AC_VO (DSCP CS6)
             }

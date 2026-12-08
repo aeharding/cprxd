@@ -159,6 +159,11 @@ pub fn spawn_hid_udp_bridge<S: HidOutputSink>(
     thread::Builder::new()
         .name("cprx-hid-udp".into())
         .spawn(move || {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                // Tighten Linux timer slack to 50 us for crisp 60 Hz touch resampler pacing
+                libc::prctl(libc::PR_SET_TIMERSLACK, 50_000, 0, 0, 0);
+            }
             let mut resampler = TouchResampler::new(rs_cfg);
             let mut knob = KnobCoalescer::new();
             let mut last_ack = sink.hid_ack_counter();
@@ -184,14 +189,10 @@ pub fn spawn_hid_udp_bridge<S: HidOutputSink>(
                 }
 
                 let now = mono_us();
-                let timeout_ms: libc::c_int = if let Some(t) = next_tick {
-                    if now >= t {
-                        0
-                    } else {
-                        ((t - now).div_ceil(1_000)).min(20) as libc::c_int
-                    }
+                let timeout_us: u64 = if let Some(t) = next_tick {
+                    t.saturating_sub(now).min(20_000)
                 } else {
-                    20
+                    20_000
                 };
 
                 let mut pfd = libc::pollfd {
@@ -199,7 +200,19 @@ pub fn spawn_hid_udp_bridge<S: HidOutputSink>(
                     events: libc::POLLIN,
                     revents: 0,
                 };
-                let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                #[cfg(target_os = "linux")]
+                {
+                    let ts = libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: (timeout_us * 1_000) as libc::c_long,
+                    };
+                    let _ = unsafe { libc::ppoll(&mut pfd, 1, &ts, std::ptr::null()) };
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    let timeout_ms = timeout_us.div_ceil(1_000) as libc::c_int;
+                    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                }
 
                 // Drain all queued UDP HID datagrams immediately (< 50 us edge latency)
                 while let Ok((n, _)) = sock.recv_from(&mut buf) {

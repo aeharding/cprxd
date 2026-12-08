@@ -3,8 +3,10 @@
 
 use crate::bplist::{self, Plist};
 use crate::events::{EventPriority, ReverseEventSender, spawn_reverse_event_channel};
-use crate::info::{AccessoryInfoConfig, build_info_plist};
-use crate::rtsp_wire::{RtspConn, RtspRequest, RtspResponse, bind_dual_stack_tcp};
+use crate::info::{AccessoryInfoConfig, build_info_plist, encode_airplay_txt_record};
+use crate::rtsp_wire::{
+    RtspConn, RtspRequest, RtspResponse, bind_dual_stack_tcp, set_tcp_keepalive, set_tcp_quickack,
+};
 use crate::timesync::{spawn_keepalive_sink, spawn_timesync};
 use cprx_hap::auth_setup::handle_auth_setup;
 use cprx_hap::hkdf::derive_control_keys;
@@ -18,6 +20,7 @@ use cprx_iap2::link::{Iap2Link, LinkStreamParser};
 use cprx_mfi::MfiProvider;
 use std::io;
 use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -207,11 +210,11 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16>;
     fn on_teardown_audio(&self, stream_type: u8);
     fn on_flush_audio(&self);
-    fn on_duck_audio(&self, volume: f64, duration_ms: f64);
-    fn on_unduck_audio(&self, duration_ms: f64);
+    fn on_duck_audio(&self, volume_db: f64, duration_ms: f64);
+    fn on_unduck_audio(&self, volume_db: f64, duration_ms: f64);
 
     fn on_modes_changed(&self, modes: &WireModesState);
-    fn on_oem_return_icon(&self);
+    fn on_oem_return_icon(&self, modes: &WireModesState);
     fn on_hid_set_input_mode(&self, uuid: &str, mode: u8);
     fn on_disable_bluetooth(&self, device_id: &str);
     fn on_wifi_iap2_event(&self, event: Iap2Event);
@@ -423,6 +426,8 @@ fn handle_rtsp_connection(
     // Generous 5 s read timeout so multi-chunk HAP records never split on a short idle poll
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    set_tcp_keepalive(stream.as_raw_fd());
+    set_tcp_quickack(stream.as_raw_fd());
 
     let (peer_ip, peer_scope) = match peer_addr {
         SocketAddr::V4(v4) => (IpAddr::V4(*v4.ip()), 0u32),
@@ -472,16 +477,18 @@ fn handle_rtsp_connection(
             };
             let prc = unsafe { libc::poll(&mut pfd, 1, 250) };
             if prc == 0 {
-                // Keepalive watchdog once session is live (15 s), plus 60 s idle cap pre-auth
-                // so stray unauthenticated TCP sockets cannot linger indefinitely.
-                let idle_limit = if session_live {
+                // Keepalive watchdog once session is live (15 s), 15 s post-Pair-Verify handshake
+                // cap, and 30 s pre-auth cap (gives humans time to tap "Allow CarPlay" on first pair).
+                let idle_limit = if session_live || session_installed {
                     Duration::from_secs(15)
                 } else {
-                    Duration::from_secs(60)
+                    Duration::from_secs(30)
                 };
                 if last_activity.elapsed() >= idle_limit {
                     disconnect_reason = if session_live {
                         "keepalive_timeout"
+                    } else if session_installed {
+                        "handshake_idle_timeout"
                     } else {
                         "preauth_idle_timeout"
                     };
@@ -494,6 +501,12 @@ fn handle_rtsp_connection(
                 if err.kind() == io::ErrorKind::Interrupted {
                     continue;
                 }
+                disconnect_reason = "poll_error";
+                break;
+            }
+            if (pfd.revents & (libc::POLLERR | libc::POLLNVAL)) != 0
+                && (pfd.revents & libc::POLLIN) == 0
+            {
                 disconnect_reason = "poll_error";
                 break;
             }
@@ -514,11 +527,10 @@ fn handle_rtsp_connection(
                     io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
-                if session_live && last_activity.elapsed() >= Duration::from_secs(15) {
-                    disconnect_reason = "keepalive_timeout";
-                    break;
-                }
-                continue;
+                // `poll(POLLIN)` already reported readable data; a 5 s read timeout mid-request or
+                // mid-HAP-record leaves the stream boundary desynchronized -> ALWAYS disconnect!
+                disconnect_reason = "read_timeout";
+                break;
             }
             Err(e) => {
                 cb.on_log_info(&format!("RTSP read error: {e}"));
@@ -543,7 +555,7 @@ fn handle_rtsp_connection(
                 let mut resp = RtspResponse::ok(&cseq, None, Vec::new());
                 resp.headers.push((
                     "Public".into(),
-                    "ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, OPTIONS, POST, GET, PUT, GET_PARAMETER, SET_PARAMETER".into(),
+                    "ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, FLUSHBUFFERED, TEARDOWN, OPTIONS, POST, GET, PUT, GET_PARAMETER, SET_PARAMETER".into(),
                 ));
                 if conn.write_all_rtsp(&resp.encode()).is_err() {
                     break;
@@ -632,7 +644,22 @@ fn handle_rtsp_connection(
                 }
             }
             ("GET" | "POST", "/info") => {
-                let body = cb.info_bplist_bytes();
+                let wants_txt_airplay = !req.body.is_empty()
+                    && bplist::decode(&req.body).ok().is_some_and(|pl| {
+                        pl.get("qualifier")
+                            .and_then(Plist::as_array)
+                            .is_some_and(|arr| {
+                                arr.iter()
+                                    .any(|v| v.as_str() == Some("txtAirPlay"))
+                            })
+                    });
+                let body = if wants_txt_airplay {
+                    let txt = encode_airplay_txt_record(&cb.info_config());
+                    bplist::encode(&Plist::dict(vec![("txtAirPlay", Plist::Data(txt))]))
+                        .unwrap_or_default()
+                } else {
+                    cb.info_bplist_bytes()
+                };
                 let body_len = body.len();
                 let resp = RtspResponse::ok(
                     &cseq,
@@ -700,7 +727,7 @@ fn handle_rtsp_connection(
                     cb.on_modes_changed(&modes);
                 }
             }
-            ("FLUSH", _) => {
+            ("FLUSH" | "FLUSHBUFFERED", _) => {
                 if !conn.is_encrypted() || shared_secret.is_none() {
                     let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
                     if conn.write_all_rtsp(&resp.encode()).is_err() {
@@ -709,6 +736,19 @@ fn handle_rtsp_connection(
                     continue;
                 }
                 cb.on_flush_audio();
+                let resp = RtspResponse::ok(&cseq, None, Vec::new());
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+            }
+            ("PAUSE", _) => {
+                if !conn.is_encrypted() || shared_secret.is_none() {
+                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    if conn.write_all_rtsp(&resp.encode()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
                 let resp = RtspResponse::ok(&cseq, None, Vec::new());
                 if conn.write_all_rtsp(&resp.encode()).is_err() {
                     break;
@@ -786,7 +826,32 @@ fn handle_rtsp_connection(
                     break;
                 }
             }
-            ("GET_PARAMETER" | "SET_PARAMETER" | "POST", _) => {
+            ("GET_PARAMETER", _) => {
+                if !conn.is_encrypted() || shared_secret.is_none() {
+                    let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
+                    if conn.write_all_rtsp(&resp.encode()).is_err() {
+                        break;
+                    }
+                    continue;
+                }
+                let wants_vol = std::str::from_utf8(&req.body).is_ok_and(|s| {
+                    s.lines()
+                        .any(|line| line.trim().eq_ignore_ascii_case("volume"))
+                });
+                let resp = if wants_vol {
+                    RtspResponse::ok(
+                        &cseq,
+                        Some("text/parameters"),
+                        b"volume: 0.000000\r\n".to_vec(),
+                    )
+                } else {
+                    RtspResponse::ok(&cseq, None, Vec::new())
+                };
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+            }
+            ("SET_PARAMETER" | "POST", _) => {
                 if !conn.is_encrypted() || shared_secret.is_none() {
                     let resp = RtspResponse::status(470, "Connection Authorization Required", &cseq);
                     if conn.write_all_rtsp(&resp.encode()).is_err() {
@@ -875,7 +940,7 @@ fn handle_setup(
                             .and_then(Plist::as_u64)
                             .unwrap_or(50),
                         input: s.get("input").and_then(Plist::as_bool).unwrap_or(false),
-                        spf: s.get("spf").and_then(Plist::as_u64).unwrap_or(480) as u32,
+                        spf: s.get("spf").and_then(Plist::as_u64).unwrap_or(0) as u32,
                         peer_ip,
                         peer_scope_id: peer_scope,
                         peer_data_port: s
@@ -1020,7 +1085,7 @@ fn handle_command(
                 )]);
                 tx.send_command("changeModes", take_screen, EventPriority::Control);
             }
-            cb.on_oem_return_icon();
+            cb.on_oem_return_icon(modes);
             Plist::dict(vec![("status", Plist::Int(0))])
         }
         "hidSetInputMode" => {
@@ -1035,23 +1100,38 @@ fn handle_command(
             Plist::dict(vec![("status", Plist::Int(0))])
         }
         "duckAudio" => {
-            let vol = params
+            // AirPlay `duckAudio` sends `volume` in dB attenuation (-144..0 dB, default -14 dB).
+            let vol_db = params
                 .and_then(|p| p.get("volume"))
                 .and_then(Plist::as_f64)
-                .unwrap_or(0.2);
+                .unwrap_or(-14.0);
             let dur = params
-                .and_then(|p| p.get("durationMs"))
-                .and_then(Plist::as_f64)
+                .and_then(|p| {
+                    p.get("durationMs").and_then(Plist::as_f64).or_else(|| {
+                        p.get("durationSecs")
+                            .and_then(Plist::as_f64)
+                            .map(|s| s * 1000.0)
+                    })
+                })
                 .unwrap_or(500.0);
-            cb.on_duck_audio(vol, dur);
+            cb.on_duck_audio(vol_db, dur);
             Plist::dict(vec![("status", Plist::Int(0))])
         }
         "unduckAudio" => {
-            let dur = params
-                .and_then(|p| p.get("durationMs"))
+            let vol_db = params
+                .and_then(|p| p.get("volume"))
                 .and_then(Plist::as_f64)
+                .unwrap_or(0.0);
+            let dur = params
+                .and_then(|p| {
+                    p.get("durationMs").and_then(Plist::as_f64).or_else(|| {
+                        p.get("durationSecs")
+                            .and_then(Plist::as_f64)
+                            .map(|s| s * 1000.0)
+                    })
+                })
                 .unwrap_or(500.0);
-            cb.on_unduck_audio(dur);
+            cb.on_unduck_audio(vol_db, dur);
             Plist::dict(vec![("status", Plist::Int(0))])
         }
         "flushAudio" => {

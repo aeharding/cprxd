@@ -60,6 +60,21 @@ impl Drop for RtpAudioStreamHandle {
     }
 }
 
+/// Returns `Some(missing_count)` for an in-order RTP sequence jump (`0` = normal next packet,
+/// `1..=3` = small loss gap eligible for Opus PLC), or `None` for stale/duplicate/out-of-order
+/// packets where `(seq - prev) as i16 <= 0`.
+#[inline]
+pub fn rtp_seq_advance(last_seq: Option<u16>, seq: u16) -> Option<u16> {
+    let Some(prev) = last_seq else {
+        return Some(0);
+    };
+    let delta = seq.wrapping_sub(prev) as i16;
+    if delta <= 0 {
+        return None;
+    }
+    Some((delta - 1) as u16)
+}
+
 /// Decrypts an AirPlay HAP-encrypted RTP packet in place (`WIRE_SPEC.md` §11.1, Vector 7).
 /// Returns `(payload_type, seq, timestamp, plaintext_payload_slice)`.
 pub fn decrypt_rtp_in_place<'a>(
@@ -197,7 +212,19 @@ where
 
     let sock = bind_dual_stack_udp()?;
     let local_port = sock.local_addr()?.port();
+    let sock_is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
     sock.set_read_timeout(Some(Duration::from_millis(50)))?;
+
+    // Clone the exact SETUP `dataPort` UDP socket for duplex uplink Mic TX so source port matches
+    // the advertised AirPlay `dataPort` (strict iOS 18/26 source-port check + 1 fewer FD).
+    let mic_tx_sock = if cfg.input
+        && cfg.peer_data_port.is_some_and(|p| p > 0)
+        && (sock_is_v6 || cfg.peer_ip.is_ipv4())
+    {
+        sock.try_clone().ok()
+    } else {
+        None
+    };
 
     let (lane, _is_voice) = classify_stream_lane(cfg.stream_type, cfg.input, &cfg.audio_type);
     let keys = derive_data_stream_keys(&cfg.shared_secret, cfg.stream_connection_id);
@@ -214,7 +241,7 @@ where
     let stype = cfg.stream_type;
     let rx_key = keys.server_read_key;
 
-    thread::Builder::new()
+    if let Err(e) = thread::Builder::new()
         .name(format!("cprx-aud-rx-{stype}"))
         .spawn(move || {
             let mut decoder = match DownlinkDecoder::new(spec, spf) {
@@ -252,21 +279,22 @@ where
                     continue;
                 };
 
+                // Drop stale/duplicate/out-of-order RTP packets without corrupting `last_seq`
+                // so a late `prev - 1` never triggers spurious Opus PLC on the next packet!
+                let Some(missing) = rtp_seq_advance(last_seq, seq) else {
+                    continue;
+                };
+                last_seq = Some(seq);
+
                 // Opus PLC on small packet loss gaps (1..=3 missing packets)
-                if spec.codec == AudioCodecKind::Opus
-                    && let Some(prev) = last_seq
-                {
-                    let gap = seq.wrapping_sub(prev);
-                    if (2..=4).contains(&gap) {
-                        for _ in 0..(gap - 1) {
-                            if decoder.decode_plc(&mut pcm_raw) && !pcm_raw.is_empty() {
-                                resampler.process(&pcm_raw, &mut pcm_48k);
-                                mixer_rx.push_pcm(lane, &pcm_48k);
-                            }
+                if spec.codec == AudioCodecKind::Opus && (1..=3).contains(&missing) {
+                    for _ in 0..missing {
+                        if decoder.decode_plc(&mut pcm_raw) && !pcm_raw.is_empty() {
+                            resampler.process(&pcm_raw, &mut pcm_48k);
+                            mixer_rx.push_pcm(lane, &pcm_48k);
                         }
                     }
                 }
-                last_seq = Some(seq);
 
                 if decoder.decode(payload, &mut pcm_raw).is_ok() && !pcm_raw.is_empty() {
                     if !rx_logged {
@@ -286,7 +314,11 @@ where
             }
 
             mixer_rx.on_stream_closed(lane);
-        })?;
+        })
+    {
+        mixer.on_stream_closed(lane);
+        return Err(e);
+    }
 
     // 2. Spawn Duplex Uplink Microphone TX thread (when `cfg.input == true`)
     if cfg.input
@@ -296,9 +328,12 @@ where
         let stop_tx = Arc::clone(&stop);
         let log_tx = Arc::clone(&log_cb);
         let tx_key = keys.server_write_key;
-        let peer_addr = match cfg.peer_ip {
-            IpAddr::V4(v4) => SocketAddr::new(IpAddr::V4(v4), peer_port),
-            IpAddr::V6(v6) => {
+        let peer_addr = match (cfg.peer_ip, mic_tx_sock.is_some() && sock_is_v6) {
+            (IpAddr::V4(v4), true) => {
+                SocketAddr::V6(SocketAddrV6::new(v4.to_ipv6_mapped(), peer_port, 0, 0))
+            }
+            (IpAddr::V4(v4), false) => SocketAddr::new(IpAddr::V4(v4), peer_port),
+            (IpAddr::V6(v6), _) => {
                 SocketAddr::V6(SocketAddrV6::new(v6, peer_port, 0, cfg.peer_scope_id))
             }
         };
@@ -309,6 +344,7 @@ where
             .name("cprx-mic-tx".into())
             .spawn(move || {
                 run_uplink_mic_tx(
+                    mic_tx_sock,
                     spec,
                     spf,
                     tx_key,
@@ -333,6 +369,7 @@ where
 
 #[allow(clippy::too_many_arguments)]
 fn run_uplink_mic_tx(
+    cloned_sock: Option<UdpSocket>,
     spec: AudioFormatSpec,
     spf: u32,
     tx_key: [u8; 32],
@@ -342,17 +379,25 @@ fn run_uplink_mic_tx(
     stop: Arc<AtomicBool>,
     on_log: &dyn Fn(&str),
 ) {
-    let bind_addr = if peer_addr.is_ipv6() {
-        "[::]:0"
-    } else {
-        "0.0.0.0:0"
-    };
-    let Ok(sock) = UdpSocket::bind(bind_addr) else {
-        on_log("mic tx UDP bind failed");
-        return;
+    let sock = match cloned_sock {
+        Some(s) => s,
+        None => {
+            let bind_addr = if peer_addr.is_ipv6() {
+                "[::]:0"
+            } else {
+                "0.0.0.0:0"
+            };
+            match UdpSocket::bind(bind_addr) {
+                Ok(s) => s,
+                Err(_) => {
+                    on_log("mic tx UDP bind failed");
+                    return;
+                }
+            }
+        }
     };
 
-    // Bounded 32 KiB SO_SNDBUF + WMM AC_BE (IP_TOS/IPV6_TCLASS = 0x00) per WIRE_SPEC §11.1
+    // Bounded 32 KiB SO_SNDBUF + WMM AC_BE (BOTH IP_TOS & IPV6_TCLASS = 0x00 for dual-stack)
     let fd = sock.as_raw_fd();
     let sz = mic_tx_sndbuf.clamp(8_192, 262_144) as libc::c_int;
     let tos_be: libc::c_int = 0x00;
@@ -364,23 +409,20 @@ fn run_uplink_mic_tx(
             &sz as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
-        if peer_addr.is_ipv6() {
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_IPV6,
-                libc::IPV6_TCLASS,
-                &tos_be as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        } else {
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_IP,
-                libc::IP_TOS,
-                &tos_be as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_TCLASS,
+            &tos_be as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_TOS,
+            &tos_be as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
     }
 
     let Ok(mut encoder) = UplinkEncoder::new(spec, spf) else {
@@ -551,5 +593,21 @@ mod tests {
         let (pt, seq, ts, pt_bytes) = decrypt_rtp_in_place(&key, &mut pkt).unwrap();
         assert_eq!((pt, seq, ts), (100, 1, 960));
         assert_eq!(pt_bytes, &l16_wire);
+    }
+
+    #[test]
+    fn rtp_seq_advance_drops_out_of_order_and_handles_wraparound() {
+        assert_eq!(rtp_seq_advance(None, 100), Some(0));
+        assert_eq!(rtp_seq_advance(Some(100), 101), Some(0));
+        assert_eq!(rtp_seq_advance(Some(100), 102), Some(1)); // 1 missing -> 1 PLC
+        assert_eq!(rtp_seq_advance(Some(100), 104), Some(3)); // 3 missing -> 3 PLC
+        // Duplicate or late out-of-order must return None so last_seq is NOT overwritten
+        assert_eq!(rtp_seq_advance(Some(100), 100), None);
+        assert_eq!(rtp_seq_advance(Some(100), 99), None);
+        assert_eq!(rtp_seq_advance(Some(100), 95), None);
+        // 16-bit wraparound 0xFFFF -> 0x0000
+        assert_eq!(rtp_seq_advance(Some(0xFFFF), 0x0000), Some(0));
+        assert_eq!(rtp_seq_advance(Some(0xFFFF), 0x0002), Some(2));
+        assert_eq!(rtp_seq_advance(Some(0x0001), 0xFFFF), None); // late pre-wrap packet
     }
 }

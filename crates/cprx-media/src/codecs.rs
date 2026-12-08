@@ -165,6 +165,7 @@ pub enum DownlinkDecoder {
     Opus {
         dec: Box<OpusDecoder>,
         spf: usize,
+        max_frame_size: usize,
     },
 }
 
@@ -197,11 +198,15 @@ impl DownlinkDecoder {
                 };
                 let ch = usize::from(spec.channels.clamp(1, 2));
                 let dec = OpusDecoder::new(sr, ch).map_err(|e| format!("Opus dec init: {e:?}"))?;
-                let default_spf = (spec.sample_rate / 50) as usize; // 20 ms
-                let frame_spf = if spf > 0 { spf as usize } else { default_spf };
+                let default_spf = (sr as usize) / 50; // 20 ms
+                let frame_spf = if spf > 0 { spf as usize } else { default_spf }.clamp(120, 2880);
+                // Always size Opus decode capacity for up to max RFC 6716 60 ms packets
+                // so 48 kHz (960/1920/2880) or omitted `spf` never triggers `BufferTooSmall`.
+                let max_frame_size = ((sr as usize * 60) / 1000).max(frame_spf);
                 Ok(Self::Opus {
                     dec: Box::new(dec),
-                    spf: frame_spf.clamp(120, 2880),
+                    spf: frame_spf,
+                    max_frame_size,
                 })
             }
         }
@@ -236,12 +241,15 @@ impl DownlinkDecoder {
                 out.extend_from_slice(sbuf.samples());
                 Ok(())
             }
-            Self::Opus { dec, spf } => {
+            Self::Opus {
+                dec,
+                max_frame_size,
+                ..
+            } => {
                 out.clear();
-                let max_samples = (*spf).max(960) * 2;
-                out.resize(max_samples, 0);
+                out.resize((*max_frame_size) * 2, 0);
                 let n = dec
-                    .decode_s16(payload, *spf, out)
+                    .decode_s16(payload, *max_frame_size, out)
                     .map_err(|e| format!("Opus decode error: {e:?}"))?;
                 out.truncate(n);
                 Ok(())
@@ -251,7 +259,7 @@ impl DownlinkDecoder {
 
     /// Generates one packet-loss concealment frame (supported natively on Opus).
     pub fn decode_plc(&mut self, out: &mut Vec<i16>) -> bool {
-        if let Self::Opus { dec, spf } = self {
+        if let Self::Opus { dec, spf, .. } = self {
             out.clear();
             out.resize((*spf).max(960) * 2, 0);
             if let Ok(n) = dec.decode_s16(&[], *spf, out) {
@@ -505,6 +513,34 @@ mod tests {
         // Native Opus PLC on lost packet
         assert!(dec.decode_plc(&mut out));
         assert_eq!(out.len(), 480);
+    }
+
+    #[test]
+    fn opus_48khz_omitted_spf_and_long_frames_decode_without_buffer_too_small() {
+        let spec = AudioFormatSpec::from_airplay_mask(1 << 30).unwrap();
+        assert_eq!(spec.codec, AudioCodecKind::Opus);
+        assert_eq!(spec.sample_rate, 48_000);
+
+        // Omitted spf (0) must derive 960 (20 ms @ 48 kHz) — NOT 480!
+        let mut enc20 = UplinkEncoder::new(spec, 0).unwrap();
+        let mut dec = DownlinkDecoder::new(spec, 0).unwrap();
+
+        let pcm20: Vec<i16> = (0..960)
+            .map(|i| ((i as f32 * 0.1).sin() * 10_000.0) as i16)
+            .collect();
+        let mut pkt20 = Vec::new();
+        enc20.encode(&pcm20, &mut pkt20).unwrap();
+        let mut out = Vec::new();
+        dec.decode(&pkt20, &mut out).unwrap();
+        assert_eq!(out.len(), 960);
+
+        // Even a 40 ms (1920-sample) Opus frame must decode without BufferTooSmall
+        let mut enc40 = OpusEncoder::new(48_000, 1, Application::Voip).unwrap();
+        let pcm40 = vec![1200i16; 1920];
+        let mut pkt40 = vec![0u8; 512];
+        let n40 = enc40.encode_s16(&pcm40, 1920, &mut pkt40).unwrap();
+        dec.decode(&pkt40[..n40], &mut out).unwrap();
+        assert_eq!(out.len(), 1920);
     }
 
     #[test]

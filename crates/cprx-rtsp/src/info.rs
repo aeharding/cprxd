@@ -348,6 +348,36 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
     Plist::dict(top)
 }
 
+/// Encodes the DNS-SD `_airplay._tcp` TXT record wire bytes (`[len][key=val]...`) returned for
+/// iOS 17–26 `GET|POST /info` requests containing `qualifier: ["txtAirPlay"]`.
+pub fn encode_airplay_txt_record(cfg: &AccessoryInfoConfig) -> Vec<u8> {
+    let low = (cfg.features & 0xFFFF_FFFF) as u32;
+    let high = (cfg.features >> 32) as u32;
+    let mut pk_hex = String::with_capacity(64);
+    for b in cfg.pk_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(pk_hex, "{b:02x}");
+    }
+    let entries = [
+        format!("deviceid={}", cfg.device_id_mac),
+        format!("features=0x{low:X},0x{high:X}"),
+        format!("flags=0x{:02x}", cfg.status_flags),
+        format!("model={}", cfg.model),
+        format!("pi={}", cfg.pi_uuid),
+        format!("pk={pk_hex}"),
+        format!("protovers={}", cfg.protocol_version),
+        format!("srcvers={}", cfg.source_version),
+    ];
+    let mut out = Vec::with_capacity(256);
+    for e in &entries {
+        let b = e.as_bytes();
+        let len = b.len().min(255);
+        out.push(len as u8);
+        out.extend_from_slice(&b[..len]);
+    }
+    out
+}
+
 fn latency_entry(
     stream_type: u8,
     audio_type: Option<&str>,

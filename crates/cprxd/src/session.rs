@@ -40,7 +40,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Thread-safe outbound Continuity event queue flushed by the Continuity IPC worker thread.
 #[derive(Clone, Default)]
@@ -73,11 +73,14 @@ struct BtCoexInner {
     path: Option<std::path::PathBuf>,
     off: bool,
     gen_id: u32,
+    bt_pairing: bool,
+    session_live: bool,
 }
 
 /// Lock-serialized controller for WL12xx Wi-Fi/BT TDM coex (`/sys/.../wl12xx*/bt_coex_state`).
-/// Keeping `(path, off, gen_id)` behind one `Mutex` eliminates every watchdog/session_live/shutdown
-/// TOCTOU race and guarantees `bt_coex_state=1` is always restored on disconnect, timeout, or exit.
+/// Keeping `(path, off, gen_id, bt_pairing, session_live)` behind one `Mutex` eliminates every
+/// watchdog/session_live/bt_pairing/shutdown TOCTOU race and guarantees `bt_coex_state=1` is
+/// always restored during *Pair Phone*, disconnect, timeout, or daemon exit.
 pub(crate) struct BtCoexController {
     inner: Mutex<BtCoexInner>,
 }
@@ -89,6 +92,8 @@ impl BtCoexController {
                 path: discover_wl12xx_bt_coex_path(),
                 off: false,
                 gen_id: 0,
+                bt_pairing: false,
+                session_live: false,
             }),
         }
     }
@@ -100,6 +105,8 @@ impl BtCoexController {
                 path: Some(path),
                 off: false,
                 gen_id: 0,
+                bt_pairing: false,
+                session_live: false,
             }),
         }
     }
@@ -109,6 +116,50 @@ impl BtCoexController {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .gen_id
+    }
+
+    fn is_bt_pairing(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .bt_pairing
+    }
+
+    /// Updates BlueZ `Adapter1` pairing-window state (`Discoverable` / post-SSP `Pairable` grace):
+    /// - Entering pairing immediately restores `bt_coex_state=1` and cancels any pending handoff.
+    /// - Leaving pairing re-applies `bt_coex_state=0` ONLY if a CarPlay session is still live.
+    fn set_bt_pairing(&self, active: bool, stop: &AtomicBool) {
+        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        st.bt_pairing = active;
+        if active {
+            st.gen_id = st.gen_id.wrapping_add(1);
+            if st.off {
+                st.off = false;
+                if let Some(ref p) = st.path {
+                    let _ = std::fs::write(p, "1\n");
+                }
+                cprx_life!("BT_COEX", "state=1 reason=bt_pairing");
+            }
+        } else if st.session_live && !st.off && !stop.load(Ordering::SeqCst) {
+            if st.path.is_none() {
+                st.path = discover_wl12xx_bt_coex_path();
+            }
+            if let Some(ref path) = st.path
+                && std::fs::write(path, "0\n").is_ok()
+            {
+                cprx_life!(
+                    "BT_COEX",
+                    "state=0 reason=bt_pairing_end path={}",
+                    path.display()
+                );
+                st.off = true;
+            }
+        }
+    }
+
+    fn clear_bt_pairing_for_handoff(&self) {
+        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        st.bt_pairing = false;
     }
 
     fn allocate_handoff_gen(&self) -> u32 {
@@ -128,7 +179,8 @@ impl BtCoexController {
         is_active: impl FnOnce() -> bool,
     ) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if stop.load(Ordering::SeqCst) || st.gen_id != expected_gen || is_active() {
+        if stop.load(Ordering::SeqCst) || st.bt_pairing || st.gen_id != expected_gen || is_active()
+        {
             return false;
         }
         if st.off {
@@ -150,8 +202,7 @@ impl BtCoexController {
     }
 
     /// Immediately sets `bt_coex_state=0` ONLY on an actual `1 -> 0` transition (never disturbing an
-    /// active connect watchdog if already `0`). Returns `Some(my_gen)` when the caller must arm a
-    /// connect watchdog.
+    /// active connect watchdog if already `0`, and never while a BT pairing window is open).
     fn enter_off_if_needed(
         &self,
         reason: &str,
@@ -159,7 +210,7 @@ impl BtCoexController {
         is_active: impl FnOnce() -> bool,
     ) -> Option<u32> {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if stop.load(Ordering::SeqCst) || st.off {
+        if stop.load(Ordering::SeqCst) || st.bt_pairing || st.off {
             return None;
         }
         if st.path.is_none() {
@@ -181,11 +232,12 @@ impl BtCoexController {
     }
 
     /// Atomically supersedes every pending connect watchdog and ensures `bt_coex_state=0` for a
-    /// live CarPlay session (strictly serialized against `restore_if_gen` under the same mutex).
+    /// live CarPlay session (strictly serialized against `restore_if_gen` & `set_bt_pairing`).
     fn enter_session_live(&self, stop: &AtomicBool) {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        st.session_live = true;
         st.gen_id = st.gen_id.wrapping_add(1);
-        if stop.load(Ordering::SeqCst) || st.off {
+        if stop.load(Ordering::SeqCst) || st.bt_pairing || st.off {
             return;
         }
         if st.path.is_none() {
@@ -227,6 +279,7 @@ impl BtCoexController {
     /// Unconditionally cancels all pending watchdogs and restores `bt_coex_state=1` if disabled.
     fn restore_unconditional(&self, reason: &str) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        st.session_live = false;
         st.gen_id = st.gen_id.wrapping_add(1);
         if st.off {
             st.off = false;
@@ -306,6 +359,8 @@ pub struct SharedRuntimeState {
     #[cfg(target_os = "linux")]
     pub mdns_ctl: Mutex<Option<cprx_rtsp::mdns::MdnsControl>>,
     bt_coex: BtCoexController,
+    disconnect_cmd_active: AtomicBool,
+    auto_connect_suppress_until: Mutex<Option<Instant>>,
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
     pub bt_ctl: Mutex<Option<cprx_iap2::bluez::dbus_impl::BluezControl>>,
 }
@@ -349,6 +404,8 @@ impl SharedRuntimeState {
             #[cfg(target_os = "linux")]
             mdns_ctl: Mutex::new(None),
             bt_coex: BtCoexController::new_auto(),
+            disconnect_cmd_active: AtomicBool::new(false),
+            auto_connect_suppress_until: Mutex::new(None),
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             bt_ctl: Mutex::new(None),
         })
@@ -417,6 +474,40 @@ impl SharedRuntimeState {
         let _ = self.bt_coex.restore_unconditional(reason);
     }
 
+    /// Updates BlueZ `Adapter1` pairing-window state (`Discoverable` / post-SSP `Pairable` grace).
+    #[allow(dead_code)]
+    pub fn set_bt_pairing_window(&self, active: bool) {
+        self.bt_coex.set_bt_pairing(active, &self.stop);
+    }
+
+    /// Returns `true` when `_carplay-ctrl` auto-invites and `bt_coex_state=0` must be suppressed
+    /// (during the 25 s explicit `DisconnectSession` cooldown OR while BlueZ *Pair Phone* is open).
+    #[allow(dead_code)]
+    pub fn is_mdns_autoconnect_suppressed(&self) -> bool {
+        if self.bt_coex.is_bt_pairing() {
+            return true;
+        }
+        self.auto_connect_suppress_until
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    /// Suppresses automatic mDNS re-invites and `mdns_ctrl_found` `bt_coex_state=0` for `dur`
+    /// (cleared early as soon as a freshly paired/bootstrapped phone sends `WifiCredentialsSent`).
+    pub fn suppress_mdns_autoconnect_for(&self, dur: Duration) {
+        if let Ok(mut g) = self.auto_connect_suppress_until.lock() {
+            *g = Some(Instant::now() + dur);
+        }
+    }
+
+    pub fn clear_mdns_autoconnect_suppression(&self) {
+        if let Ok(mut g) = self.auto_connect_suppress_until.lock() {
+            *g = None;
+        }
+    }
+
     /// Immediately sets `bt_coex_state=0` (if not already off) and arms an 8 s connect watchdog
     /// that automatically restores `1` if RTSP never reaches `RECORD`.
     pub fn enter_wifi_coex_off(self: &Arc<Self>, reason: &str) {
@@ -459,6 +550,10 @@ impl SharedRuntimeState {
     ///    (including if `bt_coex_state` was already `0` or if thread spawn fails).
     #[allow(dead_code)]
     pub fn schedule_post_creds_handoff(self: &Arc<Self>) {
+        // Fresh BT iAP2 WifiCredentialsSent clears any prior DisconnectSession / pairing suppression!
+        self.clear_mdns_autoconnect_suppression();
+        self.disconnect_cmd_active.store(false, Ordering::SeqCst);
+        self.bt_coex.clear_bt_pairing_for_handoff();
         self.pause_bt_paging(Duration::from_secs(8));
         #[cfg(target_os = "linux")]
         self.boost_mdns_discovery();
@@ -789,6 +884,13 @@ impl SharedRuntimeState {
                     "DISCONNECT_SESSION",
                     "reason=ipc_command clear_bt_last={clear_flag} bt_mac={bt_mac:?}"
                 );
+                // Suppress automatic `_carplay-ctrl` re-invite & `bt_coex_state=0` for 25 s
+                // (cleared early on fresh BT iAP2 `WifiCredentialsSent`) so *Pair New Phone*
+                // is never hijacked back by a phone still associated to the Wi-Fi AP!
+                self.suppress_mdns_autoconnect_for(Duration::from_secs(25));
+                if self.session_ctl.is_active() {
+                    self.disconnect_cmd_active.store(true, Ordering::SeqCst);
+                }
                 if clear_flag {
                     clear_bt_last(&self.cfg.bt_cache_path);
                 }
@@ -893,6 +995,54 @@ fn pulse_1b_hid(tx: ReverseEventSender, uuid: &'static str, code: u8) {
     });
 }
 
+fn snapshot_from_wire_modes(m: &WireModesState, screen_accessory_override: bool) -> ModeStateSnapshot {
+    let map_e = |v: u8| {
+        if v == 1 {
+            Entity::Controller
+        } else {
+            Entity::Accessory
+        }
+    };
+    let map_opt_e = |v: u8| match v {
+        1 => Some(Entity::Controller),
+        2 => Some(Entity::Accessory),
+        _ => None,
+    };
+    let speech = match (map_opt_e(m.speech_entity), m.speech_mode) {
+        (Some(entity), 1) => Some(SpeechState {
+            entity,
+            mode: SpeechMode::Speaking,
+        }),
+        (Some(entity), 2) => Some(SpeechState {
+            entity,
+            mode: SpeechMode::Recognizing,
+        }),
+        _ => None,
+    };
+    let (screen_owner, screen_permanent_owner, screen_borrowed) = if screen_accessory_override {
+        (Entity::Accessory, Entity::Accessory, false)
+    } else {
+        (
+            map_e(m.screen_entity),
+            map_e(m.screen_permanent),
+            m.screen_entity != m.screen_permanent,
+        )
+    };
+    ModeStateSnapshot {
+        carplay_connected: true,
+        screen_owner,
+        screen_permanent_owner,
+        screen_borrowed,
+        main_audio_owner: map_e(m.main_audio_entity),
+        main_audio_permanent_owner: map_e(m.main_audio_permanent),
+        main_audio_borrowed: m.main_audio_entity != m.main_audio_permanent,
+        turn_by_turn: map_opt_e(m.turn_by_turn_entity),
+        phone_call: map_opt_e(m.phone_call_entity),
+        speech,
+        reverse_active: false,
+    }
+}
+
 /// Bridges `cprx-rtsp` server callbacks into `SharedRuntimeState`.
 pub struct DaemonRtspCallbacks {
     pub state: Arc<SharedRuntimeState>,
@@ -987,6 +1137,9 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             "device={device_name:?} wireless=true"
         );
         self.state.hid_session_reset.store(true, Ordering::Release);
+        self.state
+            .disconnect_cmd_active
+            .store(false, Ordering::SeqCst);
         self.state.bt_coex.enter_session_live(&self.state.stop);
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
@@ -1047,8 +1200,16 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if let Some(m) = self.state.audio_mixer() {
             m.reset_session();
         }
+        let from_disconnect_cmd = self
+            .state
+            .disconnect_cmd_active
+            .swap(false, Ordering::SeqCst);
         #[cfg(target_os = "linux")]
-        self.state.boost_mdns_discovery();
+        if !from_disconnect_cmd && !self.state.is_mdns_autoconnect_suppressed() {
+            self.state.boost_mdns_discovery();
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = from_disconnect_cmd;
         self.state.restore_bt_coex("session_ended");
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
@@ -1187,21 +1348,24 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         cprx_info!("RTSP FLUSH audio");
     }
 
-    fn on_duck_audio(&self, volume: f64, duration_ms: f64) {
+    fn on_duck_audio(&self, volume_db: f64, duration_ms: f64) {
         if let Some(m) = self.state.audio_mixer() {
-            m.on_duck_audio(volume, duration_ms);
+            m.on_duck_audio(volume_db, duration_ms);
         }
         cprx_life!(
             "CARPLAY_AUDIO_DUCK",
-            "volume={volume:.2} duration_ms={duration_ms:.0}"
+            "volume_db={volume_db:.1} duration_ms={duration_ms:.0}"
         );
     }
 
-    fn on_unduck_audio(&self, duration_ms: f64) {
+    fn on_unduck_audio(&self, volume_db: f64, duration_ms: f64) {
         if let Some(m) = self.state.audio_mixer() {
-            m.on_unduck_audio(duration_ms);
+            m.on_unduck_audio(volume_db, duration_ms);
         }
-        cprx_life!("CARPLAY_AUDIO_UNDUCK", "duration_ms={duration_ms:.0}");
+        cprx_life!(
+            "CARPLAY_AUDIO_UNDUCK",
+            "volume_db={volume_db:.1} duration_ms={duration_ms:.0}"
+        );
     }
 
     fn on_modes_changed(&self, m: &WireModesState) {
@@ -1210,63 +1374,21 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if let Some(mixer) = self.state.audio_mixer() {
             mixer.set_modes_preemption(siri_or_call);
         }
-        let map_e = |v: u8| {
-            if v == 1 {
-                Entity::Controller
-            } else {
-                Entity::Accessory
-            }
-        };
-        let map_opt_e = |v: u8| match v {
-            1 => Some(Entity::Controller),
-            2 => Some(Entity::Accessory),
-            _ => None,
-        };
-        let speech = match (map_opt_e(m.speech_entity), m.speech_mode) {
-            (Some(entity), 1) => Some(SpeechState {
-                entity,
-                mode: SpeechMode::Speaking,
-            }),
-            (Some(entity), 2) => Some(SpeechState {
-                entity,
-                mode: SpeechMode::Recognizing,
-            }),
-            _ => None,
-        };
-        let snapshot = ModeStateSnapshot {
-            carplay_connected: true,
-            screen_owner: map_e(m.screen_entity),
-            screen_permanent_owner: map_e(m.screen_permanent),
-            screen_borrowed: m.screen_entity != m.screen_permanent,
-            main_audio_owner: map_e(m.main_audio_entity),
-            main_audio_permanent_owner: map_e(m.main_audio_permanent),
-            main_audio_borrowed: m.main_audio_entity != m.main_audio_permanent,
-            turn_by_turn: map_opt_e(m.turn_by_turn_entity),
-            phone_call: map_opt_e(m.phone_call_entity),
-            speech,
-            reverse_active: false,
-        };
+        let snapshot = snapshot_from_wire_modes(m, false);
         self.state
             .continuity_out
             .push(ContinuityEvent::ModesChanged { snapshot });
     }
 
-    fn on_oem_return_icon(&self) {
-        // Hot-screen OEM Return Icon tap: emit Accessory screen ownership without tearing down Screen TCP!
-        let snapshot = ModeStateSnapshot {
-            carplay_connected: true,
-            screen_owner: Entity::Accessory,
-            screen_permanent_owner: Entity::Accessory,
-            screen_borrowed: false,
-            main_audio_owner: Entity::Controller,
-            main_audio_permanent_owner: Entity::Controller,
-            main_audio_borrowed: false,
-            turn_by_turn: None,
-            phone_call: None,
-            speech: None,
-            reverse_active: false,
-        };
-        cprx_life!("OEM_RETURN_ICON_TAP", "hot_screen={}", !self.state.cfg.oem_return_take_screen);
+    fn on_oem_return_icon(&self, m: &WireModesState) {
+        // Hot-screen OEM Return Icon tap: override ONLY screen ownership to Accessory while
+        // preserving active phone_call, turn_by_turn, speech, and main_audio state!
+        let snapshot = snapshot_from_wire_modes(m, true);
+        cprx_life!(
+            "OEM_RETURN_ICON_TAP",
+            "hot_screen={}",
+            !self.state.cfg.oem_return_take_screen
+        );
         self.state
             .continuity_out
             .push(ContinuityEvent::ModesChanged { snapshot });
@@ -1630,6 +1752,27 @@ mod tests {
         assert!(!ctl.restore_if_gen(g3, "connect_watchdog", || false));
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
 
+        // 2b) Live session + Pair Phone (bt_pairing=true) restores "1\n" and blocks set_off;
+        //     closing bt_pairing while session is still live automatically re-applies "0\n"!
+        ctl.set_bt_pairing(true, &stop);
+        assert!(ctl.is_bt_pairing());
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
+        assert_eq!(
+            ctl.enter_off_if_needed("mdns_during_pair", &stop, || false),
+            None
+        );
+        let g_pair = ctl.allocate_handoff_gen();
+        assert!(!ctl.set_off_for_handoff(
+            g_pair,
+            "handoff_during_pair",
+            &stop,
+            || false
+        ));
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
+        ctl.set_bt_pairing(false, &stop);
+        assert!(!ctl.is_bt_pairing());
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
+
         // 3) Shutdown sets stop=true BEFORE restore_unconditional; subsequent set_off is blocked
         stop.store(true, Ordering::SeqCst);
         assert!(ctl.restore_unconditional("shutdown"));
@@ -1643,6 +1786,61 @@ mod tests {
         ctl.enter_session_live(&stop);
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oem_return_icon_preserves_call_tbt_speech_and_audio() {
+        let modes = WireModesState {
+            screen_entity: 1,
+            screen_permanent: 1,
+            main_audio_entity: 1,
+            main_audio_permanent: 2,
+            speech_entity: 1,
+            speech_mode: 1,
+            phone_call_entity: 1,
+            turn_by_turn_entity: 1,
+        };
+        let snap = snapshot_from_wire_modes(&modes, true);
+        assert_eq!(snap.screen_owner, Entity::Accessory);
+        assert_eq!(snap.screen_permanent_owner, Entity::Accessory);
+        assert!(!snap.screen_borrowed);
+        assert_eq!(snap.main_audio_owner, Entity::Controller);
+        assert_eq!(snap.main_audio_permanent_owner, Entity::Accessory);
+        assert!(snap.main_audio_borrowed);
+        assert_eq!(snap.phone_call, Some(Entity::Controller));
+        assert_eq!(snap.turn_by_turn, Some(Entity::Controller));
+        assert_eq!(
+            snap.speech,
+            Some(SpeechState {
+                entity: Entity::Controller,
+                mode: SpeechMode::Speaking,
+            })
+        );
+    }
+
+    #[test]
+    fn disconnect_session_suppresses_mdns_autoconnect_until_cleared_by_wifi_creds() {
+        let dir = std::env::temp_dir().join(format!("cprx-p03-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let store = Arc::new(Mutex::new(
+            PairingStore::load_or_init(&dir.join("homekit.json")).unwrap(),
+        ));
+        let st = SharedRuntimeState::new(
+            EnvConfig::from_env(),
+            Arc::new(AtomicBool::new(false)),
+            "02:11:22:33:44:56".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+            "02:11:22:33:44:55".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+            store,
+            ActiveSessionControl::new(),
+        );
+        assert!(!st.is_mdns_autoconnect_suppressed());
+        st.suppress_mdns_autoconnect_for(Duration::from_secs(25));
+        assert!(st.is_mdns_autoconnect_suppressed());
+        st.clear_mdns_autoconnect_suppression();
+        assert!(!st.is_mdns_autoconnect_suppressed());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
