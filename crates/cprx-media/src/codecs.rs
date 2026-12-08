@@ -423,6 +423,7 @@ pub fn downsample_48k_to_mono(
     let ch = usize::from(in_channels.clamp(1, 2));
     let frames = in_48k.len() / ch;
     let factor = match target_rate {
+        8_000 => 6usize,
         16_000 => 3usize,
         24_000 => 2usize,
         _ => 1usize,

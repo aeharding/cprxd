@@ -35,6 +35,15 @@ pub enum KnobMode {
     AppleDial,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcHomeMode {
+    SoftHome,
+    Consumer,
+    Menu,
+    RequestUi,
+    Knob,
+}
+
 #[derive(Clone)]
 pub struct EnvConfig {
     pub primary_input: PrimaryInput,
@@ -70,6 +79,8 @@ pub struct EnvConfig {
     pub max_fps: u8,
     pub hid_mt: bool,
     pub knob_mode: KnobMode,
+    pub ac_home_mode: AcHomeMode,
+    pub soft_home_xy: (u16, u16),
     pub right_hand_drive: bool,
     pub wifi_iap2: bool,
     pub iap2_route_guidance: bool,
@@ -131,6 +142,24 @@ impl EnvConfig {
             Some("apple_dial") => KnobMode::AppleDial,
             _ => KnobMode::Full,
         };
+        let ac_home_mode = match env::var("GL_AC_HOME_MODE").ok().as_deref() {
+            Some("consumer") => AcHomeMode::Consumer,
+            Some("menu") => AcHomeMode::Menu,
+            Some("request_ui") => AcHomeMode::RequestUi,
+            Some("knob") => AcHomeMode::Knob,
+            _ => AcHomeMode::SoftHome,
+        };
+        let right_hand_drive = parse_bool_env("GL_RIGHT_HAND_DRIVE", false);
+        let default_home_xy = if right_hand_drive { (758, 440) } else { (42, 440) };
+        let soft_home_xy = env::var("GL_SOFT_HOME_XY")
+            .ok()
+            .and_then(|s| {
+                let (xs, ys) = s.split_once(',')?;
+                let x = xs.trim().parse::<u16>().ok()?.min(800);
+                let y = ys.trim().parse::<u16>().ok()?.min(480);
+                Some((x, y))
+            })
+            .unwrap_or(default_home_xy);
         let channel = env::var("GL_CHANNEL")
             .ok()
             .and_then(|s| s.parse::<u8>().ok())
@@ -213,7 +242,9 @@ impl EnvConfig {
             max_fps,
             hid_mt: parse_bool_env("GL_HID_MT", true),
             knob_mode,
-            right_hand_drive: parse_bool_env("GL_RIGHT_HAND_DRIVE", false),
+            ac_home_mode,
+            soft_home_xy,
+            right_hand_drive,
             wifi_iap2: parse_bool_env("GL_WIFI_IAP2", true),
             iap2_route_guidance: parse_bool_env("GL_IAP2_ROUTE_GUIDANCE", true),
             iap2_call_state: parse_bool_env("GL_IAP2_CALL_STATE", true),

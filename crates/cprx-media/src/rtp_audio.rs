@@ -205,6 +205,7 @@ where
             let mut pcm_raw: Vec<i16> = Vec::with_capacity(4096);
             let mut pcm_48k: Vec<i16> = Vec::with_capacity(8192);
             let mut last_seq: Option<u16> = None;
+            let mut rx_logged = false;
 
             while !stop_rx.load(Ordering::Relaxed) {
                 let n = match sock.recv(&mut pkt_buf) {
@@ -243,6 +244,17 @@ where
                 last_seq = Some(seq);
 
                 if decoder.decode(payload, &mut pcm_raw).is_ok() && !pcm_raw.is_empty() {
+                    if !rx_logged {
+                        rx_logged = true;
+                        log_rx(&format!(
+                            "CARPLAY_AUDIO_RX_ACTIVE: stream_type={stype} codec={:?} rate={} ch={} samples={} lane={:?}",
+                            spec.codec,
+                            spec.sample_rate,
+                            spec.channels,
+                            pcm_raw.len(),
+                            lane
+                        ));
+                    }
                     resampler.process(&pcm_raw, &mut pcm_48k);
                     mixer_rx.push_pcm(lane, &pcm_48k);
                 }
@@ -450,6 +462,16 @@ fn run_uplink_mic_tx(
                     &mut rtp_wire,
                 );
                 let _ = sock.send_to(&rtp_wire, peer_addr);
+                if first_pkt {
+                    on_log(&format!(
+                        "CARPLAY_MIC_TX_ACTIVE: codec={:?} rate={} spf={} peer={} wire_bytes={}",
+                        spec.codec,
+                        spec.sample_rate,
+                        target_pkt_frames,
+                        peer_addr,
+                        rtp_wire.len()
+                    ));
+                }
                 first_pkt = false;
                 seq = seq.wrapping_add(1);
                 nonce_ctr = nonce_ctr.wrapping_add(1);

@@ -348,9 +348,10 @@ fn touch_tip_bitmask(report: &[u8]) -> Option<u8> {
     match report.len() {
         5 => Some(report[0] & 0x01),
         24 => {
+            // 4-slot Multi-Touch layout: [slot_id, tip_switch, x_lo, x_hi, y_lo, y_hi] * 4
             let mut m = 0u8;
             for i in 0..4 {
-                if (report[i * 6] & 0x01) != 0 {
+                if (report[i * 6 + 1] & 0x01) != 0 {
                     m |= 1 << i;
                 }
             }

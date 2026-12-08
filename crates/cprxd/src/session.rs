@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Session coordinator bridging RTSP, Screen H.264 -> VPU, Wi-Fi iAP2, BlueZ, and Continuity IPC.
 
-use crate::config::{EnvConfig, KnobMode};
+use crate::config::{AcHomeMode, EnvConfig, KnobMode};
 use crate::ipc::{
     CallDirection, CallStatus, CarPlayCallState, CarPlayHidAction, CarPlayManeuverType,
     CarPlayRouteGuidance, CarPlayRouteState, ContinuityClient, ContinuityCommand,
@@ -219,7 +219,13 @@ impl SharedRuntimeState {
                 let Some(tx) = self.session_ctl.event_sender() else {
                     return;
                 };
-                dispatch_continuity_hid(tx, action);
+                dispatch_continuity_hid(
+                    tx,
+                    action,
+                    self.cfg.ac_home_mode,
+                    self.cfg.soft_home_xy,
+                    self.cfg.hid_mt,
+                );
             }
             ContinuityCommand::SetOemIcons { label, icons } => {
                 if let Ok(mut g) = self.oem_label.lock() {
@@ -293,14 +299,65 @@ impl SharedRuntimeState {
     }
 }
 
-fn dispatch_continuity_hid(tx: ReverseEventSender, action: CarPlayHidAction) {
+fn build_touch_tap_report(multitouch: bool, down: bool, x: u16, y: u16) -> Vec<u8> {
+    if multitouch {
+        let mut out = vec![0u8; 24];
+        out[0] = 0; // slot 0
+        out[1] = u8::from(down);
+        out[2..4].copy_from_slice(&x.to_le_bytes());
+        out[4..6].copy_from_slice(&y.to_le_bytes());
+        for i in 1..4 {
+            out[i * 6] = i as u8;
+        }
+        out
+    } else {
+        let mut out = vec![0u8; 5];
+        out[0] = u8::from(down);
+        out[1..3].copy_from_slice(&x.to_le_bytes());
+        out[3..5].copy_from_slice(&y.to_le_bytes());
+        out
+    }
+}
+
+fn dispatch_continuity_hid(
+    tx: ReverseEventSender,
+    action: CarPlayHidAction,
+    ac_home_mode: AcHomeMode,
+    soft_home_xy: (u16, u16),
+    hid_mt: bool,
+) {
     match action {
         CarPlayHidAction::AcHomePulse => {
             // Mandatory >= 100 ms pulse so wireless RTT never squashes short-Home on backboardd
             let _ = thread::Builder::new().name("cprx-hid-pulse".into()).spawn(move || {
-                tx.send_hid_report(HID_AC_HOME_UUID, &[0x01]);
-                thread::sleep(Duration::from_millis(110));
-                tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]);
+                match ac_home_mode {
+                    AcHomeMode::SoftHome => {
+                        // Synthetic 105 ms touch tap on the CarPlay dock Home button (works on iOS 15-26 with HIGHFI_TOUCH+KNOBS!)
+                        let down = build_touch_tap_report(hid_mt, true, soft_home_xy.0, soft_home_xy.1);
+                        let up = build_touch_tap_report(hid_mt, false, soft_home_xy.0, soft_home_xy.1);
+                        tx.send_hid_report(HID_TOUCH_UUID, &down);
+                        thread::sleep(Duration::from_millis(105));
+                        tx.send_hid_report(HID_TOUCH_UUID, &up);
+                    }
+                    AcHomeMode::Consumer => {
+                        tx.send_hid_report(HID_AC_HOME_UUID, &[0x01]);
+                        thread::sleep(Duration::from_millis(110));
+                        tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]);
+                    }
+                    AcHomeMode::Menu => {
+                        tx.send_hid_report(HID_AC_HOME_UUID, &[0x02]);
+                        thread::sleep(Duration::from_millis(110));
+                        tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]);
+                    }
+                    AcHomeMode::RequestUi => {
+                        tx.send_request_ui("");
+                    }
+                    AcHomeMode::Knob => {
+                        tx.send_hid_report(HID_KNOB_UUID, &[0x02, 0, 0, 0]);
+                        thread::sleep(Duration::from_millis(110));
+                        tx.send_hid_report(HID_KNOB_UUID, &[0x00, 0, 0, 0]);
+                    }
+                }
             });
         }
         CarPlayHidAction::AcBack { pressed } => {
@@ -574,7 +631,11 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             mic_tx_sndbuf: self.state.cfg.mic_tx_sndbuf,
         };
         let (port, handle) = spawn_rtp_audio_stream(rtp_cfg, mixer, |msg| {
-            cprx_err!("AUDIO_STREAM: {msg}");
+            if msg.starts_with("CARPLAY_AUDIO_") || msg.starts_with("CARPLAY_MIC_") {
+                cprx_life!("AUDIO_DATA", "{msg}");
+            } else {
+                cprx_err!("AUDIO_STREAM: {msg}");
+            }
         })?;
         cprx_life!(
             "CARPLAY_OPEN_AUDIO",

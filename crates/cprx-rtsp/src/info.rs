@@ -10,8 +10,10 @@ use cprx_hid::descriptors::{
 };
 
 // AudioFormat bit indices (docs/WIRE_SPEC.md §8.2)
+pub const FMT_PCM_8000_MONO: u64 = 1 << 2;
 pub const FMT_PCM_16000_MONO: u64 = 1 << 4;
 pub const FMT_PCM_24000_MONO: u64 = 1 << 6;
+pub const FMT_PCM_32000_MONO: u64 = 1 << 8;
 pub const FMT_PCM_44100_STEREO: u64 = 1 << 11;
 pub const FMT_PCM_48000_STEREO: u64 = 1 << 15;
 pub const FMT_AAC_LC_44100_STEREO: u64 = 1 << 22;
@@ -53,57 +55,103 @@ pub struct AccessoryInfoConfig {
 }
 
 pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
-    let pcm_out =
-        FMT_PCM_48000_STEREO | FMT_PCM_44100_STEREO | FMT_PCM_24000_MONO | FMT_PCM_16000_MONO;
-    let pcm_in = FMT_PCM_24000_MONO | FMT_PCM_16000_MONO;
+    let pcm_stereo = FMT_PCM_48000_STEREO | FMT_PCM_44100_STEREO; // 0x8800
+    let pcm_compat_in = FMT_PCM_8000_MONO | FMT_PCM_16000_MONO | FMT_PCM_24000_MONO; // 0x54
+    let pcm_compat_out = pcm_stereo | pcm_compat_in; // 0x8854
+    let pcm_16_24 = FMT_PCM_16000_MONO | FMT_PCM_24000_MONO; // 0x50
+    let pcm_tel = pcm_16_24 | FMT_PCM_32000_MONO; // 0x150
+
+    let opus_16_24 = if cfg.advertise_opus {
+        FMT_OPUS_16000_MONO | FMT_OPUS_24000_MONO
+    } else {
+        0
+    };
+    let opus_24 = if cfg.advertise_opus {
+        FMT_OPUS_24000_MONO
+    } else {
+        0
+    };
+    let opus_48 = if cfg.advertise_opus {
+        FMT_OPUS_48000_MONO
+    } else {
+        0
+    };
+    let opus_all = opus_16_24 | opus_48;
     let aac_lc = if cfg.advertise_aac_lc {
         FMT_AAC_LC_48000_STEREO | FMT_AAC_LC_44100_STEREO
     } else {
         0
     };
-    let opus_out = if cfg.advertise_opus {
-        FMT_OPUS_48000_MONO | FMT_OPUS_24000_MONO | FMT_OPUS_16000_MONO
-    } else {
-        0
-    };
-    let opus_in = if cfg.advertise_opus {
-        FMT_OPUS_24000_MONO | FMT_OPUS_16000_MONO
-    } else {
-        0
-    };
 
+    // Exact 9-entry per-(type, audioType) audioFormats table:
+    // - At most ONE compressed codec family per entry (prevents iOS "Multiple compression formats")
+    // - Omit "audioInputFormats" completely on output-only entries (never emit 0!)
     let mut audio_formats = vec![
         Plist::dict(vec![
             ("type", Plist::UInt(100)),
-            ("audioOutputFormats", Plist::UInt(pcm_out | aac_lc | opus_out)),
-            ("audioInputFormats", Plist::UInt(pcm_in | opus_in)),
+            ("audioType", Plist::String("compatibility".into())),
+            ("audioInputFormats", Plist::UInt(pcm_compat_in)),
+            ("audioOutputFormats", Plist::UInt(pcm_compat_out)),
         ]),
         Plist::dict(vec![
             ("type", Plist::UInt(101)),
-            ("audioOutputFormats", Plist::UInt(pcm_out | opus_out)),
-            ("audioInputFormats", Plist::UInt(0)),
+            ("audioType", Plist::String("compatibility".into())),
+            ("audioOutputFormats", Plist::UInt(pcm_stereo)),
+        ]),
+        Plist::dict(vec![
+            ("type", Plist::UInt(100)),
+            ("audioType", Plist::String("alert".into())),
+            ("audioOutputFormats", Plist::UInt(pcm_stereo | opus_48)),
+        ]),
+        Plist::dict(vec![
+            ("type", Plist::UInt(100)),
+            ("audioType", Plist::String("default".into())),
+            ("audioInputFormats", Plist::UInt(pcm_16_24 | opus_16_24)),
+            ("audioOutputFormats", Plist::UInt(pcm_16_24 | opus_16_24)),
+        ]),
+        Plist::dict(vec![
+            ("type", Plist::UInt(100)),
+            ("audioType", Plist::String("media".into())),
+            ("audioOutputFormats", Plist::UInt(pcm_stereo)),
+        ]),
+        Plist::dict(vec![
+            ("type", Plist::UInt(100)),
+            ("audioType", Plist::String("telephony".into())),
+            ("audioInputFormats", Plist::UInt(pcm_tel | opus_16_24)),
+            ("audioOutputFormats", Plist::UInt(pcm_tel | opus_16_24)),
+        ]),
+        Plist::dict(vec![
+            ("type", Plist::UInt(100)),
+            ("audioType", Plist::String("speechRecognition".into())),
+            ("audioInputFormats", Plist::UInt(FMT_PCM_24000_MONO | opus_24)),
+            ("audioOutputFormats", Plist::UInt(FMT_PCM_24000_MONO | opus_24)),
+        ]),
+        Plist::dict(vec![
+            ("type", Plist::UInt(101)),
+            ("audioType", Plist::String("default".into())),
+            ("audioOutputFormats", Plist::UInt(pcm_stereo | opus_all)),
         ]),
     ];
 
+    // Exact 9-entry audioLatencies table (omit "inputLatencyMicros" on output-only entries!)
     let mut audio_latencies = vec![
-        latency_entry(100, "default", 0, 50_000),
-        latency_entry(100, "media", 0, 50_000),
-        latency_entry(100, "alert", 0, 50_000),
-        latency_entry(100, "telephony", 25_000, 50_000),
-        latency_entry(100, "speechRecognition", 25_000, 50_000),
-        latency_entry(101, "default", 0, 50_000),
+        latency_entry(100, None, Some(0), 0),
+        latency_entry(100, Some("default"), Some(0), 0),
+        latency_entry(100, Some("media"), None, 0),
+        latency_entry(100, Some("telephony"), Some(0), 0),
+        latency_entry(100, Some("speechRecognition"), Some(0), 0),
+        latency_entry(100, Some("alert"), None, 0),
+        latency_entry(101, None, None, 0),
+        latency_entry(101, Some("default"), None, 0),
     ];
 
     if cfg.advertise_aac_lc {
         audio_formats.push(Plist::dict(vec![
             ("type", Plist::UInt(102)),
-            (
-                "audioOutputFormats",
-                Plist::UInt(FMT_PCM_48000_STEREO | FMT_PCM_44100_STEREO | aac_lc),
-            ),
-            ("audioInputFormats", Plist::UInt(0)),
+            ("audioType", Plist::String("media".into())),
+            ("audioOutputFormats", Plist::UInt(aac_lc)),
         ]));
-        audio_latencies.push(latency_entry(102, "media", 0, 50_000));
+        audio_latencies.push(latency_entry(102, Some("media"), None, 0));
     }
 
     let touch_desc = if cfg.hid_multitouch {
@@ -295,13 +343,21 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
     Plist::dict(top)
 }
 
-fn latency_entry(stream_type: u8, audio_type: &str, in_us: u64, out_us: u64) -> Plist {
-    Plist::dict(vec![
-        ("type", Plist::UInt(u64::from(stream_type))),
-        ("audioType", Plist::String(audio_type.into())),
-        ("inputLatencyMicros", Plist::UInt(in_us)),
-        ("outputLatencyMicros", Plist::UInt(out_us)),
-    ])
+fn latency_entry(
+    stream_type: u8,
+    audio_type: Option<&str>,
+    in_us: Option<u64>,
+    out_us: u64,
+) -> Plist {
+    let mut entries = vec![("type", Plist::UInt(u64::from(stream_type)))];
+    if let Some(at) = audio_type {
+        entries.push(("audioType", Plist::String(at.into())));
+    }
+    if let Some(in_v) = in_us {
+        entries.push(("inputLatencyMicros", Plist::UInt(in_v)));
+    }
+    entries.push(("outputLatencyMicros", Plist::UInt(out_us)));
+    Plist::dict(entries)
 }
 
 #[cfg(test)]
@@ -337,8 +393,18 @@ mod tests {
         let raw = bplist::encode(&pl).expect("encode /info bplist00");
         let dec = bplist::decode(&raw).expect("decode /info bplist00");
         assert_eq!(dec.get("hidDevices").and_then(Plist::as_array).unwrap().len(), 5);
-        assert_eq!(dec.get("audioFormats").and_then(Plist::as_array).unwrap().len(), 3);
-        assert_eq!(dec.get("audioLatencies").and_then(Plist::as_array).unwrap().len(), 7);
+        let fmts = dec.get("audioFormats").and_then(Plist::as_array).unwrap();
+        assert_eq!(fmts.len(), 9);
+        for f in fmts {
+            let out_mask = f.get("audioOutputFormats").and_then(Plist::as_u64).unwrap_or(0);
+            let has_aac = (out_mask & (FMT_AAC_LC_44100_STEREO | FMT_AAC_LC_48000_STEREO)) != 0;
+            let has_opus = (out_mask & (FMT_OPUS_16000_MONO | FMT_OPUS_24000_MONO | FMT_OPUS_48000_MONO)) != 0;
+            assert!(!(has_aac && has_opus), "never mix AAC-LC and Opus in one audioFormat entry");
+            if let Some(in_mask) = f.get("audioInputFormats").and_then(Plist::as_u64) {
+                assert!(in_mask != 0, "omit audioInputFormats on output-only entries");
+            }
+        }
+        assert_eq!(dec.get("audioLatencies").and_then(Plist::as_array).unwrap().len(), 9);
         assert_eq!(dec.get("nightMode").and_then(Plist::as_bool), Some(true));
         let disp = &dec.get("displays").and_then(Plist::as_array).unwrap()[0];
         assert_eq!(disp.get("widthPixels").and_then(Plist::as_u64), Some(800));
