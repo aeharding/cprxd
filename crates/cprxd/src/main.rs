@@ -15,6 +15,7 @@ use cprx_hid::udp_bridge::{DEFAULT_HID_UDP_ADDR, spawn_hid_udp_bridge};
 use cprx_iap2::bt_cache::parse_mac;
 use cprx_media::mixer::AudioMixerHandle;
 use cprx_mfi::MfiProvider;
+use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
 use cprx_rtsp::mdns::MdnsServiceConfig;
 use cprx_rtsp::netinfo::{parse_mac_str, query_iface};
 use cprx_rtsp::server::{ActiveSessionControl, spawn_rtsp_server};
@@ -364,9 +365,18 @@ fn main() -> ExitCode {
     }
     cprx_life!("RTSP_LISTENING", "port={}", cfg.rtsp_port);
 
-    // 3. Start mDNS responder (_airplay._tcp + _carplay-ctrl._tcp browser)
+    // 3. Start mDNS responder (_airplay._tcp + _carplay-ctrl._tcp browser & HTTP invite)
     #[cfg(target_os = "linux")]
     {
+        let inviter = CarPlayCtrlInviter::spawn(
+            iface_info.mac,
+            iface_info.if_index,
+            session_ctl.clone(),
+            Arc::clone(&stop),
+            |msg| {
+                cprx_life!("CARPLAY_CTRL", "{msg}");
+            },
+        );
         let (pi_uuid, pk_hex) = {
             let s = store.lock().unwrap_or_else(|p| p.into_inner());
             (s.device_id().to_string(), s.public_key_hex())
@@ -398,7 +408,7 @@ fn main() -> ExitCode {
                     info.ipv6_link_local
                 );
             },
-            |peer| {
+            move |peer| {
                 cprx_info!(
                     "mDNS discovered _carplay-ctrl peer={} bt_id={:?} port={} addrs={:?}",
                     peer.instance,
@@ -406,6 +416,7 @@ fn main() -> ExitCode {
                     peer.port,
                     peer.addrs
                 );
+                inviter.on_peer(peer);
             },
         );
     }

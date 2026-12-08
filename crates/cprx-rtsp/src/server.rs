@@ -227,6 +227,10 @@ impl ActiveSessionControl {
         Self::default()
     }
 
+    pub fn is_active(&self) -> bool {
+        self.inner.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
     pub fn disconnect_active(&self) {
         if let Ok(mut guard) = self.inner.lock()
             && let Some(active) = guard.take()

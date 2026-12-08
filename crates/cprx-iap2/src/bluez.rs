@@ -199,6 +199,7 @@ pub mod dbus_impl {
         let adapter_mac_bytes = parse_mac(&adapter_mac).unwrap_or([0u8; 6]);
         let active_rfcomm = Arc::new(AtomicBool::new(false));
         let last_connected_mac: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let next_page_at = Arc::new(Mutex::new(Instant::now()));
 
         // Register incoming method call handler for Profile1 and Agent1 BEFORE calling RegisterProfile.
         {
@@ -208,6 +209,7 @@ pub mod dbus_impl {
             let on_status_c = Arc::clone(&on_status);
             let active_rfcomm_c = Arc::clone(&active_rfcomm);
             let last_mac_c = Arc::clone(&last_connected_mac);
+            let next_page_c = Arc::clone(&next_page_at);
             let bt_cache_c = cfg.bt_cache_path.clone();
 
             conn.start_receive(
@@ -282,6 +284,7 @@ pub mod dbus_impl {
                                     let stop_t = Arc::clone(&stop_c);
                                     let on_status_t = Arc::clone(&on_status_c);
                                     let active_flag = Arc::clone(&active_rfcomm_c);
+                                    let npa_t = Arc::clone(&next_page_c);
                                     active_flag.store(true, Ordering::SeqCst);
 
                                     let _ = thread::Builder::new()
@@ -303,6 +306,10 @@ pub mod dbus_impl {
                                                 on_status_t(BtStatusEvent::Error(format!(
                                                     "BT iAP2 session error: {e}"
                                                 )));
+                                                // Back off 5 s after auth/identification errors so we don't thrash BT
+                                                if let Ok(mut g) = npa_t.lock() {
+                                                    *g = Instant::now() + Duration::from_secs(5);
+                                                }
                                             }
                                             active_flag.store(false, Ordering::SeqCst);
                                         });
@@ -391,7 +398,6 @@ pub mod dbus_impl {
         // Main D-Bus dispatch + non-blocking separate-connection active BT pager loop
         let backoff_ms: [u64; 5] = [0, 650, 1300, 2200, 3200];
         let mut backoff_idx: usize = 0;
-        let next_page_at = Arc::new(Mutex::new(Instant::now()));
         let page_in_flight = Arc::new(AtomicBool::new(false));
         let mut prev_wifi_active = false;
 

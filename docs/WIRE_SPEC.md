@@ -340,16 +340,17 @@ Control Session Parameter TLV (repeated until MessageLength):
 | `0x0005` | `HardwareVersion` | C-String | Hardware version string (e.g. `"1.0"`) |
 | `0x0006` | `MessagesSentByAccessory` | Packed `[u16 BE]` | Exhaustive list of iAP2 Msg IDs accessory will send: `[0x5703]` on BT; `[0x5703, 0xFFFB, 0x5200, 0x5203, 0x4154, 0x4156]` on Wi-Fi iAP2 |
 | `0x0007` | `MessagesReceivedFromDevice` | Packed `[u16 BE]` | Exhaustive list of iAP2 Msg IDs accessory accepts: `[0x5702]` on BT; `[0x5702, 0xFFFA, 0xFFFC, 0x5201, 0x5202, 0x4155]` on Wi-Fi iAP2 |
-| `0x0008` | `PowerProvidingCapability` | `u8` | `0x00` (None — wireless transport) |
+| `0x0008` | `PowerProvidingCapability` | `u8` | `0x02` (`Advanced`) |
 | `0x0009` | `MaximumCurrentDrawnFromDevice` | `u16 BE` | `0x0000` |
 | `0x000C` | `CurrentLanguage` | C-String | `"en"` |
 | `0x000D` | `SupportedLanguage` | C-String | `"en"` |
-| `0x0011` | `BluetoothTransportComponent` | Group | Sub-params: `0x0000` ComponentID (`u16 BE`, e.g. `1001`), `0x0001` Name (`"BT_CARPLAY"`), `0x0002` SupportsiAP2Connection (empty flag), `0x0003` BluetoothTransportMediaAccessControlAddress (`[u8; 6]` raw BT adapter MAC) |
-| `0x0016` | `LocationInformationComponent` | Group (Wi-Fi iAP2 only, when enabled) | Sub-params: `0x0000` ComponentID (`4001`), `0x0001` Name (`"LOC_USE"`), `0x0002` GlobalPositioningSystemFixData (`$GPGGA`, empty flag), `0x0003` RecommendedMinimumSpecificGPSTransitData (`$GPRMC`, empty flag), `0x0008` VehicleHeadingData (`$GPHDT`, empty flag) |
-| `0x001B` | `WirelessCarPlayTransportComponent` | Group (CRITICAL for Wireless CarPlay!) | Sub-params: `0x0000` ComponentID (`u16 BE`, e.g. `2001`), `0x0001` Name (`"CarPlay"`), `0x0002` SupportsiAP2Connection (empty flag), `0x0003` SupportsCarPlay (empty flag) |
-| `0x001C` | `RouteGuidanceDisplayComponent` | Group (Wi-Fi iAP2 only, when enabled) | Sub-params: `0x0000` ComponentID (`5001`), `0x0001` Name (`"HUD"`), `0x0002` MaxCurrentRoadNameLength (`u16 BE = 48`), `0x0003` MaxDestinationNameLength (`u16 BE = 48`), `0x0004` MaxAfterManeuverRoadNameLength (`u16 BE = 48`), `0x0005` MaxManeuverDescriptionLength (`u16 BE = 64`), `0x0006` MaxGuidanceManeuverStorageCapacity (`u16 BE = 32`) |
+| `0x0011` | `BluetoothTransportComponent` | Group | Sub-params: `0x0000` ComponentID (`u16 BE`, e.g. `1`), `0x0001` Name (`"IAP2-Bluetooth"`), `0x0002` SupportsiAP2Connection (empty flag), `0x0003` BluetoothTransportMediaAccessControlAddress (`[u8; 6]` raw BT adapter MAC) |
+| `0x0014` | `VehicleInformationComponent` | Group | Sub-params: `0x0000` Identifier (`u16 BE`, e.g. `1`), `0x0001` Name (`"VEH_INFO_USE"`), `0x0002` EngineType (`u8`: `0`=Gasoline), `0x0006` DisplayName (`"Greenlight"`) |
+| `0x0016` | `LocationInformationComponent` | Group (Wi-Fi iAP2 only, when enabled) | Sub-params: `0x0000` ComponentID (`4001`), `0x0001` Name (`"LOC_USE"`), `0x0011` (`17`) `$GPGGA`, `0x0012` (`18`) `$GPRMC`, `0x0017` (`23`) `$GPHDT` (empty flags) |
+| `0x0018` | `WirelessCarPlayTransportComponent` | Group (CRITICAL for Wireless CarPlay!) | Sub-params: `0x0000` ComponentID (`u16 BE`, e.g. `2`), `0x0001` Name (`"IAP2-Wireless"`), `0x0002` SupportsiAP2Connection (empty flag), `0x0004` SupportsCarPlay (empty flag) |
+| `0x001E` | `RouteGuidanceDisplayComponent` | Group (Wi-Fi iAP2 only, when enabled) | Sub-params: `0x0000` ComponentID (`5001`), `0x0001` Name (`"HUD"`), `0x0002` MaxCurrentRoadNameLength (`48`), `0x0003` MaxDestinationNameLength (`48`), `0x0004` MaxAfterManeuverRoadNameLength (`48`), `0x0005` MaxManeuverDescriptionLength (`64`), `0x0006` MaxGuidanceManeuverStorageCapacity (`32`), `0x0007` MaxLaneGuidanceDescriptionLength (`64`), `0x0008` MaxLaneGuidanceStorageCapacity (`16`) |
 
-> **Critical Wireless Bootstrap Rule:** On the initial **Bluetooth RFCOMM** iAP2 session, advertising `WirelessCarPlayTransportComponent` (`0x001B` with sub-param `0x0003` `SupportsCarPlay`) + `0x5702`/`0x5703` in `MessagesReceivedFromDevice`/`MessagesSentByAccessory` is what triggers iOS to immediately send `RequestAccessoryWiFiConfigurationInformation` (`0x5702`) right after `IdentificationAccepted` (`0x1D02`)! Do NOT subscribe to NowPlaying/RouteGuidance/CallState on the temporary Bluetooth bootstrap session — wait for the post-RTSP Wi-Fi iAP2 session (`iAPSendMessage`).
+> **Critical Wireless Bootstrap Rule:** On the initial **Bluetooth RFCOMM** iAP2 session, advertising `WirelessCarPlayTransportComponent` (`0x0018` with sub-param `0x0004` `SupportsCarPlay`) + `0x5702`/`0x5703` in `MessagesReceivedFromDevice`/`MessagesSentByAccessory` is what triggers iOS to immediately send `RequestAccessoryWiFiConfigurationInformation` (`0x5702`) right after `IdentificationAccepted` (`0x1D02`)! Do NOT subscribe to NowPlaying/RouteGuidance/CallState on the temporary Bluetooth bootstrap session — wait for the post-RTSP Wi-Fi iAP2 session (`iAPSendMessage`).
 
 #### 5.3.3 `AccessoryWiFiConfigurationInformation` (`0x5703`) Parameters
 
@@ -417,7 +418,18 @@ When an iPhone joins the head unit's Wi-Fi AP, iOS advertises `_carplay-ctrl._tc
 - `id` = Phone's Bluetooth MAC address (`AA:BB:CC:DD:EE:FF`)
 - `srcvers` = iOS AirPlay source version string
 
-The receiver MAY actively browse `_carplay-ctrl._tcp.local.` on `wlan0` and, upon resolving the phone's IPv6/IPv4 address and port, initiate a TCP connection to the phone's CarPlay Control port to trigger immediate CarPlay session launch (in addition to accepting inbound connections on the receiver's `_airplay._tcp` port `7000`).
+The receiver MUST actively browse `_carplay-ctrl._tcp.local.` on `wlan0` and, upon resolving the phone's IPv6/IPv4 address and SRV port (prioritizing `fe80::` link-local with `sin6_scope_id = if_nametoindex(GL_IFACE)` first), open a TCP connection and send the exact HTTP/1.1 CarPlay Control invite:
+
+```http
+GET /ctrl-int/1/connect HTTP/1.1\r\n
+Host: carplay:<srv_port>\r\n
+AirPlay-Receiver-Device-ID: <mac_u48_decimal>\r\n
+User-Agent: cprxd/0.1\r\n
+Connection: close\r\n
+\r\n
+```
+
+where `<mac_u48_decimal>` is the receiver's `wlan0` MAC address converted to a 48-bit big-endian unsigned decimal integer (e.g. `AA:BB:CC:DD:EE:FF` → `187723572702975`). Upon receiving `200 OK`, iPhone matches `AirPlay-Receiver-Device-ID` to the receiver's `_airplay._tcp` advertisement and connects immediately to RTSP port `7000`. Retry every ~`1.5 s` while idle until the RTSP session connects.
 
 **IPv6 Link-Local (`fe80::`) Handling:**
 - Always attach `sin6_scope_id = if_nametoindex(GL_IFACE)` when connecting or binding IPv6 link-local addresses (`fe80::/10`).

@@ -451,41 +451,56 @@ impl Iap2ControlSession {
             }
         }
 
-        msg.push_u8(0x0008, 0x00); // PowerProvidingCapability = None
-        msg.push_u16(0x0009, 0x0000); // MaxCurrent = 0
+        msg.push_u8(0x0008, 0x02); // PowerProvidingCapability = Advanced
+        msg.push_u16(0x0009, 0x0000); // MaxCurrent = 0 mA
         msg.push_cstr(0x000C, "en");
         msg.push_cstr(0x000D, "en");
 
-        // 0x0011 BluetoothTransportComponent
+        // 0x0011 (17) BluetoothTransportComponent
         let bt_group = vec![
-            (0x0000, 1001u16.to_be_bytes().to_vec()),
-            (0x0001, b"BT_CARPLAY\0".to_vec()),
-            (0x0002, Vec::new()),
+            (0x0000, 1u16.to_be_bytes().to_vec()),
+            (0x0001, b"IAP2-Bluetooth\0".to_vec()),
+            (0x0002, Vec::new()), // TransportSupportsiAP2Connection
             (0x0003, self.cfg.bt_mac.to_vec()),
         ];
         msg.push_group(0x0011, &bt_group);
 
-        // 0x001B WirelessCarPlayTransportComponent (CRITICAL for Wireless CarPlay!)
-        let cp_group = vec![
-            (0x0000, 2001u16.to_be_bytes().to_vec()),
-            (0x0001, b"CarPlay\0".to_vec()),
-            (0x0002, Vec::new()), // SupportsiAP2Connection
-            (0x0003, Vec::new()), // SupportsCarPlay
+        // 0x0014 (20) VehicleInformationComponent
+        let mut display_cstr = self.cfg.name.as_bytes().to_vec();
+        if !display_cstr.ends_with(&[0]) {
+            display_cstr.push(0);
+        }
+        let veh_group = vec![
+            (0x0000, 1u16.to_be_bytes().to_vec()),
+            (0x0001, b"VEH_INFO_USE\0".to_vec()),
+            (0x0002, vec![0x00]), // EngineType = Gasoline
+            (0x0006, display_cstr),
         ];
-        msg.push_group(0x001B, &cp_group);
+        msg.push_group(0x0014, &veh_group);
+
+        // 0x0018 (24) WirelessCarPlayTransportComponent (sub-param 0x0004 = SupportsCarPlay!)
+        let cp_group = vec![
+            (0x0000, 2u16.to_be_bytes().to_vec()),
+            (0x0001, b"IAP2-Wireless\0".to_vec()),
+            (0x0002, Vec::new()), // TransportSupportsiAP2Connection
+            (0x0004, Vec::new()), // TransportSupportsCarPlay
+        ];
+        msg.push_group(0x0018, &cp_group);
 
         if self.cfg.mode == Iap2TransportMode::WifiInSession {
             if self.cfg.enable_location {
+                // 0x0016 (22) LocationInformationComponent (sub-params 17..23!)
                 let loc_group = vec![
                     (0x0000, 4001u16.to_be_bytes().to_vec()),
                     (0x0001, b"LOC_USE\0".to_vec()),
-                    (0x0002, Vec::new()), // $GPGGA
-                    (0x0003, Vec::new()), // $GPRMC
-                    (0x0008, Vec::new()), // $GPHDT
+                    (0x0011, Vec::new()), // $GPGGA (17)
+                    (0x0012, Vec::new()), // $GPRMC (18)
+                    (0x0017, Vec::new()), // $GPHDT (23)
                 ];
                 msg.push_group(0x0016, &loc_group);
             }
             if self.cfg.enable_route_guidance {
+                // 0x001E (30) RouteGuidanceDisplayComponent
                 let rg_group = vec![
                     (0x0000, 5001u16.to_be_bytes().to_vec()),
                     (0x0001, b"HUD\0".to_vec()),
@@ -494,8 +509,10 @@ impl Iap2ControlSession {
                     (0x0004, 48u16.to_be_bytes().to_vec()),
                     (0x0005, 64u16.to_be_bytes().to_vec()),
                     (0x0006, 32u16.to_be_bytes().to_vec()),
+                    (0x0007, 64u16.to_be_bytes().to_vec()),
+                    (0x0008, 16u16.to_be_bytes().to_vec()),
                 ];
-                msg.push_group(0x001C, &rg_group);
+                msg.push_group(0x001E, &rg_group);
             }
         }
 
@@ -567,13 +584,16 @@ mod tests {
         assert_eq!(resp.msg_id, MSG_AUTH_RESPONSE);
         assert_eq!(resp.find(0x0000).unwrap(), &[0xAA; 128]);
 
-        // 3. StartIdentification -> IdentificationInformation with 0x001B WirelessCarPlay
+        // 3. StartIdentification -> IdentificationInformation with 0x0018 WirelessCarPlay + 0x0014 VehicleInfo
         let (out, _) = sess
             .handle_message(&CsmMessage::new(MSG_START_IDENTIFICATION).encode(), &mfi)
             .unwrap();
         let id_msg = CsmMessage::decode(&out[0]).unwrap();
         assert_eq!(id_msg.msg_id, MSG_IDENTIFICATION_INFO);
-        assert!(id_msg.find(0x001B).is_some());
+        assert!(id_msg.find(0x0011).is_some());
+        assert!(id_msg.find(0x0014).is_some());
+        assert!(id_msg.find(0x0018).is_some());
+        assert!(id_msg.find(0x001B).is_none());
         assert!(id_msg.find(0x0016).is_none(), "BT bootstrap must not declare Wi-Fi Location");
 
         // 4. RequestAccessoryWiFiConfigurationInformation -> 0x5703

@@ -3,6 +3,7 @@
 //! channel, and RTCP TimeSync (`docs/WIRE_SPEC.md` §§6–8, §12).
 
 pub mod bplist;
+pub mod carplay_ctrl;
 pub mod events;
 pub mod info;
 pub mod mdns;
