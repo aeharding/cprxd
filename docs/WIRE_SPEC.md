@@ -537,7 +537,7 @@ After `POST /pair-verify` M4 completes, **Control RTSP TCP**, **Reverse Event TC
 
 ### 7.5 Persistent Pairing Key-File Formats (JSON & Drop-In 151-Byte Binary `homekit.bin`, `0600`)
 
-`cprxd` supports BOTH a clean UTF-8 **JSON** key file AND the drop-in **151-byte binary `homekit.bin`** format (specified byte-for-byte in `GREENLIGHT_IPC_ABI.md §7.3`) auto-detected by first byte (`'{'` = JSON, `0x53` = binary `homekit.bin`), ensuring zero-re-pair drop-in compatibility with existing car vaults and bench test rigs. Default JSON schema (`0600`):
+`cprxd` supports BOTH a clean UTF-8 **JSON** key file AND the drop-in **151-byte binary `homekit.bin`** format (specified byte-for-byte in `IPC_V1.md §7.3`) auto-detected by first byte (`'{'` = JSON, `0x53` = binary `homekit.bin`), ensuring zero-re-pair drop-in compatibility with existing car vaults and bench test rigs. Default JSON schema (`0600`):
 
 ```json
 {
@@ -940,7 +940,7 @@ After Pair-Verify, **only `opcode == 0` (`VideoFrame`) payloads are encrypted** 
    - Notify the Video-Frame 60 Hz Touch PLL (`observe_frame(now_mono_us)`) immediately upon frame arrival!
    - Walk length-prefixed AVCC NAL units (`nal_len = read_be_uint(nal_size_len)` followed by `nal_len` bytes) and replace each length prefix with the 4-byte Annex-B start code `00 00 00 01`.
    - Whenever any NAL in the frame is an IDR slice (`(nal_hdr & 0x1F) == 5`), OR on the very first frame after opening/reconnecting the VPU stream socket, **prepend the cached Annex-B `SPS + PPS` bytes** before the frame's NAL units.
-   - Write `[frame_len: u32 LE][Annex-B bytes]` directly to `/run/greenlight/vpu-stream.sock` (see `GREENLIGHT_IPC_ABI.md §2`).
+   - Write `[frame_len: u32 LE][Annex-B bytes]` directly to `--vpu-sock` (see `IPC_V1.md §2`).
 3. **Socket Tuning:**
    - Set `IP_TOS = 0x80` (`IPV6_TCLASS = 0x80`, **WMM `AC_VI`**).
    - Leave `SO_RCVBUF` **unlocked** by default so Linux TCP Dynamic Right-Sizing scales smoothly under 2.4 GHz burstiness (`GL_SCREEN_RCVBUF` overrides only when explicitly set `> 0`).

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Wait-free ARMv7 32-bit seqlock 60 Hz Video-Frame PLL (`docs/GREENLIGHT_IPC_ABI.md` §5.4).
+//! Wait-free ARMv7 32-bit seqlock 60 Hz Video-Frame PLL (`docs/IPC_V1.md` §5).
 //!
 //! Uses strictly `AtomicU32` (ZERO 64-bit atomics / ZERO `libatomic` `__atomic_*_8` imports).
 

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Session coordinator bridging RTSP, Screen H.264 -> VPU, Wi-Fi iAP2, BlueZ, and Continuity IPC.
 
-use crate::config::{AcHomeMode, EnvConfig, KnobMode};
+use crate::config::{AcHomeMode, BtCoexMode, EnvConfig, KnobMode};
 use crate::ipc::{
     CallDirection, CallStatus, CarPlayCallState, CarPlayHidAction, CarPlayManeuverType,
-    CarPlayRouteGuidance, CarPlayRouteState, ContinuityClient, ContinuityCommand,
-    ContinuityEnvelope, ContinuityEvent, ContinuityMessage, DistanceUnits, Entity, HidInputMode,
+    CarPlayRouteGuidance, CarPlayRouteState, ContinuityCommand, ContinuityEnvelope,
+    ContinuityEvent, ContinuityMessage, ControlServer, DistanceUnits, Entity, HidInputMode,
     ModeStateSnapshot, ModeTransferType, NmeaSentenceMask, ResourceConstraint, SpeechMode,
     SpeechState,
 };
@@ -68,29 +68,62 @@ impl ContinuityOutbox {
 
 type InfoCacheEntry = ((bool, String, String, String, usize), Vec<u8>);
 
-#[derive(Default)]
 struct BtCoexInner {
-    path: Option<std::path::PathBuf>,
-    off: bool,
+    mode: BtCoexMode,
+    discovered_path: Option<std::path::PathBuf>,
+    wifi_priority: bool,
     gen_id: u32,
     bt_pairing: bool,
     session_live: bool,
 }
 
-/// Lock-serialized controller for WL12xx Wi-Fi/BT TDM coex (`/sys/.../wl12xx*/bt_coex_state`).
-/// Keeping `(path, off, gen_id, bt_pairing, session_live)` behind one `Mutex` eliminates every
-/// watchdog/session_live/bt_pairing/shutdown TOCTOU race and guarantees `bt_coex_state=1` is
-/// always restored during *Pair Phone*, disconnect, timeout, or daemon exit.
+impl BtCoexInner {
+    /// Applies hardware sysfs write when configured (`Auto` or `Explicit`), or performs a pure
+    /// logical transition when `BtCoexMode::None` (delegating hardware coex to the host supervisor
+    /// via `ContinuityEvent::RadioPriority`).
+    fn apply_sysfs(&mut self, wifi_priority: bool) -> &'static str {
+        let val = if wifi_priority { "0\n" } else { "1\n" };
+        match &self.mode {
+            BtCoexMode::None => "delegated",
+            BtCoexMode::Explicit(p) => {
+                let _ = std::fs::write(p, val);
+                "explicit"
+            }
+            BtCoexMode::Auto => {
+                if self.discovered_path.is_none() {
+                    self.discovered_path = discover_wl12xx_bt_coex_path();
+                }
+                if let Some(ref p) = self.discovered_path {
+                    let _ = std::fs::write(p, val);
+                    "auto_sysfs"
+                } else {
+                    "auto_virtual"
+                }
+            }
+        }
+    }
+}
+
+/// Lock-serialized controller for Wi-Fi/BT TDM coex (`--bt-coex-path=auto|none|<path>`).
+/// Keeping `(mode, discovered_path, wifi_priority, gen_id, bt_pairing, session_live)` behind one
+/// `Mutex` eliminates every watchdog/session_live/bt_pairing/shutdown TOCTOU race and guarantees
+/// `bt_coex_state=1` / `RadioPriority { wifi_priority: false }` is always restored during
+/// *Pair Phone*, disconnect, timeout, or daemon exit.
 pub(crate) struct BtCoexController {
     inner: Mutex<BtCoexInner>,
 }
 
 impl BtCoexController {
-    fn new_auto() -> Self {
+    fn new(mode: BtCoexMode) -> Self {
+        let discovered_path = match mode {
+            BtCoexMode::Auto => discover_wl12xx_bt_coex_path(),
+            BtCoexMode::None | BtCoexMode::Explicit(_) => None,
+        };
         Self {
             inner: Mutex::new(BtCoexInner {
-                path: discover_wl12xx_bt_coex_path(),
-                off: false,
+                mode,
+                discovered_path,
+                wifi_priority: false,
                 gen_id: 0,
                 bt_pairing: false,
                 session_live: false,
@@ -100,15 +133,7 @@ impl BtCoexController {
 
     #[cfg(test)]
     fn with_path(path: std::path::PathBuf) -> Self {
-        Self {
-            inner: Mutex::new(BtCoexInner {
-                path: Some(path),
-                off: false,
-                gen_id: 0,
-                bt_pairing: false,
-                session_live: false,
-            }),
-        }
+        Self::new(BtCoexMode::Explicit(path))
     }
 
     fn current_gen(&self) -> u32 {
@@ -125,36 +150,43 @@ impl BtCoexController {
             .bt_pairing
     }
 
-    /// Updates BlueZ `Adapter1` pairing-window state (`Discoverable` / post-SSP `Pairable` grace):
-    /// - Entering pairing immediately restores `bt_coex_state=1` and cancels any pending handoff.
-    /// - Leaving pairing re-applies `bt_coex_state=0` ONLY if a CarPlay session is still live.
-    fn set_bt_pairing(&self, active: bool, stop: &AtomicBool) {
+    fn is_wifi_priority(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .wifi_priority
+    }
+
+    /// Updates Bluetooth pairing-window state (`SetPairingMode` or BlueZ `Adapter1.Discoverable`):
+    /// - Entering pairing immediately restores balanced coex (`wifi_priority=false`) and cancels
+    ///   any pending handoff.
+    /// - Leaving pairing re-applies `wifi_priority=true` ONLY if a CarPlay session is still live.
+    ///
+    /// Returns `Some(new_wifi_priority)` whenever logical radio priority changed.
+    fn set_bt_pairing(&self, active: bool, stop: &AtomicBool) -> Option<bool> {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         st.bt_pairing = active;
         if active {
             st.gen_id = st.gen_id.wrapping_add(1);
-            if st.off {
-                st.off = false;
-                if let Some(ref p) = st.path {
-                    let _ = std::fs::write(p, "1\n");
-                }
-                cprx_life!("BT_COEX", "state=1 reason=bt_pairing");
-            }
-        } else if st.session_live && !st.off && !stop.load(Ordering::SeqCst) {
-            if st.path.is_none() {
-                st.path = discover_wl12xx_bt_coex_path();
-            }
-            if let Some(ref path) = st.path
-                && std::fs::write(path, "0\n").is_ok()
-            {
+            if st.wifi_priority {
+                st.wifi_priority = false;
+                let mode_tag = st.apply_sysfs(false);
                 cprx_life!(
                     "BT_COEX",
-                    "state=0 reason=bt_pairing_end path={}",
-                    path.display()
+                    "state=1 wifi_priority=false reason=bt_pairing mode={mode_tag}"
                 );
-                st.off = true;
+                return Some(false);
             }
+        } else if st.session_live && !st.wifi_priority && !stop.load(Ordering::SeqCst) {
+            st.wifi_priority = true;
+            let mode_tag = st.apply_sysfs(true);
+            cprx_life!(
+                "BT_COEX",
+                "state=0 wifi_priority=true reason=bt_pairing_end mode={mode_tag}"
+            );
+            return Some(true);
         }
+        None
     }
 
     fn clear_bt_pairing_for_handoff(&self) {
@@ -168,90 +200,77 @@ impl BtCoexController {
         st.gen_id
     }
 
-    /// Sets `bt_coex_state=0` under `expected_gen`. Returns `true` whenever `st.off` is now `true`
-    /// under `expected_gen` (including if it was already `true`), signaling the caller MUST run the
-    /// 8 s connect watchdog so an already-off transition never orphans `bt_coex_state=0`.
+    /// Sets `wifi_priority=true` under `expected_gen`. Returns `(run_watchdog, transitioned)`:
+    /// - `run_watchdog == true` whenever `wifi_priority` is now `true` under `expected_gen`
+    ///   (including if it was already `true`), so an overlapping handoff never orphans the 8 s watchdog.
+    /// - `transitioned == true` ONLY on an actual `false -> true` edge (triggers `RadioPriority`).
     fn set_off_for_handoff(
         &self,
         expected_gen: u32,
         reason: &str,
         stop: &AtomicBool,
         is_active: impl FnOnce() -> bool,
-    ) -> bool {
+    ) -> (bool, bool) {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if stop.load(Ordering::SeqCst) || st.bt_pairing || st.gen_id != expected_gen || is_active()
         {
-            return false;
+            return (false, false);
         }
-        if st.off {
-            return true;
+        if st.wifi_priority {
+            return (true, false);
         }
-        if st.path.is_none() {
-            st.path = discover_wl12xx_bt_coex_path();
-        }
-        let Some(path) = st.path.as_ref() else {
-            return false;
-        };
-        if std::fs::write(path, "0\n").is_ok() {
-            cprx_life!("BT_COEX", "state=0 reason={reason} path={}", path.display());
-            st.off = true;
-            true
-        } else {
-            false
-        }
+        st.wifi_priority = true;
+        let mode_tag = st.apply_sysfs(true);
+        cprx_life!(
+            "BT_COEX",
+            "state=0 wifi_priority=true reason={reason} mode={mode_tag}"
+        );
+        (true, true)
     }
 
-    /// Immediately sets `bt_coex_state=0` ONLY on an actual `1 -> 0` transition (never disturbing an
-    /// active connect watchdog if already `0`, and never while a BT pairing window is open).
+    /// Immediately sets `wifi_priority=true` ONLY on an actual `false -> true` transition (never
+    /// disturbing an active connect watchdog if already `true`, and never while a BT pairing window
+    /// is open). Returns `(watchdog_gen_opt, transitioned_to_true)`.
     fn enter_off_if_needed(
         &self,
         reason: &str,
         stop: &AtomicBool,
         is_active: impl FnOnce() -> bool,
-    ) -> Option<u32> {
+    ) -> (Option<u32>, bool) {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if stop.load(Ordering::SeqCst) || st.bt_pairing || st.off {
-            return None;
+        if stop.load(Ordering::SeqCst) || st.bt_pairing || st.wifi_priority {
+            return (None, false);
         }
-        if st.path.is_none() {
-            st.path = discover_wl12xx_bt_coex_path();
-        }
-        let path = st.path.as_ref()?;
-        if std::fs::write(path, "0\n").is_ok() {
-            cprx_life!("BT_COEX", "state=0 reason={reason} path={}", path.display());
-            st.off = true;
-            st.gen_id = st.gen_id.wrapping_add(1);
-            if is_active() {
-                None
-            } else {
-                Some(st.gen_id)
-            }
-        } else {
-            None
-        }
+        st.wifi_priority = true;
+        st.gen_id = st.gen_id.wrapping_add(1);
+        let mode_tag = st.apply_sysfs(true);
+        cprx_life!(
+            "BT_COEX",
+            "state=0 wifi_priority=true reason={reason} mode={mode_tag}"
+        );
+        let wd_gen = if is_active() { None } else { Some(st.gen_id) };
+        (wd_gen, true)
     }
 
-    /// Atomically supersedes every pending connect watchdog and ensures `bt_coex_state=0` for a
-    /// live CarPlay session (strictly serialized against `restore_if_gen` & `set_bt_pairing`).
-    fn enter_session_live(&self, stop: &AtomicBool) {
+    /// Atomically supersedes every pending connect watchdog and ensures `wifi_priority=true` for a
+    /// live CarPlay session. Returns `true` if logical state transitioned `false -> true`.
+    fn enter_session_live(&self, stop: &AtomicBool) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         st.session_live = true;
         st.gen_id = st.gen_id.wrapping_add(1);
-        if stop.load(Ordering::SeqCst) || st.bt_pairing || st.off {
-            return;
+        if stop.load(Ordering::SeqCst) || st.bt_pairing || st.wifi_priority {
+            return false;
         }
-        if st.path.is_none() {
-            st.path = discover_wl12xx_bt_coex_path();
-        }
-        if let Some(ref path) = st.path
-            && std::fs::write(path, "0\n").is_ok()
-        {
-            cprx_life!("BT_COEX", "state=0 reason=session_live path={}", path.display());
-            st.off = true;
-        }
+        st.wifi_priority = true;
+        let mode_tag = st.apply_sysfs(true);
+        cprx_life!(
+            "BT_COEX",
+            "state=0 wifi_priority=true reason=session_live mode={mode_tag}"
+        );
+        true
     }
 
-    /// Restores `bt_coex_state=1` ONLY if `expected_gen` is still current AND no CarPlay session
+    /// Restores `wifi_priority=false` ONLY if `expected_gen` is still current AND no CarPlay session
     /// is active — checked atomically inside the mutex with zero TOCTOU window.
     fn restore_if_gen(
         &self,
@@ -263,30 +282,32 @@ impl BtCoexController {
         if st.gen_id != expected_gen || is_active() {
             return false;
         }
-        if st.off {
-            st.off = false;
+        if st.wifi_priority {
+            st.wifi_priority = false;
             st.gen_id = st.gen_id.wrapping_add(1);
-            if let Some(ref p) = st.path {
-                let _ = std::fs::write(p, "1\n");
-            }
-            cprx_life!("BT_COEX", "state=1 reason={reason}");
+            let mode_tag = st.apply_sysfs(false);
+            cprx_life!(
+                "BT_COEX",
+                "state=1 wifi_priority=false reason={reason} mode={mode_tag}"
+            );
             true
         } else {
             false
         }
     }
 
-    /// Unconditionally cancels all pending watchdogs and restores `bt_coex_state=1` if disabled.
+    /// Unconditionally cancels all pending watchdogs and restores `wifi_priority=false` if set.
     fn restore_unconditional(&self, reason: &str) -> bool {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         st.session_live = false;
         st.gen_id = st.gen_id.wrapping_add(1);
-        if st.off {
-            st.off = false;
-            if let Some(ref p) = st.path {
-                let _ = std::fs::write(p, "1\n");
-            }
-            cprx_life!("BT_COEX", "state=1 reason={reason}");
+        if st.wifi_priority {
+            st.wifi_priority = false;
+            let mode_tag = st.apply_sysfs(false);
+            cprx_life!(
+                "BT_COEX",
+                "state=1 wifi_priority=false reason={reason} mode={mode_tag}"
+            );
             true
         } else {
             false
@@ -358,9 +379,10 @@ pub struct SharedRuntimeState {
     pub store: Arc<Mutex<PairingStore>>,
     #[cfg(target_os = "linux")]
     pub mdns_ctl: Mutex<Option<cprx_rtsp::mdns::MdnsControl>>,
-    bt_coex: BtCoexController,
+    pub bt_coex: BtCoexController,
     disconnect_cmd_active: AtomicBool,
     auto_connect_suppress_until: Mutex<Option<Instant>>,
+    live_device_name: Mutex<Option<String>>,
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
     pub bt_ctl: Mutex<Option<cprx_iap2::bluez::dbus_impl::BluezControl>>,
 }
@@ -378,6 +400,7 @@ impl SharedRuntimeState {
         session_ctl: ActiveSessionControl,
     ) -> Arc<Self> {
         let oem_label = cfg.oem_icon_label.clone();
+        let coex_mode = cfg.bt_coex_mode.clone();
         Arc::new(Self {
             cfg,
             stop,
@@ -403,9 +426,10 @@ impl SharedRuntimeState {
             store,
             #[cfg(target_os = "linux")]
             mdns_ctl: Mutex::new(None),
-            bt_coex: BtCoexController::new_auto(),
+            bt_coex: BtCoexController::new(coex_mode),
             disconnect_cmd_active: AtomicBool::new(false),
             auto_connect_suppress_until: Mutex::new(None),
+            live_device_name: Mutex::new(None),
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             bt_ctl: Mutex::new(None),
         })
@@ -468,16 +492,62 @@ impl SharedRuntimeState {
         }
     }
 
-    /// Always restores WL12xx `bt_coex_state=1` (if we disabled it) and cancels any pending handoff
-    /// delay or 8 s connect watchdog. Safe to call from any lifecycle exit or shutdown path.
-    pub fn restore_bt_coex(&self, reason: &str) {
-        let _ = self.bt_coex.restore_unconditional(reason);
+    fn emit_radio_priority(&self, wifi_priority: bool) {
+        self.continuity_out
+            .push(ContinuityEvent::RadioPriority { wifi_priority });
     }
 
-    /// Updates BlueZ `Adapter1` pairing-window state (`Discoverable` / post-SSP `Pairable` grace).
-    #[allow(dead_code)]
+    pub fn initial_control_events(&self) -> Vec<ContinuityEvent> {
+        let mut evs = vec![ContinuityEvent::RadioPriority {
+            wifi_priority: self.bt_coex.is_wifi_priority(),
+        }];
+        if self.session_ctl.is_active() {
+            let device_name = self.live_device_name.lock().ok().and_then(|g| g.clone());
+            evs.push(ContinuityEvent::SessionState {
+                connected: true,
+                device_name,
+                wireless: true,
+            });
+        }
+        evs
+    }
+
+    /// Dumps the bounded 64 KiB flight recorder ring + counters to stderr, and when `emit_ipc` is
+    /// true also publishes a bounded `ContinuityEvent::DiagDump` on `control.sock`.
+    pub fn dump_diag(&self, emit_ipc: bool) {
+        let live_trims = self
+            .audio_mixer()
+            .map(|m| m.trim_count().min(u64::from(u32::MAX)) as u32)
+            .unwrap_or(0);
+        log::dump_flight_recorder_to_stderr(live_trims);
+        if emit_ipc {
+            let snap = log::snapshot_diag(live_trims);
+            self.continuity_out.push(ContinuityEvent::DiagDump {
+                uptime_ms: snap.uptime_ms,
+                errors: snap.errors,
+                audio_trims: snap.audio_trims,
+                coex_watchdogs: snap.coex_watchdogs,
+                sessions_connected: snap.sessions_connected,
+                ring_bytes: snap.ring_bytes,
+                truncated: snap.truncated,
+                lines: snap.lines,
+            });
+        }
+    }
+
+    /// Always restores balanced Wi-Fi/BT coex (`wifi_priority=false`) and cancels any pending
+    /// handoff delay or 8 s connect watchdog. Safe to call from any lifecycle exit or shutdown path.
+    pub fn restore_bt_coex(&self, reason: &str) {
+        if self.bt_coex.restore_unconditional(reason) {
+            self.emit_radio_priority(false);
+        }
+    }
+
+    /// Updates Bluetooth pairing-window state (`SetPairingMode` or BlueZ `Adapter1.Discoverable`).
     pub fn set_bt_pairing_window(&self, active: bool) {
-        self.bt_coex.set_bt_pairing(active, &self.stop);
+        if let Some(wifi_priority) = self.bt_coex.set_bt_pairing(active, &self.stop) {
+            self.emit_radio_priority(wifi_priority);
+        }
     }
 
     /// Returns `true` when `_carplay-ctrl` auto-invites and `bt_coex_state=0` must be suppressed
@@ -508,13 +578,17 @@ impl SharedRuntimeState {
         }
     }
 
-    /// Immediately sets `bt_coex_state=0` (if not already off) and arms an 8 s connect watchdog
-    /// that automatically restores `1` if RTSP never reaches `RECORD`.
+    /// Immediately sets `wifi_priority=true` (if not already set), emits `RadioPriority`, and arms
+    /// an 8 s connect watchdog that automatically restores `wifi_priority=false` if RTSP never
+    /// reaches `RECORD`.
     pub fn enter_wifi_coex_off(self: &Arc<Self>, reason: &str) {
-        let Some(my_gen) =
+        let (wd_gen_opt, transitioned) =
             self.bt_coex
-                .enter_off_if_needed(reason, &self.stop, || self.session_ctl.is_active())
-        else {
+                .enter_off_if_needed(reason, &self.stop, || self.session_ctl.is_active());
+        if transitioned {
+            self.emit_radio_priority(true);
+        }
+        let Some(my_gen) = wd_gen_opt else {
             return;
         };
         let st_wd = Arc::clone(self);
@@ -530,30 +604,41 @@ impl SharedRuntimeState {
                         return;
                     }
                 }
-                let _ = st_wd.bt_coex.restore_if_gen(my_gen, "connect_watchdog", || {
+                if st_wd.bt_coex.restore_if_gen(my_gen, "connect_watchdog", || {
                     st_wd.session_ctl.is_active()
-                });
+                }) {
+                    log::inc_coex_watchdog();
+                    st_wd.emit_radio_priority(false);
+                }
             })
             .is_err()
-        {
-            let _ = self.bt_coex.restore_if_gen(my_gen, "watchdog_spawn_failed", || {
+            && self.bt_coex.restore_if_gen(my_gen, "watchdog_spawn_failed", || {
                 self.session_ctl.is_active()
-            });
+            })
+        {
+            self.emit_radio_priority(false);
         }
     }
 
     /// Scheduled right after BT iAP2 `WifiCredentialsSent`:
     /// 1) Immediately pauses BT paging 8 s + boosts mDNS discovery.
     /// 2) After 280 ms (once iOS `carkitd` finishes absorbing `0x5703`), disconnects BT ACL cleanly
-    ///    (preserving `bt-last.txt`) and sets `bt_coex_state=0` BEFORE Wi-Fi join / DHCP / mDNS / RTSP.
-    /// 3) Guards with an 8 s connect watchdog restoring `bt_coex_state=1` if RTSP never opens
-    ///    (including if `bt_coex_state` was already `0` or if thread spawn fails).
+    ///    (preserving `bt-last.txt`) and requests `wifi_priority=true` (`bt_coex_state=0` /
+    ///    `RadioPriority { wifi_priority: true }`) BEFORE Wi-Fi join / DHCP / mDNS / RTSP.
+    /// 3) Guards with an 8 s connect watchdog restoring `wifi_priority=false` if RTSP never opens
+    ///    (including if `wifi_priority` was already `true` or if thread spawn fails).
     #[allow(dead_code)]
     pub fn schedule_post_creds_handoff(self: &Arc<Self>) {
         // Fresh BT iAP2 WifiCredentialsSent clears any prior DisconnectSession / pairing suppression!
         self.clear_mdns_autoconnect_suppression();
         self.disconnect_cmd_active.store(false, Ordering::SeqCst);
         self.bt_coex.clear_bt_pairing_for_handoff();
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Ok(g) = self.bt_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.set_pairing_mode(false);
+        }
         self.pause_bt_paging(Duration::from_secs(8));
         #[cfg(target_os = "linux")]
         self.boost_mdns_discovery();
@@ -578,12 +663,16 @@ impl SharedRuntimeState {
                     return;
                 }
                 st.disconnect_bt_acl_keep_cache();
-                if !st.bt_coex.set_off_for_handoff(
+                let (run_wd, transitioned) = st.bt_coex.set_off_for_handoff(
                     my_gen,
                     "post_wifi_creds",
                     &st.stop,
                     || st.session_ctl.is_active(),
-                ) {
+                );
+                if transitioned {
+                    st.emit_radio_priority(true);
+                }
+                if !run_wd {
                     return;
                 }
                 for _ in 0..40 {
@@ -595,15 +684,19 @@ impl SharedRuntimeState {
                         return;
                     }
                 }
-                let _ = st.bt_coex.restore_if_gen(my_gen, "connect_watchdog", || {
+                if st.bt_coex.restore_if_gen(my_gen, "connect_watchdog", || {
                     st.session_ctl.is_active()
-                });
+                }) {
+                    log::inc_coex_watchdog();
+                    st.emit_radio_priority(false);
+                }
             })
             .is_err()
-        {
-            let _ = self.bt_coex.restore_if_gen(my_gen, "handoff_spawn_failed", || {
+            && self.bt_coex.restore_if_gen(my_gen, "handoff_spawn_failed", || {
                 self.session_ctl.is_active()
-            });
+            })
+        {
+            self.emit_radio_priority(false);
         }
     }
 
@@ -656,6 +749,8 @@ impl SharedRuntimeState {
             pk_bytes,
             night_mode: self.night_mode.load(Ordering::Relaxed),
             right_hand_drive: self.cfg.right_hand_drive,
+            display_width: self.cfg.display_width,
+            display_height: self.cfg.display_height,
             max_fps: self.cfg.max_fps,
             primary_input_device: self.cfg.primary_input as u8,
             hid_multitouch: self.cfg.hid_mt,
@@ -903,6 +998,79 @@ impl SharedRuntimeState {
                 self.session_ctl.disconnect_active();
                 self.restore_bt_coex("disconnect_cmd");
             }
+            ContinuityCommand::SetPairingMode { active } => {
+                cprx_life!("SET_PAIRING_MODE", "active={active}");
+                self.set_bt_pairing_window(active);
+                #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+                if let Ok(g) = self.bt_ctl.lock()
+                    && let Some(ref ctl) = *g
+                {
+                    ctl.set_pairing_mode(active);
+                }
+            }
+            ContinuityCommand::ForgetDevice {
+                bt_mac,
+                controller_id,
+            } => {
+                cprx_life!(
+                    "FORGET_DEVICE",
+                    "bt_mac={bt_mac:?} controller_id={controller_id:?}"
+                );
+                self.suppress_mdns_autoconnect_for(Duration::from_secs(25));
+                if self.session_ctl.is_active() {
+                    self.disconnect_cmd_active.store(true, Ordering::SeqCst);
+                }
+                clear_bt_last(&self.cfg.bt_cache_path);
+                if let Some(ref cid) = controller_id {
+                    let mut removed = false;
+                    if let Ok(mut s) = self.store.lock() {
+                        match s.remove_controller(cid) {
+                            Ok(r) => removed = r,
+                            Err(e) => cprx_err!("ForgetDevice remove_controller failed: {e}"),
+                        }
+                    }
+                    if removed && let Ok(mut c) = self.info_cache.lock() {
+                        *c = None;
+                    }
+                }
+                #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+                if let Ok(g) = self.bt_ctl.lock()
+                    && let Some(ref ctl) = *g
+                {
+                    ctl.request_disconnect_with_hold(bt_mac, true, Duration::from_secs(25));
+                }
+                #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+                let _ = bt_mac;
+                self.session_ctl.disconnect_active();
+                self.restore_bt_coex("forget_device");
+            }
+            ContinuityCommand::ClearPairings => {
+                cprx_life!("CLEAR_PAIRINGS", "reason=ipc_command");
+                self.suppress_mdns_autoconnect_for(Duration::from_secs(25));
+                if self.session_ctl.is_active() {
+                    self.disconnect_cmd_active.store(true, Ordering::SeqCst);
+                }
+                clear_bt_last(&self.cfg.bt_cache_path);
+                if let Ok(mut s) = self.store.lock()
+                    && let Err(e) = s.clear_controllers()
+                {
+                    cprx_err!("ClearPairings clear_controllers failed: {e}");
+                }
+                if let Ok(mut c) = self.info_cache.lock() {
+                    *c = None;
+                }
+                #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+                if let Ok(g) = self.bt_ctl.lock()
+                    && let Some(ref ctl) = *g
+                {
+                    ctl.request_disconnect_with_hold(None, true, Duration::from_secs(25));
+                }
+                self.session_ctl.disconnect_active();
+                self.restore_bt_coex("clear_pairings");
+            }
+            ContinuityCommand::DumpDiag => {
+                self.dump_diag(true);
+            }
         }
     }
 }
@@ -1074,14 +1242,14 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             .map(|g| *g)
             .unwrap_or(wifi_bssid);
         let serial = format!(
-            "GL{:02X}{:02X}{:02X}{:02X}",
+            "CP{:02X}{:02X}{:02X}{:02X}",
             wifi_bssid[2], wifi_bssid[3], wifi_bssid[4], wifi_bssid[5]
         );
         Some(Iap2SessionConfig {
             mode: Iap2TransportMode::WifiInSession,
             name: self.state.cfg.bt_alias.clone(),
-            model: "Greenlight-Gen1".into(),
-            manufacturer: "Greenlight".into(),
+            model: "cprxd-1".into(),
+            manufacturer: "cprxd".into(),
             serial,
             firmware_version: env!("CARGO_PKG_VERSION").to_string(),
             hardware_version: "1.0".into(),
@@ -1132,15 +1300,21 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_session_live(&self, device_name: Option<String>, _event_tx: ReverseEventSender) {
+        log::inc_sessions_connected();
         cprx_life!(
             "SESSION_CONNECTED",
             "device={device_name:?} wireless=true"
         );
+        if let Ok(mut g) = self.state.live_device_name.lock() {
+            *g = device_name.clone();
+        }
         self.state.hid_session_reset.store(true, Ordering::Release);
         self.state
             .disconnect_cmd_active
             .store(false, Ordering::SeqCst);
-        self.state.bt_coex.enter_session_live(&self.state.stop);
+        if self.state.bt_coex.enter_session_live(&self.state.stop) {
+            self.state.emit_radio_priority(true);
+        }
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
             && let Some(ref ctl) = *g
@@ -1189,6 +1363,9 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             "SESSION_DISCONNECTED",
             "reason={reason} audio_trims={trims}"
         );
+        if let Ok(mut g) = self.state.live_device_name.lock() {
+            *g = None;
+        }
         self.state.location_active.store(false, Ordering::SeqCst);
         self.state.pll.reset();
         self.state.hid_session_reset.store(true, Ordering::Release);
@@ -1551,66 +1728,81 @@ fn map_iap2_maneuver(code: u16, exit_number: Option<u8>) -> CarPlayManeuverType 
     }
 }
 
-/// Spawns the Continuity IPC thread (primary Unix stream + localhost UDP fallback).
+/// Spawns the Control NDJSON IPC server thread (`cprxd` binds `/run/cprxd/control.sock` `0660`,
+/// with optional localhost UDP `:49877`/`:49878` ONLY when `--debug-udp` is explicitly enabled).
 pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBool>) {
     let _ = thread::Builder::new()
-        .name("cprx-continuity".into())
+        .name("cprx-control".into())
         .spawn(move || {
-            let udp_rx = UdpSocket::bind(&state.cfg.continuity_cmd_udp).ok();
-            if let Some(ref s) = udp_rx {
-                let _ = s.set_nonblocking(true);
-            }
-            let udp_tx = UdpSocket::bind("127.0.0.1:0").ok();
-            let udp_evt_target: Option<SocketAddr> = state.cfg.continuity_evt_udp.parse().ok();
+            let mut server = match ControlServer::bind(&state.cfg.control_sock) {
+                Ok(s) => {
+                    cprx_life!(
+                        "CONTROL_LISTENING",
+                        "path={} debug_udp={}",
+                        state.cfg.control_sock.display(),
+                        state.cfg.debug_udp
+                    );
+                    Some(s)
+                }
+                Err(e) => {
+                    cprx_err!(
+                        "Control IPC bind failed on {}: {e}",
+                        state.cfg.control_sock.display()
+                    );
+                    None
+                }
+            };
 
-            let mut client: Option<ContinuityClient> = None;
+            let (udp_rx, udp_tx, udp_evt_target) = if state.cfg.debug_udp {
+                let rx = UdpSocket::bind(&state.cfg.continuity_cmd_udp).ok();
+                if let Some(ref s) = rx {
+                    let _ = s.set_nonblocking(true);
+                }
+                let tx = UdpSocket::bind("127.0.0.1:0").ok();
+                let target: Option<SocketAddr> = state.cfg.continuity_evt_udp.parse().ok();
+                cprx_life!(
+                    "CONTROL_DEBUG_UDP_LISTENING",
+                    "cmd={} evt={}",
+                    state.cfg.continuity_cmd_udp,
+                    state.cfg.continuity_evt_udp
+                );
+                (rx, tx, target)
+            } else {
+                (None, None, None)
+            };
+
             let mut udp_buf = [0u8; 8192];
 
             while !stop.load(Ordering::Relaxed) {
-                if client.is_none()
-                    && let Ok(mut c) = ContinuityClient::connect(&state.cfg.continuity_sock)
-                {
-                    let _ = c.set_nonblocking(true);
-                    if c.send_hello(log::mono_ms()).is_ok() {
-                        cprx_info!("Continuity Unix IPC connected");
-                        client = Some(c);
+                if let Some(ref mut srv) = server {
+                    let init_evs = state.initial_control_events();
+                    if srv.accept_pending(log::mono_ms(), &init_evs) > 0 {
+                        cprx_info!("Control Unix IPC client connected (count={})", srv.client_count());
                     }
                 }
 
-                // Flush outbound Continuity events
+                // Flush outbound Control events to all connected Unix clients (+ optional debug UDP)
                 let events = state.continuity_out.drain_all();
                 for ev in events {
-                    if let Some(ref mut c) = client {
-                        if c.send_event(log::mono_ms(), ev.clone()).is_err() {
-                            client = None;
-                        }
-                    } else if let (Some(s), Some(dst)) = (&udp_tx, udp_evt_target)
-                        && let Ok(line) = ContinuityEnvelope::event(log::mono_ms(), ev).to_ndjson_line()
+                    let ts = log::mono_ms();
+                    if let Some(ref mut srv) = server {
+                        srv.broadcast_event(ts, &ev);
+                    }
+                    if let (Some(s), Some(dst)) = (&udp_tx, udp_evt_target)
+                        && let Ok(line) = ContinuityEnvelope::event(ts, ev).to_ndjson_line()
                     {
                         let _ = s.send_to(line.as_bytes(), dst);
                     }
                 }
 
-                // Poll inbound Continuity commands on Unix stream AND always drain localhost UDP 49877
-                // (so bench/HIL injectors work while outbound events stay Unix-only when connected!)
-                if let Some(ref mut c) = client {
-                    loop {
-                        match c.recv_command() {
-                            Ok(Some(cmd)) => state.handle_continuity_command(cmd),
-                            Ok(None) => {
-                                cprx_info!("Continuity Unix IPC EOF; will reconnect");
-                                client = None;
-                                break;
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                            Err(e) => {
-                                cprx_info!("Continuity Unix IPC error ({e}); reconnecting");
-                                client = None;
-                                break;
-                            }
-                        }
+                // Poll inbound Control commands from connected Unix clients
+                if let Some(ref mut srv) = server {
+                    for cmd in srv.poll_commands() {
+                        state.handle_continuity_command(cmd);
                     }
                 }
+
+                // Poll optional opt-in --debug-udp command socket
                 if let Some(ref s) = udp_rx {
                     while let Ok((n, _)) = s.recv_from(&mut udp_buf) {
                         if let Ok(line) = std::str::from_utf8(&udp_buf[..n])
@@ -1622,7 +1814,12 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                     }
                 }
 
-                thread::sleep(Duration::from_millis(if client.is_some() { 15 } else { 250 }));
+                let has_clients = server.as_ref().is_some_and(|s| s.client_count() > 0);
+                thread::sleep(Duration::from_millis(if has_clients || udp_rx.is_some() {
+                    15
+                } else {
+                    100
+                }));
             }
         });
 }
@@ -1717,22 +1914,25 @@ mod tests {
         let ctl = BtCoexController::with_path(coex_path.clone());
 
         // 1) Overlapping enter_off_if_needed + handoff must never drop the watchdog!
-        let g1 = ctl
-            .enter_off_if_needed("mdns_ctrl_found", &stop, || false)
-            .expect("1->0 transition must return watchdog gen");
+        let (g1_opt, t1) = ctl.enter_off_if_needed("mdns_ctrl_found", &stop, || false);
+        let g1 = g1_opt.expect("1->0 transition must return watchdog gen");
+        assert!(t1);
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
 
         // Second enter_off_if_needed while already off must NOT disturb g1
         assert_eq!(
             ctl.enter_off_if_needed("rtsp_accept", &stop, || false),
-            None
+            (None, false)
         );
         assert_eq!(ctl.current_gen(), g1);
 
-        // Overlapping post-creds handoff allocates g2 and STILL returns true so it owns the watchdog
+        // Overlapping post-creds handoff allocates g2 and STILL returns run_wd=true so it owns the watchdog
         let g2 = ctl.allocate_handoff_gen();
         assert_ne!(g1, g2);
-        assert!(ctl.set_off_for_handoff(g2, "post_wifi_creds", &stop, || false));
+        assert_eq!(
+            ctl.set_off_for_handoff(g2, "post_wifi_creds", &stop, || false),
+            (true, false)
+        );
         // Stale g1 watchdog is a no-op; live g2 watchdog restores "1\n"
         assert!(!ctl.restore_if_gen(g1, "stale_wd", || false));
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
@@ -1740,36 +1940,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
 
         // 2) Stale-gen watchdog after enter_session_live (or when is_active=true) is a no-op
-        let g3 = ctl
-            .enter_off_if_needed("rtsp_accept", &stop, || false)
-            .expect("must transition 1->0");
+        let (g3_opt, t3) = ctl.enter_off_if_needed("rtsp_accept", &stop, || false);
+        let g3 = g3_opt.expect("must transition 1->0");
+        assert!(t3);
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
         // Active session check blocks restore even for matching gen
         assert!(!ctl.restore_if_gen(g3, "connect_watchdog", || true));
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
         // enter_session_live supersedes g3 atomically under the mutex
-        ctl.enter_session_live(&stop);
+        assert!(!ctl.enter_session_live(&stop));
         assert!(!ctl.restore_if_gen(g3, "connect_watchdog", || false));
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
 
         // 2b) Live session + Pair Phone (bt_pairing=true) restores "1\n" and blocks set_off;
         //     closing bt_pairing while session is still live automatically re-applies "0\n"!
-        ctl.set_bt_pairing(true, &stop);
+        assert_eq!(ctl.set_bt_pairing(true, &stop), Some(false));
         assert!(ctl.is_bt_pairing());
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
         assert_eq!(
             ctl.enter_off_if_needed("mdns_during_pair", &stop, || false),
-            None
+            (None, false)
         );
         let g_pair = ctl.allocate_handoff_gen();
-        assert!(!ctl.set_off_for_handoff(
-            g_pair,
-            "handoff_during_pair",
-            &stop,
-            || false
-        ));
+        assert_eq!(
+            ctl.set_off_for_handoff(g_pair, "handoff_during_pair", &stop, || false),
+            (false, false)
+        );
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
-        ctl.set_bt_pairing(false, &stop);
+        assert_eq!(ctl.set_bt_pairing(false, &stop), Some(true));
         assert!(!ctl.is_bt_pairing());
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
 
@@ -1779,11 +1977,14 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
         assert_eq!(
             ctl.enter_off_if_needed("late_mdns", &stop, || false),
-            None
+            (None, false)
         );
         let g4 = ctl.allocate_handoff_gen();
-        assert!(!ctl.set_off_for_handoff(g4, "late_handoff", &stop, || false));
-        ctl.enter_session_live(&stop);
+        assert_eq!(
+            ctl.set_off_for_handoff(g4, "late_handoff", &stop, || false),
+            (false, false)
+        );
+        assert!(!ctl.enter_session_live(&stop));
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1841,6 +2042,217 @@ mod tests {
         assert!(st.is_mdns_autoconnect_suppressed());
         st.clear_mdns_autoconnect_suppression();
         assert!(!st.is_mdns_autoconnect_suppressed());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ios_wire_15_18_26_fixture_verifies_duck_db_opus_48k_radio_priority_and_pairing_rpcs() {
+        use cprx_media::codecs::{AudioFormatSpec, DownlinkDecoder, UplinkEncoder};
+        use cprx_media::mixer::{MixerCore, MixerLane, db_to_linear};
+
+        let raw_fixture = include_str!("../../../fixtures/ios_wire_15_18_26.json");
+        let doc: serde_json::Value =
+            serde_json::from_str(raw_fixture).expect("valid ios_wire_15_18_26.json fixture");
+
+        // 1. Verify iOS 15/18/26 duckAudio dB -> linear gain conversion against MixerCore
+        for case in doc["duck_audio_cases"].as_array().unwrap() {
+            let db = case["volume_db"].as_f64().unwrap();
+            let dur_ms = case["duration_ms"].as_f64().unwrap();
+            let min_lin = case["expected_linear_min"].as_f64().unwrap() as f32;
+            let max_lin = case["expected_linear_max"].as_f64().unwrap() as f32;
+
+            let lin = db_to_linear(db);
+            assert!(
+                lin >= min_lin && lin <= max_lin,
+                "db_to_linear({db}) = {lin:.4} not in [{min_lin}, {max_lin}]"
+            );
+
+            let mut mixer = MixerCore::new(false);
+            mixer.on_duck_audio(db, dur_ms, 1_000);
+            // Feed steady 10_000 media tone and advance past ramp duration (250 ms = 12_000 frames)
+            let tone = vec![10_000i16; 480 * 2];
+            let mut out = vec![0i16; 480 * 2];
+            for step in 0..35u64 {
+                mixer.push_pcm(MixerLane::Media, &tone, 1_000 + step * 10);
+                let _ = mixer.mix_period(&mut out, 1_000 + step * 10);
+            }
+            let measured = f32::from(out[out.len() - 2]) / 10_000.0;
+            assert!(
+                measured >= min_lin && measured <= max_lin,
+                "duckAudio {db} dB ({}): measured linear {measured:.4} not in [{min_lin}, {max_lin}]",
+                case["ios_family"]
+            );
+        }
+
+        // 2. Verify iOS 15/18/26 48 kHz omitted-spf (20 ms & 40 ms) and 24 kHz Opus decoding
+        for case in doc["opus_48k_cases"].as_array().unwrap() {
+            let mask = case["audio_format_mask"].as_u64().unwrap();
+            let spf = case["spf_header"].as_u64().unwrap() as u32;
+            let rate = case["sample_rate_hz"].as_u64().unwrap() as u32;
+            let enc_samples = case["encode_frame_samples"].as_u64().unwrap() as usize;
+
+            let spec = AudioFormatSpec::from_airplay_mask(mask).expect("valid Opus mask");
+            assert_eq!(spec.sample_rate, rate);
+            let mut enc = UplinkEncoder::new(spec, enc_samples as u32).unwrap();
+            let mut dec = DownlinkDecoder::new(spec, spf).unwrap();
+
+            let pcm_in: Vec<i16> = (0..enc_samples)
+                .map(|i| (((i * 37) % 200) as i16 - 100) * 80)
+                .collect();
+            let mut opus_pkt = Vec::new();
+            enc.encode(&pcm_in, &mut opus_pkt).unwrap();
+            assert!(!opus_pkt.is_empty());
+
+            let mut decoded_pcm = Vec::new();
+            dec.decode(&opus_pkt, &mut decoded_pcm).unwrap();
+            assert_eq!(
+                decoded_pcm.len(),
+                enc_samples.min(960),
+                "Opus case {} decoded unexpected sample count",
+                case["ios_family"]
+            );
+        }
+
+        // 3. Verify RadioPriority edges under --bt-coex-path=none (ZERO sysfs touches!)
+        let dir = std::env::temp_dir().join(format!("cprx-ios-fix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = EnvConfig::from_env();
+        cfg.bt_coex_mode = BtCoexMode::None;
+        cfg.homekit_path = dir.join("homekit.bin");
+        cfg.bt_cache_path = dir.join("bt-last.txt");
+        cprx_iap2::bt_cache::write_bt_last(&cfg.bt_cache_path, "02:11:22:33:44:55").unwrap();
+
+        let mut store_init = PairingStore::load_or_init(&cfg.homekit_path).unwrap();
+        let pk1 = PairingStore::generate_fresh(dir.join("k1.bin"))
+            .unwrap()
+            .public_key_bytes();
+        let pk2 = PairingStore::generate_fresh(dir.join("k2.bin"))
+            .unwrap()
+            .public_key_bytes();
+        store_init
+            .upsert_controller("11111111-1111-4111-8111-111111111111".into(), pk1)
+            .unwrap();
+        store_init
+            .upsert_controller("22222222-2222-4222-8222-222222222222".into(), pk2)
+            .unwrap();
+        assert_eq!(store_init.paired_count(), 2);
+
+        let store = Arc::new(Mutex::new(store_init));
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = SharedRuntimeState::new(
+            cfg.clone(),
+            Arc::clone(&stop),
+            "02:11:22:33:44:56".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+            "02:11:22:33:44:55".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+            Arc::clone(&store),
+            ActiveSessionControl::new(),
+        );
+
+        let mut last_wd_gen = 0u32;
+        for step in doc["radio_priority_edges"].as_array().unwrap() {
+            let action = step["action"].as_str().unwrap();
+            let expected = step["expected_wifi_priority"].as_bool();
+            match action {
+                "mdns_ctrl_found" => {
+                    let (g, tr) = st
+                        .bt_coex
+                        .enter_off_if_needed("mdns_ctrl_found", &stop, || false);
+                    last_wd_gen = g.unwrap();
+                    if tr {
+                        st.emit_radio_priority(true);
+                    }
+                }
+                "connect_watchdog" => {
+                    if st
+                        .bt_coex
+                        .restore_if_gen(last_wd_gen, "connect_watchdog", || false)
+                    {
+                        log::inc_coex_watchdog();
+                        st.emit_radio_priority(false);
+                    }
+                }
+                "post_wifi_creds" => {
+                    let g = st.bt_coex.allocate_handoff_gen();
+                    let (run_wd, tr) = st.bt_coex.set_off_for_handoff(
+                        g,
+                        "post_wifi_creds",
+                        &stop,
+                        || false,
+                    );
+                    assert!(run_wd);
+                    if tr {
+                        st.emit_radio_priority(true);
+                    }
+                }
+                "session_live" => {
+                    if st.bt_coex.enter_session_live(&stop) {
+                        st.emit_radio_priority(true);
+                    }
+                }
+                "set_pairing_mode_true" => {
+                    st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: true });
+                }
+                "set_pairing_mode_false" => {
+                    st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: false });
+                }
+                "session_ended" => {
+                    st.restore_bt_coex("session_ended");
+                }
+                other => panic!("unexpected radio_priority_edges action {other}"),
+            }
+            let drained = st.continuity_out.drain_all();
+            let got = drained.into_iter().find_map(|ev| match ev {
+                ContinuityEvent::RadioPriority { wifi_priority } => Some(wifi_priority),
+                _ => None,
+            });
+            assert_eq!(
+                got, expected,
+                "RadioPriority mismatch on action '{action}'"
+            );
+        }
+
+        // 4. Verify ForgetDevice removes target controller & bt-last.txt, suppresses mDNS
+        st.handle_continuity_command(ContinuityCommand::ForgetDevice {
+            bt_mac: Some("02:11:22:33:44:55".into()),
+            controller_id: Some("11111111-1111-4111-8111-111111111111".into()),
+        });
+        assert!(st.is_mdns_autoconnect_suppressed());
+        assert!(!cfg.bt_cache_path.exists());
+        assert_eq!(store.lock().unwrap().paired_count(), 1);
+        assert!(
+            store
+                .lock()
+                .unwrap()
+                .find_controller("22222222-2222-4222-8222-222222222222")
+                .is_some()
+        );
+
+        // 5. Verify ClearPairings clears ALL remaining controllers from PairingStore
+        st.handle_continuity_command(ContinuityCommand::ClearPairings);
+        assert_eq!(store.lock().unwrap().paired_count(), 0);
+        let reloaded = PairingStore::load_existing(&cfg.homekit_path).unwrap();
+        assert_eq!(reloaded.paired_count(), 0);
+
+        // 6. Verify DumpDiag emits bounded DiagDump (< 16 KiB) with recorded flight ring entries
+        log::emit_boot_stage("fixture_diag_marker", Some("ok"));
+        st.continuity_out.drain_all();
+        st.handle_continuity_command(ContinuityCommand::DumpDiag);
+        let diag_ev = st
+            .continuity_out
+            .drain_all()
+            .into_iter()
+            .find(|ev| matches!(ev, ContinuityEvent::DiagDump { .. }))
+            .expect("DumpDiag must emit ContinuityEvent::DiagDump");
+        let line = ContinuityEnvelope::event(999, diag_ev.clone())
+            .to_ndjson_line()
+            .expect("DiagDump line must stay <= 16 KiB");
+        assert!(line.len() <= crate::ipc::MAX_IPC_LINE_BYTES);
+        assert!(line.contains("fixture_diag_marker"));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

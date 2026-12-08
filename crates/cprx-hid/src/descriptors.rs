@@ -17,40 +17,59 @@ pub enum KnobProfile {
     AppleSpecDial,
 }
 
-/// 67-byte single finger logical collection repeated 4 times in the 275-byte Multi-Touch descriptor.
-const FINGER_COLLECTION: [u8; 67] = [
-    0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02, // Usage Page (Digitizers), Usage (Finger), Collection (Logical)
-    0x05, 0x0D, 0x09, 0x38, 0x15, 0x00, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, // TransducerIndex (8b)
-    0x09, 0x33, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, // Touch (1b)
-    0x75, 0x07, 0x95, 0x01, 0x81, 0x01, // 7-bit pad
-    0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, 0x20, 0x03, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, // X (0..800, 16b)
-    0x09, 0x31, 0x15, 0x00, 0x26, 0xE0, 0x01, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, // Y (0..480, 16b)
-    0xC0, // End Collection (Logical)
-];
+/// Builds the 67-byte single finger logical collection for an arbitrary display width/height.
+fn finger_collection(width: u16, height: u16) -> [u8; 67] {
+    let w = width.max(1).to_le_bytes();
+    let h = height.max(1).to_le_bytes();
+    [
+        0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02, // Usage Page (Digitizers), Usage (Finger), Collection (Logical)
+        0x05, 0x0D, 0x09, 0x38, 0x15, 0x00, 0x25, 0x7F, 0x75, 0x08, 0x95, 0x01, 0x81, 0x02, // TransducerIndex (8b)
+        0x09, 0x33, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02, // Touch (1b)
+        0x75, 0x07, 0x95, 0x01, 0x81, 0x01, // 7-bit pad
+        0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, w[0], w[1], 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, // X (0..width, 16b)
+        0x09, 0x31, 0x15, 0x00, 0x26, h[0], h[1], 0x75, 0x10, 0x95, 0x01, 0x81, 0x02, // Y (0..height, 16b)
+        0xC0, // End Collection (Logical)
+    ]
+}
 
-/// Builds the 275-byte 4-contact Multi-Touch Screen USB HID 1.11 descriptor (24-byte input report).
-pub fn multitouch_descriptor() -> Vec<u8> {
+/// Builds the 275-byte 4-contact Multi-Touch Screen USB HID 1.11 descriptor (24-byte input report)
+/// scaled to `(width, height)`.
+pub fn multitouch_descriptor_sized(width: u16, height: u16) -> Vec<u8> {
+    let finger = finger_collection(width, height);
     let mut out = Vec::with_capacity(275);
     out.extend_from_slice(&[0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01]);
     for _ in 0..4 {
-        out.extend_from_slice(&FINGER_COLLECTION);
+        out.extend_from_slice(&finger);
     }
     out.push(0xC0);
     out
 }
 
-/// Builds the single-touch fallback USB HID 1.11 descriptor (5-byte input report: `[touch, x_le, y_le]`).
-pub fn single_touch_descriptor() -> Vec<u8> {
+/// Builds the 275-byte 4-contact Multi-Touch Screen USB HID 1.11 descriptor (800x480 default).
+pub fn multitouch_descriptor() -> Vec<u8> {
+    multitouch_descriptor_sized(DISPLAY_WIDTH, DISPLAY_HEIGHT)
+}
+
+/// Builds the single-touch fallback USB HID 1.11 descriptor (5-byte input report: `[touch, x_le, y_le]`)
+/// scaled to `(width, height)`.
+pub fn single_touch_descriptor_sized(width: u16, height: u16) -> Vec<u8> {
+    let w = width.max(1).to_le_bytes();
+    let h = height.max(1).to_le_bytes();
     vec![
         0x05, 0x0D, 0x09, 0x04, 0xA1, 0x01,
         0x05, 0x0D, 0x09, 0x22, 0xA1, 0x02,
         0x09, 0x33, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x01, 0x81, 0x02,
         0x75, 0x07, 0x95, 0x01, 0x81, 0x01,
-        0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, 0x20, 0x03, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
-        0x09, 0x31, 0x15, 0x00, 0x26, 0xE0, 0x01, 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
+        0x05, 0x01, 0x09, 0x30, 0x15, 0x00, 0x26, w[0], w[1], 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
+        0x09, 0x31, 0x15, 0x00, 0x26, h[0], h[1], 0x75, 0x10, 0x95, 0x01, 0x81, 0x02,
         0xC0,
         0xC0,
     ]
+}
+
+/// Builds the single-touch fallback USB HID 1.11 descriptor (800x480 default).
+pub fn single_touch_descriptor() -> Vec<u8> {
+    single_touch_descriptor_sized(DISPLAY_WIDTH, DISPLAY_HEIGHT)
 }
 
 /// 72-byte byte-aligned Rotary Commander Knob descriptor (4-byte input report).
@@ -191,5 +210,14 @@ mod tests {
         assert_eq!(validate_hid_descriptor(&AC_HOME_DESCRIPTOR), Ok(1));
         assert_eq!(validate_hid_descriptor(&MEDIA_DESCRIPTOR), Ok(1));
         assert_eq!(validate_hid_descriptor(&TELEPHONY_DESCRIPTOR), Ok(1));
+
+        let mt_720 = multitouch_descriptor_sized(1280, 720);
+        assert_eq!(mt_720.len(), 275);
+        assert_eq!(validate_hid_descriptor(&mt_720), Ok(24));
+        assert_eq!(&mt_720[6 + 45..6 + 47], &1280u16.to_le_bytes());
+        assert_eq!(&mt_720[6 + 58..6 + 60], &720u16.to_le_bytes());
+
+        let st_720 = single_touch_descriptor_sized(1280, 720);
+        assert_eq!(validate_hid_descriptor(&st_720), Ok(5));
     }
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Atomic persistent HAP identity and paired-controllers store supporting BOTH:
-//! - Drop-in 151-byte binary `homekit.bin` (`docs/GREENLIGHT_IPC_ABI.md` §7.3)
+//! - Drop-in 151-byte binary `homekit.bin` (`docs/IPC_V1.md` §7.3)
 //! - UTF-8 JSON `homekit.json` / `/tmp/cprxd-bench-keys.json` (`docs/WIRE_SPEC.md` §7.5)
 
 use crate::HapError;
@@ -83,10 +83,12 @@ fn default_format_for_path(path: &Path) -> StoreFormat {
 
 impl PairingStore {
     /// Loads bench override (`/tmp/cprxd-bench-keys.json`) ONLY when fail-closed opt-in
-    /// `GREENLIGHT_BENCH_KEYS=1` is set and the file exists; otherwise loads or initializes
-    /// `primary_path` (auto-detecting JSON `'{'` vs binary `0x53` `homekit.bin`).
+    /// `CPRX_BENCH_KEYS=1` (or legacy `GREENLIGHT_BENCH_KEYS=1`) is set and the file exists;
+    /// otherwise loads or initializes `primary_path` (auto-detecting JSON `'{'` vs binary `0x53`).
     pub fn load_with_bench_override(primary_path: &Path) -> Result<Self, HapError> {
-        if std::env::var("GREENLIGHT_BENCH_KEYS").ok().as_deref() == Some("1") {
+        if std::env::var("CPRX_BENCH_KEYS").ok().as_deref() == Some("1")
+            || std::env::var("GREENLIGHT_BENCH_KEYS").ok().as_deref() == Some("1")
+        {
             let bench = Path::new(DEFAULT_BENCH_KEYS_PATH);
             if bench.is_file() {
                 return Self::load_existing(bench);
@@ -199,7 +201,7 @@ impl PairingStore {
         })
     }
 
-    /// Parses exact `102 + 49 * N`-byte binary `homekit.bin` (`docs/GREENLIGHT_IPC_ABI.md` §7.3).
+    /// Parses exact `102 + 49 * N`-byte binary `homekit.bin` (`docs/IPC_V1.md` §7.3).
     fn parse_homekit_bin(path: &Path, raw: &[u8]) -> Result<Self, HapError> {
         if raw.len() < 102 {
             return Err(HapError::InvalidFormat(format!(

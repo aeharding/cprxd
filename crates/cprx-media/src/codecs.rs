@@ -534,7 +534,10 @@ mod tests {
         dec.decode(&pkt20, &mut out).unwrap();
         assert_eq!(out.len(), 960);
 
-        // Even a 40 ms (1920-sample) Opus frame must decode without BufferTooSmall
+        // Even a 40 ms (1920-sample) Opus frame must decode without BufferTooSmall (matches ios_wire_15_18_26.json)
+        let fixture = include_str!("../../../fixtures/ios_wire_15_18_26.json");
+        assert!(fixture.contains("\"ios26_alert_40ms_omitted_spf\""));
+        assert!(fixture.contains("\"encode_frame_samples\": 1920"));
         let mut enc40 = OpusEncoder::new(48_000, 1, Application::Voip).unwrap();
         let pcm40 = vec![1200i16; 1920];
         let mut pkt40 = vec![0u8; 512];

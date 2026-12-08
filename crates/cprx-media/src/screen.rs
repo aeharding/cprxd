@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Zero-alloc ARMv7 NEON Screen H.264 TCP receiver (`docs/WIRE_SPEC.md` §10)
-//! streaming `[u32_le len][Annex-B]` straight to `/run/greenlight/vpu-stream.sock`
-//! (`docs/GREENLIGHT_IPC_ABI.md` §2).
+//! streaming `[u32_le len][Annex-B]` straight to `--vpu-sock` (`docs/IPC_V1.md` §2).
 
 use cprx_hap::aead::{self, TAG_LEN, hap_counter_nonce};
 use cprx_hap::hkdf::derive_data_stream_keys;

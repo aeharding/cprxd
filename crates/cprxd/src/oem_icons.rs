@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Fail-closed OEM return icon PNG loader and IEEE CRC-32 validator
-//! (`docs/GREENLIGHT_IPC_ABI.md` §3.3.6).
+//! (`docs/IPC_V1.md` §3.3).
 
 use std::fs::{self, OpenOptions};
 use std::io::Read;

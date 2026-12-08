@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Fixed-point 50 Hz -> 60 Hz PWL-EMA Multi-Touch Resampler (`docs/GREENLIGHT_IPC_ABI.md` §5).
+//! Fixed-point 50 Hz -> 60 Hz PWL-EMA Multi-Touch Resampler (`docs/IPC_V1.md` §5).
 
 use crate::descriptors::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 
@@ -12,6 +12,8 @@ pub struct TouchResamplerConfig {
     pub latency_us: u64,
     pub max_pred_us: u64,
     pub multitouch: bool,
+    pub display_width: u16,
+    pub display_height: u16,
 }
 
 impl Default for TouchResamplerConfig {
@@ -21,6 +23,8 @@ impl Default for TouchResamplerConfig {
             latency_us: 10_000,
             max_pred_us: 8_000,
             multitouch: true,
+            display_width: DISPLAY_WIDTH,
+            display_height: DISPLAY_HEIGHT,
         }
     }
 }
@@ -83,7 +87,7 @@ impl FingerSlot {
             && now_us.saturating_sub(self.last().t_us) <= 23_000
     }
 
-    fn eval_at(&self, t_eval: u64, max_pred_us: u64) -> (u16, u16) {
+    fn eval_at(&self, t_eval: u64, max_pred_us: u64, max_x: u16, max_y: u16) -> (u16, u16) {
         if self.count == 0 {
             return (self.emit_x, self.emit_y);
         }
@@ -143,8 +147,8 @@ impl FingerSlot {
             }
         }
 
-        let ox = ((xq12 + 2048) >> 12).clamp(0, i64::from(DISPLAY_WIDTH)) as u16;
-        let oy = ((yq12 + 2048) >> 12).clamp(0, i64::from(DISPLAY_HEIGHT)) as u16;
+        let ox = ((xq12 + 2048) >> 12).clamp(0, i64::from(max_x)) as u16;
+        let oy = ((yq12 + 2048) >> 12).clamp(0, i64::from(max_y)) as u16;
         (ox, oy)
     }
 }
@@ -189,8 +193,8 @@ impl TouchResampler {
             if idx >= MAX_SLOTS {
                 continue;
             }
-            let x = c.x.min(DISPLAY_WIDTH);
-            let y = c.y.min(DISPLAY_HEIGHT);
+            let x = c.x.min(self.cfg.display_width);
+            let y = c.y.min(self.cfg.display_height);
             let s = &mut self.slots[idx];
 
             if !self.cfg.enabled {
@@ -283,7 +287,12 @@ impl TouchResampler {
                     let last = s.last();
                     if x == last.x && y == last.y {
                         if now_us.saturating_sub(last.t_us) <= 24_000 && s.moved {
-                            s.eval_at(now_us, self.cfg.max_pred_us)
+                            s.eval_at(
+                                now_us,
+                                self.cfg.max_pred_us,
+                                self.cfg.display_width,
+                                self.cfg.display_height,
+                            )
                         } else {
                             (s.emit_x, s.emit_y)
                         }
@@ -337,7 +346,12 @@ impl TouchResampler {
             if !s.is_streaming(now_us) {
                 continue;
             }
-            let (nx, ny) = s.eval_at(t_eval, self.cfg.max_pred_us);
+            let (nx, ny) = s.eval_at(
+                t_eval,
+                self.cfg.max_pred_us,
+                self.cfg.display_width,
+                self.cfg.display_height,
+            );
             if nx != s.emit_x || ny != s.emit_y {
                 s.emit_x = nx;
                 s.emit_y = ny;

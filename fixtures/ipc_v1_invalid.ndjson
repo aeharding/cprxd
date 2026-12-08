@@ -1,0 +1,11 @@
+{"v":2,"ts_ms":1,"cmd":{"type":"request_keyframe"}}
+{"v":0,"ts_ms":2,"cmd":{"type":"request_keyframe"}}
+{"v":1,"ts_ms":3,"cmd":{"type":"set_nav_gain","gain_db":25.0}}
+{"v":1,"ts_ms":4,"cmd":{"type":"set_nav_gain","gain_db":-30.0}}
+{"v":1,"ts_ms":5,"cmd":{"type":"request_ui","url":"maps:\u0007bell"}}
+{"v":1,"ts_ms":6,"cmd":{"type":"set_oem_icons","label":"Bad","icons":[{"width_px":120,"height_px":120,"prerendered":true,"byte_len":100,"path":"/usr/share/../../../etc/passwd"}]}}
+{"v":1,"ts_ms":7,"cmd":{"type":"disconnect_session","bt_mac":""}}
+{"v":1,"ts_ms":8,"cmd":{"type":"forget_device","bt_mac":"02:00:00:00:00:01\n"}}
+{"v":1,"ts_ms":9,"cmd":{"type":"forget_device","controller_id":""}}
+{"v":1,"ts_ms":10,"cmd":{"type":"unknown_command"}}
+{"v":1,"ts_ms":11,"event":{"type":"radio_priority","wifi_priority":true}}

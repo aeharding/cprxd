@@ -1,23 +1,42 @@
 # cprxd
 
-Clean-room, `GPL-3.0-or-later` Wireless CarPlay Receiver daemon written in pure Rust for embedded ARMv7-A Linux automotive head units (dual-core i.MX6 Cortex-A9 `+neon`, CODA960 H.264 VPU, direct kernel ALSA PCM, BlueZ D-Bus, and hardware Apple MFi 2.0C `/dev/i2c-2 @ 0x10`).
+Clean-room, `GPL-3.0-or-later` Wireless CarPlay Receiver sidecar daemon written in pure Rust for Linux (desktop, Raspberry Pi, and embedded ARMv7-A Cortex-A9 `+neon` head units).
+
+## 5-Line Linux Quickstart
+
+```bash
+cargo build --release -p cprxd --features bluez-dbus
+CPRX_PASS="MyCarPlayPsk1234" ./target/release/cprxd \
+  --run-dir /run/cprxd --vpu-sock /run/cprxd/vpu-stream.sock \
+  --iface wlan0 --ssid "CarPlay-AP" --width 800 --height 480 --alsa-dev hw:0,0
+# Connect any JSON client to /run/cprxd/control.sock, send ASCII touch/knob to /run/cprxd/hid.sock,
+# and read [u32_le len][H.264 Annex-B] frames on --vpu-sock (or send SIGUSR1 to dump the 64 KiB flight recorder).
+```
+
+## 3-Repo Map
+
+| Repository | Role | Boundary |
+|---|---|---|
+| **`cprxd`** *(this repo)* | Standalone, head-unit-agnostic Wireless CarPlay receiver sidecar (HAP, MFi 2.0C, iAP2/BlueZ, mDNS, RTSP, H.264/Audio/HID). | Binds `/run/cprxd/{control,hid}.sock` (`0660`) and writes binary Annex-B frames to `--vpu-sock`. Zero vendor/Mazda protocol coupling. |
+| **`mzd-kit`** | Pure zero-JSON Layer-1 Linux BSP, init/packaging (`mzd-pack`), hardware HAL daemon (`mzdd`), and VPU daemon (`mzd-vpu`) for Mazda3 CMU hardware. | Owns `/run/mzd/*` (`0750`, pure binary ABI), hardware VPU, DRM/LVDS, VIP/CAN, and sole sysfs `bt_coex_state`. Never links JSON or CarPlay code. |
+| **`greenlight`** | Automotive shell & daily-driver UI Guest packaged via `mzd-pack` with `cprxd` composed as an optional sidecar layer (`--vpu-sock /run/mzd/vpu-stream.sock --bt-coex-path=none --bose-split`). | Connects to `/run/cprxd/{control,hid}.sock`, forwards `RadioPriority` to `mzdd`, renders HUD/OEM icons/navigation audio state. |
 
 ## Architecture
 
-- **`cprx-mfi`**: Hardware Apple MFi 2.0C I2C driver (`/dev/i2c-2 @ 0x10`, `GPIO1_IO16` wake pulse, 500 µs turnaround, boot-once DER X.509 certificate cache, mutex-serialized RSA signing).
-- **`cprx-hap`**: HAP TLV8, zero-alloc 2-block-interleaved ARMv7 NEON ChaCha20-Poly1305 AEAD (`AT_HWCAP` guarded), HKDF-SHA-512 session/stream key derivation, Pair-Setup (SRP-6a 3072-bit), Pair-Verify (X25519 + Ed25519), optional MFi-SAP v1 `/auth-setup`, encrypted `<= 1024 B` TCP framing, and atomic `0600` pairing store auto-detecting both drop-in 151-byte binary `homekit.bin` (`0x53`) and UTF-8 JSON.
-- **`cprx-iap2`**: 802.11 Wireless CarPlay Vendor IE (`00:A0:40`), iAP2 Link Layer (`0xFF 0x5A`), Control Session (`0x40 0x40`) auth / identification (`0x0018` WirelessCarPlay, `0x0014` VehicleInfo) / Wi-Fi credential handoff (`0x5703`) / Location (`0xFFFA..0xFFFC`) / RouteGuidance (`0x5200..0x5203`) / CallState (`0x4154..0x4156`), and dual server+client BlueZ D-Bus profile & non-blocking `ConnectProfile` manager.
-- **`cprx-rtsp`**: Clean-room RFC 6762/6763 mDNS responder (`_airplay._tcp` + periodic `_carplay-ctrl._tcp` browser with immediate `fe80::`), active `_carplay-ctrl._tcp` HTTP/1.1 `GET /ctrl-int/1/connect` inviter, zero-bloat `bplist00` codec, dual-stack RTSP/1.0 control server, Apple RTCP TimeSync (`0xD2`/`0xD3`), and stop-and-wait `AC_VO` (`0xC0`) Reverse Event TCP channel with tip-mask-preserving touch coalescing.
-- **`cprx-media`**: Zero-alloc NEON Screen H.264 AVCC→Annex-B pipeline (`/run/greenlight/vpu-stream.sock`, `AC_VI` `0x80`, unlocked TCP DRS), encrypted RTP Audio RX/TX (`100`/`101`/`102` + duplex uplink mic `AC_BE` `0x00`, `32 KiB` `SO_SNDBUF`, `> 160 ms` stale drop), 100% GPL-3.0-compatible codecs (ARMv7 NEON `vrev16.8` L16 BE PCM + MPL-2.0 `symphonia-codec-aac` AAC-LC + BSD-3-Clause pure-Rust `opus-pure` encoder/decoder/PLC — zero `fdk-aac`), real-time 48 kHz stereo mixer, spoken-navigation `AltAudioState` classifier (2.5 s stall / 25 s duck watchdogs + Siri/Call preemption), 20 ms smooth Bose L/R channel split, and zero-dependency direct Linux kernel ALSA PCM ioctl driver (`/dev/snd/pcmC<card>D<dev>{p,c}`).
-- **`cprx-hid`**: Verbatim byte-aligned USB HID 1.11 descriptors (5 devices), fixed-point 50→60 Hz PWL-EMA 4-slot multi-touch resampler + wait-free 32-bit seqlock Video-Frame PLL (zero 64-bit `libatomic`), spin-before-select Commander Knob coalescer, and `127.0.0.1:49876` UDP HID bridge.
-- **`cprxd`**: Main daemon integrating Greenlight OS `v=1` Continuity NDJSON IPC (`/run/greenlight/carplay-continuity.sock` + UDP fallback), validated CRC-32 PNG OEM icons, fail-closed `GREENLIGHT_BENCH_GPS=1`, always-on monotonic `[LIFE]` stderr telemetry, and `BOOT_STAGE` markers.
+- **`cprx-mfi`**: Hardware Apple MFi 2.0C I2C driver (`/dev/i2c-* @ 0x10`, GPIO wake pulse, 500 µs turnaround, boot-once DER X.509 certificate cache, mutex-serialized RSA signing).
+- **`cprx-hap`**: HAP TLV8, zero-alloc 2-block-interleaved ARMv7 NEON ChaCha20-Poly1305 AEAD (`AT_HWCAP` guarded), HKDF-SHA-512 session/stream key derivation, Pair-Setup (SRP-6a 3072-bit), Pair-Verify (X25519 + Ed25519), optional MFi-SAP v1 `/auth-setup`, encrypted `<= 1024 B` TCP framing, and atomic `0600` pairing store auto-detecting both binary `homekit.bin` (`0x53`) and UTF-8 JSON.
+- **`cprx-iap2`**: 802.11 Wireless CarPlay Vendor IE (`00:A0:40`), iAP2 Link Layer (`0xFF 0x5A`), Control Session (`0x40 0x40`) auth / identification / Wi-Fi credential handoff (`0x5703`) / Location (`0xFFFA..0xFFFC`) / RouteGuidance (`0x5200..0x5203`) / CallState (`0x4154..0x4156`), and dual server+client BlueZ D-Bus profile & non-blocking `ConnectProfile` manager.
+- **`cprx-rtsp`**: Clean-room RFC 6762/6763 mDNS responder (`_airplay._tcp` + `_carplay-ctrl._tcp` browser with immediate `fe80::`), active `_carplay-ctrl._tcp` HTTP/1.1 `GET /ctrl-int/1/connect` inviter, zero-bloat `bplist00` codec, dual-stack RTSP/1.0 server (iOS 15/18/26 `txtAirPlay`, `PAUSE`, `FLUSHBUFFERED`, `GET_PARAMETER volume`), Apple RTCP TimeSync (`0xD2`/`0xD3`), and stop-and-wait `AC_VO` (`0xC0`) Reverse Event TCP channel.
+- **`cprx-media`**: Zero-alloc NEON Screen H.264 AVCC→Annex-B pipeline (`--vpu-sock`, `AC_VI` `0x80`, unlocked TCP DRS), encrypted RTP Audio RX/TX (`100`/`101`/`102` + duplex uplink mic `AC_BE` `0x00`), 100% GPL-3.0-compatible codecs (ARMv7 NEON `vrev16.8` L16 BE PCM + MPL-2.0 `symphonia-codec-aac` AAC-LC + BSD-3-Clause pure-Rust `opus-pure`), real-time 48 kHz stereo mixer with dB→linear ducking, spoken-navigation `AltAudioState` classifier, opt-in `--bose-split` 20 ms L/R split, and direct Linux kernel ALSA PCM ioctl driver (`/dev/snd/pcmC<card>D<dev>{p,c}`).
+- **`cprx-hid`**: Configurable-geometry USB HID 1.11 descriptors (5 devices, default `800×480`), fixed-point 50→60 Hz PWL-EMA 4-slot multi-touch resampler + wait-free 32-bit seqlock Video-Frame PLL (zero 64-bit `libatomic`), spin-before-select rotary knob coalescer, and symlink-safe Unix `SOCK_DGRAM` (`/run/cprxd/hid.sock`, `0660`) HID bridge.
+- **`cprxd`**: Main sidecar daemon binding `/run/cprxd/{control,hid}.sock` (`0660`, symlink-safe), emitting `RadioPriority` / `SessionState` / `ModesChanged` / `AltAudioState` / `DiagDump`, handling `SetPairingMode` / `ForgetDevice` / `ClearPairings` / `DumpDiag`, and maintaining a bounded 64 KiB in-memory flight recorder (`SIGUSR1`).
 
 ## Building & Testing
 
 ```bash
-# Run full host unit + end-to-end loopback integration test suite & clippy
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
+# Run full workspace clippy + unit, loopback RTSP E2E, and golden IPC/iOS wire fixture tests
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo test --workspace --locked
 
 # Cross-compile stripped ARMv7 Cortex-A9 + NEON release binary (< 2 MiB, GLIBC <= 2.34, zero libatomic)
 ./scripts/build-armhf.sh ./target-armhf/cprxd
@@ -27,19 +46,28 @@ cargo test --workspace
 
 ```text
 cprxd [OPTIONS]
-  -h, --help            Print usage and exit
-  -V, --version         Print version and runtime NEON status
-  --self-test           Run NEON ChaCha20-Poly1305 + MFi 2.0C self-tests
-  --self-test-neon      Run ChaCha20-Poly1305 vector & throughput self-test
-  --self-test-mfi       Run MFi 2.0C I2C certificate & signing self-test
+  -h, --help                     Print usage and exit
+  -V, --version                  Print version and runtime NEON status
+  --self-test                    Run NEON ChaCha20-Poly1305 + MFi 2.0C self-tests
+  --self-test-neon               Run ChaCha20-Poly1305 vector & throughput self-test
+  --self-test-mfi                Run MFi 2.0C I2C certificate & signing self-test
+  --run-dir <dir>                Runtime socket directory (default /run/cprxd, mode 0750)
+  --control-sock <path>          Unix SOCK_STREAM control socket (default <run-dir>/control.sock)
+  --hid-sock <path>              Unix SOCK_DGRAM HID socket (default <run-dir>/hid.sock)
+  --vpu-sock <path>              H.264 Annex-B video sink socket (e.g. /run/mzd/vpu-stream.sock)
+  --bt-coex-path <auto|none|p>   Wi-Fi/BT coex mode (default auto; 'none' delegates via RadioPriority)
+  --width <px> / --height <px>   Display geometry (default 800x480)
+  --bose-split / --no-bose-split Enable/disable 20 ms Bose L-nav / R-media split (default off)
+  --debug-udp                    Also bind opt-in loopback UDP :49876/:49877 for debug injectors
 ```
 
-Runtime configuration follows the `GL_*` / `GREENLIGHT_*` contract in [docs/GREENLIGHT_IPC_ABI.md](docs/GREENLIGHT_IPC_ABI.md).
+Full CLI flags, `CPRX_*` environment variables (with backward-compatible `GL_*` aliases), NDJSON `v1` schemas, and golden conformance fixtures are specified in [docs/IPC_V1.md](docs/IPC_V1.md).
 
-## Specifications
+## Specifications & Fixtures
 
-- [docs/WIRE_SPEC.md](docs/WIRE_SPEC.md)
-- [docs/GREENLIGHT_IPC_ABI.md](docs/GREENLIGHT_IPC_ABI.md)
+- [docs/IPC_V1.md](docs/IPC_V1.md) — Sidecar IPC v1 & Runtime ABI Specification
+- [docs/WIRE_SPEC.md](docs/WIRE_SPEC.md) — Clean-Room Wireless CarPlay Wire Protocol Specification
+- [fixtures/](fixtures/) — Golden `v1` IPC NDJSON and sanitized iOS 15/18/26 wire test vectors
 
 ## License
 

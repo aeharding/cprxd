@@ -1,0 +1,90 @@
+{
+  "schema_version": 1,
+  "description": "Sanitized synthetic wire conformance vectors covering iOS 15, iOS 18, and iOS 26 CarPlay behaviors",
+  "duck_audio_cases": [
+    {
+      "ios_family": "ios15",
+      "volume_db": -14.0,
+      "duration_ms": 250.0,
+      "expected_linear_min": 0.19,
+      "expected_linear_max": 0.21
+    },
+    {
+      "ios_family": "ios18",
+      "volume_db": -6.0,
+      "duration_ms": 200.0,
+      "expected_linear_min": 0.49,
+      "expected_linear_max": 0.51
+    },
+    {
+      "ios_family": "ios26",
+      "volume_db": -144.0,
+      "duration_ms": 150.0,
+      "expected_linear_min": 0.0,
+      "expected_linear_max": 0.001
+    },
+    {
+      "ios_family": "ios26",
+      "volume_db": 0.0,
+      "duration_ms": 150.0,
+      "expected_linear_min": 0.999,
+      "expected_linear_max": 1.001
+    }
+  ],
+  "opus_48k_cases": [
+    {
+      "ios_family": "ios18_alert_omitted_spf",
+      "audio_format_mask": 1073741824,
+      "spf_header": 0,
+      "sample_rate_hz": 48000,
+      "encode_frame_samples": 960
+    },
+    {
+      "ios_family": "ios26_alert_40ms_omitted_spf",
+      "audio_format_mask": 1073741824,
+      "spf_header": 0,
+      "sample_rate_hz": 48000,
+      "encode_frame_samples": 1920
+    },
+    {
+      "ios_family": "ios15_siri_24k",
+      "audio_format_mask": 536870912,
+      "spf_header": 480,
+      "sample_rate_hz": 24000,
+      "encode_frame_samples": 480
+    }
+  ],
+  "rtsp_ios18_26_cases": {
+    "txt_airplay_qualifier": "txtAirPlay",
+    "required_txt_prefixes": [
+      "deviceid=",
+      "features=0x",
+      "flags=0x",
+      "model=",
+      "pi=",
+      "pk=",
+      "protovers=",
+      "srcvers="
+    ],
+    "auth_gated_methods": [
+      "SETUP",
+      "RECORD",
+      "PAUSE",
+      "FLUSH",
+      "FLUSHBUFFERED",
+      "GET_PARAMETER",
+      "TEARDOWN"
+    ],
+    "get_parameter_volume_req": "volume\r\n",
+    "get_parameter_volume_resp": "volume: 0.000000\r\n"
+  },
+  "radio_priority_edges": [
+    { "action": "mdns_ctrl_found", "expected_wifi_priority": true },
+    { "action": "connect_watchdog", "expected_wifi_priority": false },
+    { "action": "post_wifi_creds", "expected_wifi_priority": true },
+    { "action": "session_live", "expected_wifi_priority": null },
+    { "action": "set_pairing_mode_true", "expected_wifi_priority": false },
+    { "action": "set_pairing_mode_false", "expected_wifi_priority": true },
+    { "action": "session_ended", "expected_wifi_priority": false }
+  ]
+}

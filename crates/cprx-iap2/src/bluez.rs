@@ -246,6 +246,7 @@ pub mod dbus_impl {
         hci: String,
         bt_cache_path: PathBuf,
         wifi_carplay_active: Arc<AtomicBool>,
+        explicit_pairing_mode: Arc<AtomicBool>,
         pause_paging_until: Arc<Mutex<Option<Instant>>>,
         last_connected_mac: Arc<Mutex<Option<String>>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
@@ -255,9 +256,19 @@ pub mod dbus_impl {
     impl BluezControl {
         pub fn set_wifi_carplay_active(&self, active: bool) {
             self.wifi_carplay_active.store(active, Ordering::SeqCst);
-            if active && let Ok(mut h) = self.disconnect_hold.lock() {
-                h.clear();
+            if active {
+                self.explicit_pairing_mode.store(false, Ordering::SeqCst);
+                if let Ok(mut h) = self.disconnect_hold.lock() {
+                    h.clear();
+                }
             }
+        }
+
+        /// Explicitly enters or exits Bluetooth pairing mode (`SetPairingMode` IPC command).
+        /// Suppresses unprompted background paging while active (and toggles `Adapter1.Discoverable`
+        /// if `manage_discoverable == true`).
+        pub fn set_pairing_mode(&self, active: bool) {
+            self.explicit_pairing_mode.store(active, Ordering::SeqCst);
         }
 
         /// Temporarily pauses outbound BT paging (e.g. for 6 s after `WifiCredentialsSent`
@@ -332,6 +343,7 @@ pub mod dbus_impl {
         F: Fn(BtStatusEvent) + Send + Sync + 'static,
     {
         let wifi_carplay_active = Arc::new(AtomicBool::new(false));
+        let explicit_pairing_mode = Arc::new(AtomicBool::new(false));
         let pause_paging_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let last_connected_mac: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let disconnect_hold = Arc::new(Mutex::new(super::DisconnectHoldState::default()));
@@ -341,6 +353,7 @@ pub mod dbus_impl {
             hci: cfg.hci.clone(),
             bt_cache_path: cfg.bt_cache_path.clone(),
             wifi_carplay_active: Arc::clone(&wifi_carplay_active),
+            explicit_pairing_mode: Arc::clone(&explicit_pairing_mode),
             pause_paging_until: Arc::clone(&pause_paging_until),
             last_connected_mac: Arc::clone(&last_connected_mac),
             disconnect_hold: Arc::clone(&disconnect_hold),
@@ -356,6 +369,7 @@ pub mod dbus_impl {
                     mfi,
                     stop,
                     wifi_carplay_active,
+                    explicit_pairing_mode,
                     pause_paging_until,
                     last_connected_mac,
                     disconnect_hold,
@@ -374,6 +388,7 @@ pub mod dbus_impl {
         mfi: Arc<dyn MfiProvider>,
         stop: Arc<AtomicBool>,
         wifi_carplay_active: Arc<AtomicBool>,
+        explicit_pairing_mode: Arc<AtomicBool>,
         pause_paging_until: Arc<Mutex<Option<Instant>>>,
         last_connected_mac: Arc<Mutex<Option<String>>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
@@ -752,11 +767,27 @@ pub mod dbus_impl {
         let mut rr_index: usize = 1;
         let page_in_flight = Arc::new(AtomicBool::new(false));
         let mut prev_wifi_active = false;
+        let mut prev_explicit_pairing = false;
 
         while !stop.load(Ordering::Relaxed) {
             // Keep main D-Bus loop snappy (20 ms) so Profile1.NewConnection & PropertiesChanged
             // fire with minimal latency and zero busy-spin!
             let _ = conn.process(Duration::from_millis(20));
+
+            let pairing_now = explicit_pairing_mode.load(Ordering::Relaxed);
+            if pairing_now != prev_explicit_pairing {
+                prev_explicit_pairing = pairing_now;
+                if cfg.manage_discoverable {
+                    let adapter_proxy =
+                        conn.with_proxy("org.bluez", &adapter_path, Duration::from_secs(1));
+                    let _ = adapter_proxy.set("org.bluez.Adapter1", "Pairable", true);
+                    let _ = adapter_proxy.set(
+                        "org.bluez.Adapter1",
+                        "Discoverable",
+                        pairing_now || !wifi_carplay_active.load(Ordering::Relaxed),
+                    );
+                }
+            }
 
             let wifi_now = wifi_carplay_active.load(Ordering::Relaxed);
             if wifi_now != prev_wifi_active {
@@ -833,11 +864,12 @@ pub mod dbus_impl {
                 .lock()
                 .map(|h| h.is_paging_suppressed(now))
                 .unwrap_or(false);
-            let disc_suppress = !cfg.manage_discoverable
-                && pairing_tracker
-                    .lock()
-                    .map(|t| t.is_discoverable())
-                    .unwrap_or(false);
+            let disc_suppress = explicit_pairing_mode.load(Ordering::Relaxed)
+                || (!cfg.manage_discoverable
+                    && pairing_tracker
+                        .lock()
+                        .map(|t| t.is_discoverable())
+                        .unwrap_or(false));
             // Suppress unprompted background paging while a DisconnectSession hold OR external
             // *Pair Phone* Discoverable window is active; allow event-driven `triggered_now`
             // from a newly paired peer (which already cleared `disconnect_hold` & `pause_paging`).

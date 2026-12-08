@@ -5,8 +5,8 @@ use crate::bplist::Plist;
 use cprx_hid::descriptors::{
     AC_HOME_DESCRIPTOR, DISPLAY_HEIGHT, DISPLAY_MAIN_UUID, DISPLAY_WIDTH, HID_AC_HOME_UUID,
     HID_KNOB_UUID, HID_MEDIA_UUID, HID_TELEPHONY_UUID, HID_TOUCH_UUID, KnobProfile,
-    MEDIA_DESCRIPTOR, TELEPHONY_DESCRIPTOR, knob_descriptor, multitouch_descriptor,
-    single_touch_descriptor,
+    MEDIA_DESCRIPTOR, TELEPHONY_DESCRIPTOR, knob_descriptor, multitouch_descriptor_sized,
+    single_touch_descriptor_sized,
 };
 
 // AudioFormat bit indices (docs/WIRE_SPEC.md §8.2)
@@ -44,6 +44,8 @@ pub struct AccessoryInfoConfig {
     pub pk_bytes: [u8; 32],
     pub night_mode: bool,
     pub right_hand_drive: bool,
+    pub display_width: u16,
+    pub display_height: u16,
     pub max_fps: u8,
     pub primary_input_device: u8,
     pub hid_multitouch: bool,
@@ -154,10 +156,28 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
         audio_latencies.push(latency_entry(102, Some("media"), None, 0));
     }
 
-    let touch_desc = if cfg.hid_multitouch {
-        multitouch_descriptor()
+    let disp_w = if cfg.display_width > 0 {
+        cfg.display_width
     } else {
-        single_touch_descriptor()
+        DISPLAY_WIDTH
+    };
+    let disp_h = if cfg.display_height > 0 {
+        cfg.display_height
+    } else {
+        DISPLAY_HEIGHT
+    };
+    let (phys_w, phys_h) = if (disp_w, disp_h) == (DISPLAY_WIDTH, DISPLAY_HEIGHT) {
+        (156u64, 93u64)
+    } else {
+        let ph = 93u64;
+        let pw = ((u64::from(disp_w) * ph) / u64::from(disp_h.max(1))).clamp(50, 400);
+        (pw, ph)
+    };
+
+    let touch_desc = if cfg.hid_multitouch {
+        multitouch_descriptor_sized(disp_w, disp_h)
+    } else {
+        single_touch_descriptor_sized(disp_w, disp_h)
     };
     let knob_desc = knob_descriptor(cfg.knob_profile);
 
@@ -280,7 +300,7 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
         ("macAddress", Plist::String(cfg.device_id_mac.clone())),
         ("features", Plist::UInt(cfg.features)),
         ("statusFlags", Plist::UInt(u64::from(cfg.status_flags))),
-        ("manufacturer", Plist::String("Greenlight".into())),
+        ("manufacturer", Plist::String("cprxd".into())),
         ("firmwareRevision", Plist::String("1.0".into())),
         ("hardwareRevision", Plist::String("1.0".into())),
         ("model", Plist::String(cfg.model.clone())),
@@ -323,10 +343,10 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
             "displays",
             Plist::Array(vec![Plist::dict(vec![
                 ("uuid", Plist::String(DISPLAY_MAIN_UUID.into())),
-                ("widthPixels", Plist::UInt(u64::from(DISPLAY_WIDTH))),
-                ("heightPixels", Plist::UInt(u64::from(DISPLAY_HEIGHT))),
-                ("widthPhysical", Plist::UInt(156)),
-                ("heightPhysical", Plist::UInt(93)),
+                ("widthPixels", Plist::UInt(u64::from(disp_w))),
+                ("heightPixels", Plist::UInt(u64::from(disp_h))),
+                ("widthPhysical", Plist::UInt(phys_w)),
+                ("heightPhysical", Plist::UInt(phys_h)),
                 ("maxFPS", Plist::UInt(u64::from(cfg.max_fps))),
                 ("features", Plist::UInt(14)), // KNOBS | LOWFI_TOUCH | HIGHFI_TOUCH
                 (
@@ -415,6 +435,8 @@ mod tests {
             pk_bytes: [0xAB; 32],
             night_mode: true,
             right_hand_drive: false,
+            display_width: 800,
+            display_height: 480,
             max_fps: 60,
             primary_input_device: 3,
             hid_multitouch: true,

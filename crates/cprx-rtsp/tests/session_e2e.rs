@@ -61,6 +61,8 @@ impl RtspCallbacks for MockCallbacks {
             pk_bytes: self.pk_bytes,
             night_mode: false,
             right_hand_drive: false,
+            display_width: 800,
+            display_height: 480,
             max_fps: 60,
             primary_input_device: 3,
             hid_multitouch: true,
@@ -260,7 +262,7 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     assert_eq!(r_info.status_code, 200);
     let info_pl = bplist::decode(&r_info.body).unwrap();
     assert_eq!(info_pl.get("model").and_then(Plist::as_str), Some("CarPlay"));
-    assert_eq!(info_pl.get("manufacturer").and_then(Plist::as_str), Some("Greenlight"));
+    assert_eq!(info_pl.get("manufacturer").and_then(Plist::as_str), Some("cprxd"));
     assert_eq!(info_pl.get("keepAliveLowPower").and_then(Plist::as_bool), Some(false));
     assert!(info_pl.get("vv").is_none());
     assert_eq!(
@@ -688,6 +690,243 @@ fn disconnect_active_triggers_full_screen_audio_and_session_teardown() {
     assert!(cb.session_ended.load(Ordering::SeqCst));
     assert_eq!(cb.screen_teardowns.load(Ordering::SeqCst), 1);
     assert_eq!(cb.audio_teardowns.load(Ordering::SeqCst), 3);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn ios_18_26_wire_fixture_txt_airplay_pause_flushbuffered_volume_and_duck_db_e2e() {
+    let fixture = include_str!("../../../fixtures/ios_wire_15_18_26.json");
+    assert!(fixture.contains("\"txtAirPlay\""));
+    assert!(fixture.contains("\"FLUSHBUFFERED\""));
+    assert!(fixture.contains("\"PAUSE\""));
+    assert!(fixture.contains("\"GET_PARAMETER\""));
+
+    let tmp = std::env::temp_dir().join(format!("cprxd-e2e-ios26-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut store = PairingStore::load_or_init(&tmp).unwrap();
+    let ctrl_id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+    let ctrl_sk = SigningKey::from_bytes(&[0x55u8; 32]);
+    store
+        .upsert_controller(ctrl_id.to_string(), ctrl_sk.verifying_key().to_bytes())
+        .unwrap();
+
+    let cb = Arc::new(MockCallbacks {
+        pi_uuid: store.device_id().to_string(),
+        pk_bytes: store.public_key_bytes(),
+        session_live: AtomicBool::new(false),
+        session_ended: AtomicBool::new(false),
+        screen_teardowns: AtomicU32::new(0),
+        audio_teardowns: AtomicU32::new(0),
+        oem_return_taps: AtomicU32::new(0),
+        duck_events: AtomicU32::new(0),
+        unduck_events: AtomicU32::new(0),
+        flush_events: AtomicU32::new(0),
+        last_duck_db: Mutex::new(None),
+        last_unduck_db: Mutex::new(None),
+        last_oem_modes: Mutex::new(None),
+        event_tx: Mutex::new(None),
+        last_modes: Mutex::new(None),
+    });
+
+    let port = free_tcp_port();
+    let stop = Arc::new(AtomicBool::new(false));
+    spawn_rtsp_server(
+        port,
+        0,
+        Arc::new(Mutex::new(store)),
+        None,
+        cb.clone(),
+        ActiveSessionControl::new(),
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    // Unauthenticated iOS 18/26 pre-pair GET /info qualifier=["txtAirPlay"] succeeds (200), while
+    // every session-mutating / media method (SETUP, RECORD, PAUSE, FLUSH, FLUSHBUFFERED,
+    // GET_PARAMETER, TEARDOWN) MUST return 470!
+    {
+        let raw = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let mut raw_conn = RtspConn::new(raw);
+        let txt_req = bplist::encode(&Plist::dict(vec![(
+            "qualifier",
+            Plist::Array(vec![Plist::String("txtAirPlay".into())]),
+        )]))
+        .unwrap();
+        raw_conn
+            .write_all_rtsp(&encode_rtsp_request(
+                "GET",
+                "/info",
+                1,
+                Some("application/x-apple-binary-plist"),
+                &txt_req,
+            ))
+            .unwrap();
+        assert_eq!(raw_conn.read_response().unwrap().unwrap().status_code, 200);
+        for (idx, method) in [
+            "SETUP",
+            "RECORD",
+            "PAUSE",
+            "FLUSH",
+            "FLUSHBUFFERED",
+            "GET_PARAMETER",
+            "TEARDOWN",
+        ]
+        .iter()
+        .enumerate()
+        {
+            raw_conn
+                .write_all_rtsp(&encode_rtsp_request(
+                    method,
+                    "rtsp://127.0.0.1/1",
+                    (idx + 2) as u32,
+                    None,
+                    &[],
+                ))
+                .unwrap();
+            assert_eq!(
+                raw_conn.read_response().unwrap().unwrap().status_code,
+                470,
+                "unauthenticated {method} MUST return 470"
+            );
+        }
+    }
+
+    // Complete HAP Pair-Verify M1..M4 and verify all iOS 18/26 commands succeed with exact payloads
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut conn = RtspConn::new(stream);
+    let a_sec = StaticSecret::from([0x77u8; 32]);
+    let a_pub = PublicKey::from(&a_sec).to_bytes();
+    let m1 = tlv8::encode(&[(tlv8::TAG_STATE, &[1]), (tlv8::TAG_PUBLIC_KEY, &a_pub)]);
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/pair-verify",
+        1,
+        Some("application/octet-stream"),
+        &m1,
+    ))
+    .unwrap();
+    let m2_items = tlv8::decode(&conn.read_response().unwrap().unwrap().body).unwrap();
+    let b_pub: [u8; 32] = tlv8::find(&m2_items, tlv8::TAG_PUBLIC_KEY)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let shared = *a_sec.diffie_hellman(&PublicKey::from(b_pub)).as_bytes();
+    let sess_key = hkdf_sha512_32(
+        &shared,
+        b"Pair-Verify-Encrypt-Salt",
+        b"Pair-Verify-Encrypt-Info",
+    );
+    let mut ctrl_info = Vec::new();
+    ctrl_info.extend_from_slice(&a_pub);
+    ctrl_info.extend_from_slice(ctrl_id.as_bytes());
+    ctrl_info.extend_from_slice(&b_pub);
+    let sig = ctrl_sk.sign(&ctrl_info).to_bytes();
+    let sub_m3 = tlv8::encode(&[
+        (tlv8::TAG_IDENTIFIER, ctrl_id.as_bytes()),
+        (tlv8::TAG_SIGNATURE, &sig),
+    ]);
+    let enc_m3 = aead::seal_vec(&sess_key, &hap_label_nonce(b"PV-Msg03"), &[], &sub_m3);
+    let m3 = tlv8::encode(&[
+        (tlv8::TAG_STATE, &[3]),
+        (tlv8::TAG_ENCRYPTED_DATA, &enc_m3),
+    ]);
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/pair-verify",
+        2,
+        Some("application/octet-stream"),
+        &m3,
+    ))
+    .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+    conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_control_keys(&shared))));
+
+    // Verify all required DNS-SD TXT prefixes on POST /info qualifier=["txtAirPlay"]
+    let txt_req = bplist::encode(&Plist::dict(vec![(
+        "qualifier",
+        Plist::Array(vec![Plist::String("txtAirPlay".into())]),
+    )]))
+    .unwrap();
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/info",
+        3,
+        Some("application/x-apple-binary-plist"),
+        &txt_req,
+    ))
+    .unwrap();
+    let r_txt = conn.read_response().unwrap().unwrap();
+    assert_eq!(r_txt.status_code, 200);
+    let txt_pl = bplist::decode(&r_txt.body).unwrap();
+    let txt_str = String::from_utf8_lossy(txt_pl.get("txtAirPlay").and_then(Plist::as_data).unwrap());
+    for key in [
+        "deviceid=",
+        "features=0x",
+        "flags=0x",
+        "model=",
+        "pi=",
+        "pk=",
+        "protovers=",
+        "srcvers=",
+    ] {
+        assert!(txt_str.contains(key), "txtAirPlay missing {key}");
+    }
+
+    // Verify all 4 duckAudio dB levels from fixture (-14, -6, -144, 0)
+    for (idx, db) in [-14.0f64, -6.0, -144.0, 0.0].iter().enumerate() {
+        let duck_body = bplist::encode(&Plist::dict(vec![
+            ("type", Plist::String("duckAudio".into())),
+            (
+                "params",
+                Plist::dict(vec![
+                    ("volume", Plist::Real(*db)),
+                    ("durationMs", Plist::Real(200.0)),
+                ]),
+            ),
+        ]))
+        .unwrap();
+        conn.write_all_rtsp(&encode_rtsp_request(
+            "POST",
+            "/command",
+            (10 + idx) as u32,
+            Some("application/x-apple-binary-plist"),
+            &duck_body,
+        ))
+        .unwrap();
+        assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+        assert_eq!(*cb.last_duck_db.lock().unwrap(), Some(*db));
+    }
+
+    conn.write_all_rtsp(&encode_rtsp_request("PAUSE", "rtsp://127.0.0.1/1", 20, None, &[]))
+        .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "FLUSHBUFFERED",
+        "rtsp://127.0.0.1/1",
+        21,
+        None,
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+    assert_eq!(cb.flush_events.load(Ordering::SeqCst), 1);
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "GET_PARAMETER",
+        "rtsp://127.0.0.1/1",
+        22,
+        Some("text/parameters"),
+        b"volume\r\n",
+    ))
+    .unwrap();
+    let vol_resp = conn.read_response().unwrap().unwrap();
+    assert_eq!(vol_resp.status_code, 200);
+    assert_eq!(vol_resp.body, b"volume: 0.000000\r\n");
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_file(&tmp);

@@ -1,13 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Complete runtime environment configuration (`docs/GREENLIGHT_IPC_ABI.md` §7).
+//! Complete CLI and environment runtime configuration (`docs/IPC_V1.md` §7).
 //!
-//! Redacts `gl_pass` in `Debug` and fails closed on `GREENLIGHT_BENCH_GPS` (only exact `"1"`
-//! enables bench mock GNSS).
+//! Priority order (highest first):
+//! 1. CLI flags (`--run-dir`, `--control-sock`, `--hid-sock`, `--vpu-sock`, `--bt-coex-path`,
+//!    `--width`, `--height`, `--bose-split`, `--debug-udp`, ...)
+//! 2. `CPRX_*` environment variables
+//! 3. Backward-compatible `GL_*` / `GREENLIGHT_*` environment variables
+//! 4. Head-unit-agnostic Linux defaults (`/run/cprxd/{control,hid}.sock`, `800x480`)
+//!
+//! Redacts Wi-Fi passphrase in `Debug` and fails closed on `CPRX_BENCH_GPS` / `GREENLIGHT_BENCH_GPS`
+//! (only exact `"1"` enables bench mock GNSS).
 
 use std::env;
 use std::fmt;
 use std::path::PathBuf;
 use zeroize::{Zeroize, ZeroizeOnDrop};
+
+pub const DEFAULT_RUN_DIR: &str = "/run/cprxd";
+pub const DEFAULT_WIDTH: u16 = 800;
+pub const DEFAULT_HEIGHT: u16 = 480;
+pub const MIN_WIDTH: u16 = 320;
+pub const MAX_WIDTH: u16 = 3840;
+pub const MIN_HEIGHT: u16 = 240;
+pub const MAX_HEIGHT: u16 = 2160;
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SecretString(String);
@@ -44,8 +59,46 @@ pub enum AcHomeMode {
     Knob,
 }
 
+/// Strategy for Wi-Fi/BT TDM coexistence control (`--bt-coex-path=auto|none|<path>`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtCoexMode {
+    /// Auto-discover `/sys/.../wl12xx*/bt_coex_state` and also emit `RadioPriority` on `control.sock`.
+    Auto,
+    /// Never touch sysfs directly; delegate hardware coex to the host supervisor via `RadioPriority`.
+    None,
+    /// Write directly to an explicit sysfs path and also emit `RadioPriority`.
+    Explicit(PathBuf),
+}
+
+impl BtCoexMode {
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+            Self::Auto
+        } else if trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("off")
+            || trimmed.eq_ignore_ascii_case("disabled")
+        {
+            Self::None
+        } else {
+            Self::Explicit(PathBuf::from(trimmed))
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct EnvConfig {
+    pub run_dir: PathBuf,
+    pub control_sock: PathBuf,
+    pub hid_sock: PathBuf,
+    pub debug_udp: bool,
+    pub hid_udp_addr: String,
+    pub continuity_cmd_udp: String,
+    pub continuity_evt_udp: String,
+    pub vpu_stream_sock: PathBuf,
+    pub bt_coex_mode: BtCoexMode,
+    pub display_width: u16,
+    pub display_height: u16,
     pub primary_input: PrimaryInput,
     pub iface: String,
     pub ssid: String,
@@ -53,10 +106,6 @@ pub struct EnvConfig {
     pub decoder: PathBuf,
     pub oem_icon_dir: PathBuf,
     pub oem_icon_label: String,
-    pub continuity_sock: PathBuf,
-    pub continuity_cmd_udp: String,
-    pub continuity_evt_udp: String,
-    pub vpu_stream_sock: PathBuf,
     pub homekit_path: PathBuf,
     pub bt_cache_path: PathBuf,
     pub hci: String,
@@ -97,14 +146,20 @@ pub struct EnvConfig {
 impl fmt::Debug for EnvConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("EnvConfig")
+            .field("run_dir", &self.run_dir)
+            .field("control_sock", &self.control_sock)
+            .field("hid_sock", &self.hid_sock)
+            .field("debug_udp", &self.debug_udp)
+            .field("vpu_stream_sock", &self.vpu_stream_sock)
+            .field("bt_coex_mode", &self.bt_coex_mode)
+            .field("display_width", &self.display_width)
+            .field("display_height", &self.display_height)
             .field("primary_input", &self.primary_input)
             .field("iface", &self.iface)
             .field("ssid", &self.ssid)
             .field("pass", &"[REDACTED]")
             .field("decoder", &self.decoder)
             .field("oem_icon_dir", &self.oem_icon_dir)
-            .field("continuity_sock", &self.continuity_sock)
-            .field("vpu_stream_sock", &self.vpu_stream_sock)
             .field("homekit_path", &self.homekit_path)
             .field("bt_cache_path", &self.bt_cache_path)
             .field("bt_alias", &self.bt_alias)
@@ -122,12 +177,25 @@ impl fmt::Debug for EnvConfig {
     }
 }
 
-fn parse_bool_env(name: &str, default: bool) -> bool {
-    match env::var(name).ok().as_deref() {
-        Some("1") | Some("true") | Some("TRUE") | Some("yes") | Some("on") => true,
-        Some("0") | Some("false") | Some("FALSE") | Some("no") | Some("off") => false,
+fn env_var_pair(primary: &str, legacy: &str) -> Option<String> {
+    env::var(primary)
+        .ok()
+        .filter(|s| !s.is_empty())
+        .or_else(|| env::var(legacy).ok().filter(|s| !s.is_empty()))
+}
+
+fn parse_bool_str(val: &str, default: bool) -> bool {
+    match val {
+        "1" | "true" | "TRUE" | "yes" | "on" => true,
+        "0" | "false" | "FALSE" | "no" | "off" => false,
         _ => default,
     }
+}
+
+fn parse_bool_env_pair(primary: &str, legacy: &str, default: bool) -> bool {
+    env_var_pair(primary, legacy)
+        .map(|v| parse_bool_str(&v, default))
+        .unwrap_or(default)
 }
 
 /// Fail-closed GNSS bench opt-in: ONLY exact `"1"` returns `true`.
@@ -135,135 +203,394 @@ pub fn bench_gps_enabled_from(val: Option<&str>) -> bool {
     val == Some("1")
 }
 
+fn default_soft_home_xy(width: u16, height: u16, right_hand_drive: bool) -> (u16, u16) {
+    if width == DEFAULT_WIDTH && height == DEFAULT_HEIGHT {
+        return if right_hand_drive {
+            (758, 440)
+        } else {
+            (42, 440)
+        };
+    }
+    let dx = ((u32::from(width) * 42) / u32::from(DEFAULT_WIDTH)) as u16;
+    let y = ((u32::from(height) * 440) / u32::from(DEFAULT_HEIGHT)).min(u32::from(height)) as u16;
+    if right_hand_drive {
+        (width.saturating_sub(dx), y)
+    } else {
+        (dx, y)
+    }
+}
+
+fn parse_dimension(raw: &str, min: u16, max: u16, name: &str) -> Result<u16, String> {
+    let v = raw
+        .trim()
+        .parse::<u16>()
+        .map_err(|_| format!("invalid {name} '{raw}' (expected {min}..={max})"))?;
+    if !(min..=max).contains(&v) {
+        return Err(format!("{name} {v} out of range ({min}..={max})"));
+    }
+    Ok(v)
+}
+
 impl EnvConfig {
     pub fn from_env() -> Self {
-        let primary_input = match env::var("GL_PRIMARY_INPUT").ok().as_deref() {
+        let run_dir = PathBuf::from(
+            env::var("CPRX_RUN_DIR")
+                .ok()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_RUN_DIR.into()),
+        );
+        let control_sock = env_var_pair("CPRX_CONTROL_SOCK", "GL_CONTINUITY_SOCK")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| run_dir.join("control.sock"));
+        let hid_sock = env::var("CPRX_HID_SOCK")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| run_dir.join("hid.sock"));
+        let vpu_stream_sock = env_var_pair("CPRX_VPU_SOCK", "GL_VPU_STREAM_SOCK")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| run_dir.join("vpu-stream.sock"));
+        let bt_coex_mode = env_var_pair("CPRX_BT_COEX_PATH", "GL_BT_COEX_PATH")
+            .map(|s| BtCoexMode::parse(&s))
+            .unwrap_or(BtCoexMode::Auto);
+
+        let display_width = env::var("CPRX_WIDTH")
+            .ok()
+            .and_then(|s| parse_dimension(&s, MIN_WIDTH, MAX_WIDTH, "CPRX_WIDTH").ok())
+            .unwrap_or(DEFAULT_WIDTH);
+        let display_height = env::var("CPRX_HEIGHT")
+            .ok()
+            .and_then(|s| parse_dimension(&s, MIN_HEIGHT, MAX_HEIGHT, "CPRX_HEIGHT").ok())
+            .unwrap_or(DEFAULT_HEIGHT);
+
+        let primary_input = match env_var_pair("CPRX_PRIMARY_INPUT", "GL_PRIMARY_INPUT").as_deref()
+        {
             Some("touch") => PrimaryInput::TouchScreen,
             Some("touchpad") => PrimaryInput::Touchpad,
             _ => PrimaryInput::Knob,
         };
-        let knob_mode = match env::var("GL_KNOB_MODE").ok().as_deref() {
+        let knob_mode = match env_var_pair("CPRX_KNOB_MODE", "GL_KNOB_MODE").as_deref() {
             Some("apple_dial") => KnobMode::AppleDial,
             _ => KnobMode::Full,
         };
-        let ac_home_mode = match env::var("GL_AC_HOME_MODE").ok().as_deref() {
+        let ac_home_mode = match env_var_pair("CPRX_AC_HOME_MODE", "GL_AC_HOME_MODE").as_deref() {
             Some("consumer") => AcHomeMode::Consumer,
             Some("menu") => AcHomeMode::Menu,
             Some("request_ui") => AcHomeMode::RequestUi,
             Some("knob") => AcHomeMode::Knob,
             _ => AcHomeMode::SoftHome,
         };
-        let right_hand_drive = parse_bool_env("GL_RIGHT_HAND_DRIVE", false);
-        let default_home_xy = if right_hand_drive { (758, 440) } else { (42, 440) };
-        let soft_home_xy = env::var("GL_SOFT_HOME_XY")
-            .ok()
+        let right_hand_drive =
+            parse_bool_env_pair("CPRX_RIGHT_HAND_DRIVE", "GL_RIGHT_HAND_DRIVE", false);
+        let default_home_xy = default_soft_home_xy(display_width, display_height, right_hand_drive);
+        let soft_home_xy = env_var_pair("CPRX_SOFT_HOME_XY", "GL_SOFT_HOME_XY")
             .and_then(|s| {
                 let (xs, ys) = s.split_once(',')?;
-                let x = xs.trim().parse::<u16>().ok()?.min(800);
-                let y = ys.trim().parse::<u16>().ok()?.min(480);
+                let x = xs.trim().parse::<u16>().ok()?.min(display_width);
+                let y = ys.trim().parse::<u16>().ok()?.min(display_height);
                 Some((x, y))
             })
             .unwrap_or(default_home_xy);
-        let channel = env::var("GL_CHANNEL")
-            .ok()
+        let channel = env_var_pair("CPRX_CHANNEL", "GL_CHANNEL")
             .and_then(|s| s.parse::<u8>().ok())
             .filter(|&c| (1..=14).contains(&c))
             .unwrap_or(6);
-        let max_fps = env::var("GL_MAX_FPS")
-            .ok()
+        let max_fps = env_var_pair("CPRX_MAX_FPS", "GL_MAX_FPS")
             .and_then(|s| s.parse::<u8>().ok())
             .filter(|&f| f == 30 || f == 60)
             .unwrap_or(60);
 
+        let bench_gps = bench_gps_enabled_from(env::var("CPRX_BENCH_GPS").ok().as_deref())
+            || bench_gps_enabled_from(env::var("GREENLIGHT_BENCH_GPS").ok().as_deref());
+
         Self {
+            run_dir,
+            control_sock,
+            hid_sock,
+            debug_udp: parse_bool_env_pair("CPRX_DEBUG_UDP", "GL_DEBUG_UDP", false),
+            hid_udp_addr: env_var_pair("CPRX_HID_UDP", "GL_HID_UDP")
+                .unwrap_or_else(|| "127.0.0.1:49876".into()),
+            continuity_cmd_udp: env_var_pair("CPRX_CONTROL_CMD_UDP", "GL_CONTINUITY_CMD_UDP")
+                .unwrap_or_else(|| "127.0.0.1:49877".into()),
+            continuity_evt_udp: env_var_pair("CPRX_CONTROL_EVT_UDP", "GL_CONTINUITY_EVT_UDP")
+                .unwrap_or_else(|| "127.0.0.1:49878".into()),
+            vpu_stream_sock,
+            bt_coex_mode,
+            display_width,
+            display_height,
             primary_input,
-            iface: env::var("GL_IFACE").unwrap_or_else(|_| "wlan0".into()),
-            ssid: env::var("GL_SSID").unwrap_or_else(|_| "Greenlight-CarPlay".into()),
-            pass: SecretString::new(env::var("GL_PASS").unwrap_or_default()),
-            decoder: PathBuf::from(
-                env::var("GL_DECODER").unwrap_or_else(|_| "/usr/bin/greenlight-vpu".into()),
-            ),
+            iface: env_var_pair("CPRX_IFACE", "GL_IFACE").unwrap_or_else(|| "wlan0".into()),
+            ssid: env_var_pair("CPRX_SSID", "GL_SSID").unwrap_or_else(|| "CarPlay-AP".into()),
+            pass: SecretString::new(env_var_pair("CPRX_PASS", "GL_PASS").unwrap_or_default()),
+            decoder: env_var_pair("CPRX_DECODER", "GL_DECODER")
+                .map(PathBuf::from)
+                .unwrap_or_default(),
             oem_icon_dir: PathBuf::from(
-                env::var("GL_OEM_ICON_DIR")
-                    .unwrap_or_else(|_| "/usr/share/greenlight/assets".into()),
+                env_var_pair("CPRX_OEM_ICON_DIR", "GL_OEM_ICON_DIR")
+                    .unwrap_or_else(|| "/usr/share/cprxd/assets".into()),
             ),
-            oem_icon_label: env::var("GL_OEM_ICON_LABEL").unwrap_or_else(|_| "Mazda".into()),
-            continuity_sock: PathBuf::from(
-                env::var("GL_CONTINUITY_SOCK")
-                    .unwrap_or_else(|_| "/run/greenlight/carplay-continuity.sock".into()),
-            ),
-            continuity_cmd_udp: env::var("GL_CONTINUITY_CMD_UDP")
-                .unwrap_or_else(|_| "127.0.0.1:49877".into()),
-            continuity_evt_udp: env::var("GL_CONTINUITY_EVT_UDP")
-                .unwrap_or_else(|_| "127.0.0.1:49878".into()),
-            vpu_stream_sock: PathBuf::from(
-                env::var("GL_VPU_STREAM_SOCK")
-                    .unwrap_or_else(|_| "/run/greenlight/vpu-stream.sock".into()),
-            ),
+            oem_icon_label: env_var_pair("CPRX_OEM_ICON_LABEL", "GL_OEM_ICON_LABEL")
+                .unwrap_or_else(|| "Car".into()),
             homekit_path: PathBuf::from(
-                env::var("GL_HOMEKIT")
-                    .unwrap_or_else(|_| "/var/lib/greenlight/carplay/homekit.bin".into()),
+                env_var_pair("CPRX_HOMEKIT", "GL_HOMEKIT")
+                    .unwrap_or_else(|| "/var/lib/cprxd/homekit.bin".into()),
             ),
             bt_cache_path: PathBuf::from(
-                env::var("GL_BT_CACHE")
-                    .unwrap_or_else(|_| "/var/lib/greenlight/carplay/bt-last.txt".into()),
+                env_var_pair("CPRX_BT_CACHE", "GL_BT_CACHE")
+                    .unwrap_or_else(|| "/var/lib/cprxd/bt-last.txt".into()),
             ),
-            hci: env::var("GL_HCI").unwrap_or_else(|_| "hci0".into()),
-            bt_mac: env::var("GL_BT_MAC").ok().filter(|s| !s.trim().is_empty()),
-            bt_alias: env::var("GL_BT_ALIAS").unwrap_or_else(|_| "Greenlight".into()),
-            bssid: env::var("GL_BSSID").ok().filter(|s| !s.trim().is_empty()),
+            hci: env_var_pair("CPRX_HCI", "GL_HCI").unwrap_or_else(|| "hci0".into()),
+            bt_mac: env_var_pair("CPRX_BT_MAC", "GL_BT_MAC")
+                .filter(|s| !s.trim().is_empty()),
+            bt_alias: env_var_pair("CPRX_NAME", "GL_BT_ALIAS")
+                .unwrap_or_else(|| "CarPlay".into()),
+            bssid: env_var_pair("CPRX_BSSID", "GL_BSSID").filter(|s| !s.trim().is_empty()),
             channel,
-            mfi_bus: env::var("GL_MFI_BUS").unwrap_or_else(|_| "/dev/i2c-2".into()),
-            oem_return_take_screen: parse_bool_env("GL_OEM_RETURN_TAKE_SCREEN", false),
-            ev_ac_vo: parse_bool_env("GL_EV_AC_VO", true),
-            ev_stop_wait: parse_bool_env("GL_EV_STOP_WAIT", true),
-            touch_resample: parse_bool_env("GL_TOUCH_RESAMPLE", true),
-            touch_rs_latency_us: env::var("GL_TOUCH_RS_LATENCY_US")
-                .ok()
+            mfi_bus: env_var_pair("CPRX_MFI_BUS", "GL_MFI_BUS")
+                .unwrap_or_else(|| "/dev/i2c-2".into()),
+            oem_return_take_screen: parse_bool_env_pair(
+                "CPRX_OEM_RETURN_TAKE_SCREEN",
+                "GL_OEM_RETURN_TAKE_SCREEN",
+                false,
+            ),
+            ev_ac_vo: parse_bool_env_pair("CPRX_EV_AC_VO", "GL_EV_AC_VO", true),
+            ev_stop_wait: parse_bool_env_pair("CPRX_EV_STOP_WAIT", "GL_EV_STOP_WAIT", true),
+            touch_resample: parse_bool_env_pair("CPRX_TOUCH_RESAMPLE", "GL_TOUCH_RESAMPLE", true),
+            touch_rs_latency_us: env_var_pair("CPRX_TOUCH_RS_LATENCY_US", "GL_TOUCH_RS_LATENCY_US")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(10_000)
                 .min(25_000),
-            touch_rs_max_pred_us: env::var("GL_TOUCH_RS_MAX_PRED_US")
-                .ok()
-                .and_then(|s| s.parse::<u64>().ok())
-                .unwrap_or(8_000)
-                .min(15_000),
-            touch_rs_phase_us: env::var("GL_TOUCH_RS_PHASE_US")
-                .ok()
+            touch_rs_max_pred_us: env_var_pair(
+                "CPRX_TOUCH_RS_MAX_PRED_US",
+                "GL_TOUCH_RS_MAX_PRED_US",
+            )
+            .and_then(|s| s.parse::<u64>().ok())
+            .unwrap_or(8_000)
+            .min(15_000),
+            touch_rs_phase_us: env_var_pair("CPRX_TOUCH_RS_PHASE_US", "GL_TOUCH_RS_PHASE_US")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(0)
                 .min(16_666),
-            touch_coalesce: parse_bool_env("GL_TOUCH_COALESCE", true),
-            screen_rcvbuf: env::var("GL_SCREEN_RCVBUF")
-                .ok()
+            touch_coalesce: parse_bool_env_pair("CPRX_TOUCH_COALESCE", "GL_TOUCH_COALESCE", true),
+            screen_rcvbuf: env_var_pair("CPRX_SCREEN_RCVBUF", "GL_SCREEN_RCVBUF")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(0),
-            mic_tx_sndbuf: env::var("GL_MIC_TX_SNDBUF")
-                .ok()
+            mic_tx_sndbuf: env_var_pair("CPRX_MIC_TX_SNDBUF", "GL_MIC_TX_SNDBUF")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(32_768),
-            bose_nav_split: parse_bool_env("GL_BOSE_NAV_SPLIT", true),
+            bose_nav_split: parse_bool_env_pair("CPRX_BOSE_SPLIT", "GL_BOSE_NAV_SPLIT", false),
             max_fps,
-            hid_mt: parse_bool_env("GL_HID_MT", true),
+            hid_mt: parse_bool_env_pair("CPRX_HID_MT", "GL_HID_MT", true),
             knob_mode,
             ac_home_mode,
             soft_home_xy,
             right_hand_drive,
-            wifi_iap2: parse_bool_env("GL_WIFI_IAP2", true),
-            iap2_route_guidance: parse_bool_env("GL_IAP2_ROUTE_GUIDANCE", true),
-            iap2_call_state: parse_bool_env("GL_IAP2_CALL_STATE", true),
-            bt_disable_on_iap2: parse_bool_env("GL_BT_DISABLE_ON_IAP2", true),
-            bt_manage_agent: parse_bool_env("GL_BT_MANAGE_AGENT", false),
-            bt_manage_discoverable: parse_bool_env("GL_BT_MANAGE_DISCOVERABLE", false),
-            bench_gps: bench_gps_enabled_from(env::var("GREENLIGHT_BENCH_GPS").ok().as_deref()),
-            verbose: parse_bool_env("GL_VERBOSE", false),
-            rtsp_port: env::var("GL_RTSP_PORT")
-                .ok()
+            wifi_iap2: parse_bool_env_pair("CPRX_WIFI_IAP2", "GL_WIFI_IAP2", true),
+            iap2_route_guidance: parse_bool_env_pair(
+                "CPRX_IAP2_ROUTE_GUIDANCE",
+                "GL_IAP2_ROUTE_GUIDANCE",
+                true,
+            ),
+            iap2_call_state: parse_bool_env_pair(
+                "CPRX_IAP2_CALL_STATE",
+                "GL_IAP2_CALL_STATE",
+                true,
+            ),
+            bt_disable_on_iap2: parse_bool_env_pair(
+                "CPRX_BT_DISABLE_ON_IAP2",
+                "GL_BT_DISABLE_ON_IAP2",
+                true,
+            ),
+            bt_manage_agent: parse_bool_env_pair(
+                "CPRX_BT_MANAGE_AGENT",
+                "GL_BT_MANAGE_AGENT",
+                false,
+            ),
+            bt_manage_discoverable: parse_bool_env_pair(
+                "CPRX_BT_MANAGE_DISCOVERABLE",
+                "GL_BT_MANAGE_DISCOVERABLE",
+                false,
+            ),
+            bench_gps,
+            verbose: parse_bool_env_pair("CPRX_VERBOSE", "GL_VERBOSE", false),
+            rtsp_port: env_var_pair("CPRX_RTSP_PORT", "GL_RTSP_PORT")
                 .and_then(|s| s.parse::<u16>().ok())
                 .filter(|&p| p > 0)
                 .unwrap_or(7000),
-            alsa_dev: env::var("GL_ALSA_DEV").unwrap_or_else(|_| "hw:0,0".into()),
+            alsa_dev: env_var_pair("CPRX_ALSA_DEV", "GL_ALSA_DEV")
+                .unwrap_or_else(|| "hw:0,0".into()),
         }
+    }
+
+    /// Applies CLI flag overrides on top of `self` (`args` excludes `argv[0]`).
+    /// Supports both `--flag value` and `--flag=value` forms; fails closed on unknown flags.
+    pub fn apply_cli_args(&mut self, args: &[String]) -> Result<(), String> {
+        let mut run_dir_overridden = false;
+        let mut control_sock_overridden =
+            env_var_pair("CPRX_CONTROL_SOCK", "GL_CONTINUITY_SOCK").is_some();
+        let mut hid_sock_overridden = env::var("CPRX_HID_SOCK")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty());
+        let mut vpu_sock_overridden =
+            env_var_pair("CPRX_VPU_SOCK", "GL_VPU_STREAM_SOCK").is_some();
+        let mut dims_overridden = false;
+        let explicit_soft_home = env_var_pair("CPRX_SOFT_HOME_XY", "GL_SOFT_HOME_XY").is_some();
+
+        let mut i = 0usize;
+        while i < args.len() {
+            let arg = args[i].as_str();
+            let (flag, inline_val) = match arg.split_once('=') {
+                Some((k, v)) => (k, Some(v)),
+                None => (arg, None),
+            };
+            let next_val = |idx: &mut usize, inline: Option<&str>, name: &str| -> Result<String, String> {
+                if let Some(v) = inline {
+                    if v.is_empty() {
+                        return Err(format!("missing value for {name}"));
+                    }
+                    return Ok(v.to_string());
+                }
+                *idx += 1;
+                args.get(*idx)
+                    .cloned()
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| format!("missing value for {name}"))
+            };
+
+            match flag {
+                "-h" | "--help" | "-V" | "--version" | "--self-test" | "--self-test-neon"
+                | "--self-test-mfi" => {}
+                "--run-dir" => {
+                    let v = next_val(&mut i, inline_val, "--run-dir")?;
+                    self.run_dir = PathBuf::from(v);
+                    run_dir_overridden = true;
+                }
+                "--control-sock" => {
+                    let v = next_val(&mut i, inline_val, "--control-sock")?;
+                    self.control_sock = PathBuf::from(v);
+                    control_sock_overridden = true;
+                }
+                "--hid-sock" => {
+                    let v = next_val(&mut i, inline_val, "--hid-sock")?;
+                    self.hid_sock = PathBuf::from(v);
+                    hid_sock_overridden = true;
+                }
+                "--vpu-sock" => {
+                    let v = next_val(&mut i, inline_val, "--vpu-sock")?;
+                    self.vpu_stream_sock = PathBuf::from(v);
+                    vpu_sock_overridden = true;
+                }
+                "--bt-coex-path" => {
+                    let v = next_val(&mut i, inline_val, "--bt-coex-path")?;
+                    self.bt_coex_mode = BtCoexMode::parse(&v);
+                }
+                "--width" => {
+                    let v = next_val(&mut i, inline_val, "--width")?;
+                    self.display_width = parse_dimension(&v, MIN_WIDTH, MAX_WIDTH, "--width")?;
+                    dims_overridden = true;
+                }
+                "--height" => {
+                    let v = next_val(&mut i, inline_val, "--height")?;
+                    self.display_height = parse_dimension(&v, MIN_HEIGHT, MAX_HEIGHT, "--height")?;
+                    dims_overridden = true;
+                }
+                "--bose-split" => {
+                    self.bose_nav_split = inline_val
+                        .map(|v| parse_bool_str(v, true))
+                        .unwrap_or(true);
+                }
+                "--no-bose-split" => {
+                    self.bose_nav_split = false;
+                }
+                "--debug-udp" => {
+                    self.debug_udp = inline_val
+                        .map(|v| parse_bool_str(v, true))
+                        .unwrap_or(true);
+                }
+                "--iface" => {
+                    self.iface = next_val(&mut i, inline_val, "--iface")?;
+                }
+                "--hci" => {
+                    self.hci = next_val(&mut i, inline_val, "--hci")?;
+                }
+                "--ssid" => {
+                    self.ssid = next_val(&mut i, inline_val, "--ssid")?;
+                }
+                "--name" => {
+                    self.bt_alias = next_val(&mut i, inline_val, "--name")?;
+                }
+                "--alsa-dev" => {
+                    self.alsa_dev = next_val(&mut i, inline_val, "--alsa-dev")?;
+                }
+                "--rtsp-port" => {
+                    let v = next_val(&mut i, inline_val, "--rtsp-port")?;
+                    let port = v
+                        .parse::<u16>()
+                        .ok()
+                        .filter(|&p| p > 0)
+                        .ok_or_else(|| format!("invalid --rtsp-port '{v}'"))?;
+                    self.rtsp_port = port;
+                }
+                "--mfi-bus" => {
+                    self.mfi_bus = next_val(&mut i, inline_val, "--mfi-bus")?;
+                }
+                "--homekit" => {
+                    self.homekit_path = PathBuf::from(next_val(&mut i, inline_val, "--homekit")?);
+                }
+                "--bt-cache" => {
+                    self.bt_cache_path = PathBuf::from(next_val(&mut i, inline_val, "--bt-cache")?);
+                }
+                "--oem-icon-dir" => {
+                    self.oem_icon_dir =
+                        PathBuf::from(next_val(&mut i, inline_val, "--oem-icon-dir")?);
+                }
+                "--oem-icon-label" => {
+                    self.oem_icon_label = next_val(&mut i, inline_val, "--oem-icon-label")?;
+                }
+                "--decoder" => {
+                    self.decoder = PathBuf::from(next_val(&mut i, inline_val, "--decoder")?);
+                }
+                "--verbose" | "-v" => {
+                    self.verbose = true;
+                }
+                other => {
+                    return Err(format!("unknown option '{other}' (try --help)"));
+                }
+            }
+            i += 1;
+        }
+
+        if run_dir_overridden {
+            if !control_sock_overridden {
+                self.control_sock = self.run_dir.join("control.sock");
+            }
+            if !hid_sock_overridden {
+                self.hid_sock = self.run_dir.join("hid.sock");
+            }
+            if !vpu_sock_overridden {
+                self.vpu_stream_sock = self.run_dir.join("vpu-stream.sock");
+            }
+        }
+        if dims_overridden && !explicit_soft_home {
+            self.soft_home_xy = default_soft_home_xy(
+                self.display_width,
+                self.display_height,
+                self.right_hand_drive,
+            );
+        } else {
+            self.soft_home_xy = (
+                self.soft_home_xy.0.min(self.display_width),
+                self.soft_home_xy.1.min(self.display_height),
+            );
+        }
+
+        Ok(())
+    }
+
+    pub fn from_env_and_args(args: &[String]) -> Result<Self, String> {
+        let mut cfg = Self::from_env();
+        cfg.apply_cli_args(args)?;
+        Ok(cfg)
     }
 }
 
@@ -288,5 +615,50 @@ mod tests {
         let s = format!("{cfg:?}");
         assert!(s.contains("[REDACTED]"));
         assert!(!s.contains("super-secret-psk-9999"));
+    }
+
+    #[test]
+    fn cli_flags_configure_sidecar_sockets_coex_geometry_bose_and_debug_udp() {
+        let mut cfg = EnvConfig::from_env();
+        assert_eq!(cfg.run_dir, PathBuf::from("/run/cprxd"));
+        assert_eq!(cfg.control_sock, PathBuf::from("/run/cprxd/control.sock"));
+        assert_eq!(cfg.hid_sock, PathBuf::from("/run/cprxd/hid.sock"));
+        assert!(!cfg.debug_udp);
+        assert!(!cfg.bose_nav_split);
+        assert_eq!(cfg.bt_coex_mode, BtCoexMode::Auto);
+        assert_eq!((cfg.display_width, cfg.display_height), (800, 480));
+
+        let args: Vec<String> = [
+            "--run-dir",
+            "/tmp/test-cprxd",
+            "--vpu-sock=/run/mzd/vpu-stream.sock",
+            "--bt-coex-path=none",
+            "--width",
+            "1280",
+            "--height=720",
+            "--bose-split",
+            "--debug-udp",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        cfg.apply_cli_args(&args).unwrap();
+
+        assert_eq!(cfg.run_dir, PathBuf::from("/tmp/test-cprxd"));
+        assert_eq!(cfg.control_sock, PathBuf::from("/tmp/test-cprxd/control.sock"));
+        assert_eq!(cfg.hid_sock, PathBuf::from("/tmp/test-cprxd/hid.sock"));
+        assert_eq!(cfg.vpu_stream_sock, PathBuf::from("/run/mzd/vpu-stream.sock"));
+        assert_eq!(cfg.bt_coex_mode, BtCoexMode::None);
+        assert_eq!((cfg.display_width, cfg.display_height), (1280, 720));
+        assert!(cfg.bose_nav_split);
+        assert!(cfg.debug_udp);
+
+        // Explicit sysfs path and fail-closed unknown/out-of-range checks
+        assert_eq!(
+            BtCoexMode::parse("/sys/bus/platform/devices/wl12xx/bt_coex_state"),
+            BtCoexMode::Explicit(PathBuf::from("/sys/bus/platform/devices/wl12xx/bt_coex_state"))
+        );
+        assert!(cfg.apply_cli_args(&["--width".into(), "100".into()]).is_err());
+        assert!(cfg.apply_cli_args(&["--bogus-flag".into()]).is_err());
     }
 }

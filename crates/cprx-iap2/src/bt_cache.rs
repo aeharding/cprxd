@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Atomic `bt-last.txt` cache and Bluetooth MAC validation (`docs/GREENLIGHT_IPC_ABI.md` §7.3).
+//! Atomic `bt-last.txt` cache and Bluetooth MAC validation (`docs/IPC_V1.md` §7.3).
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};

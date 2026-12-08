@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Continuity Control & Metadata NDJSON IPC client (`docs/GREENLIGHT_IPC_ABI.md` §3).
+//! Head-unit-agnostic `v=1` Control & Metadata NDJSON IPC server (`docs/IPC_V1.md` §3).
 //!
-//! Wire-compatible with `greenlight_carplay::ipc` (`CONTINUITY_API_VERSION = 1`).
+//! `cprxd` binds Unix `SOCK_STREAM` at `/run/cprxd/control.sock` (`0660`, symlink-safe unlink,
+//! parent run directory `0750`) and serves up to 4 concurrent clients (e.g. primary head-unit UI
+//! + one-shot diagnostic/management CLI tools).
 
 use serde::{Deserialize, Serialize};
+use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 pub const CONTINUITY_API_VERSION: u16 = 1;
@@ -14,6 +18,7 @@ pub const MAX_IPC_LINE_BYTES: usize = 16 * 1024;
 pub const MAX_REQUEST_UI_URL_BYTES: usize = 256;
 pub const MAX_OEM_ICON_LABEL_BYTES: usize = 64;
 pub const MAX_OEM_ICONS_PER_CMD: usize = 8;
+pub const MAX_CONTROL_CLIENTS: usize = 4;
 pub const MIN_NAV_GAIN_DB: f32 = -24.0;
 pub const MAX_NAV_GAIN_DB: f32 = 12.0;
 
@@ -305,6 +310,15 @@ pub enum ContinuityCommand {
         #[serde(default)]
         bt_mac: Option<String>,
     },
+    SetPairingMode { active: bool },
+    ForgetDevice {
+        #[serde(default)]
+        bt_mac: Option<String>,
+        #[serde(default)]
+        controller_id: Option<String>,
+    },
+    ClearPairings,
+    DumpDiag,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -350,6 +364,38 @@ pub enum ContinuityEvent {
     AltAudioState {
         active: bool,
     },
+    RadioPriority {
+        wifi_priority: bool,
+    },
+    DiagDump {
+        uptime_ms: u64,
+        errors: u32,
+        audio_trims: u32,
+        coex_watchdogs: u32,
+        sessions_connected: u32,
+        ring_bytes: u32,
+        truncated: bool,
+        lines: Vec<String>,
+    },
+}
+
+pub fn hello_event() -> ContinuityEvent {
+    ContinuityEvent::Hello {
+        rx_version: format!("cprxd-{}", env!("CARGO_PKG_VERSION")),
+        capabilities: vec![
+            "modes".into(),
+            "night_mode".into(),
+            "hid".into(),
+            "hud".into(),
+            "call_state".into(),
+            "location".into(),
+            "alt_audio".into(),
+            "oem_icons".into(),
+            "radio_priority".into(),
+            "pairing_control".into(),
+            "diag".into(),
+        ],
+    }
 }
 
 impl ContinuityEnvelope {
@@ -379,7 +425,7 @@ impl ContinuityEnvelope {
         if s.len() > MAX_IPC_LINE_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "continuity event exceeds 16 KiB limit",
+                "control event exceeds 16 KiB limit",
             ));
         }
         Ok(s)
@@ -389,7 +435,7 @@ impl ContinuityEnvelope {
         if line.len() > MAX_IPC_LINE_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "continuity line exceeds 16 KiB",
+                "control line exceeds 16 KiB",
             ));
         }
         let trimmed = line.trim();
@@ -401,7 +447,7 @@ impl ContinuityEnvelope {
         if wire.v != CONTINUITY_API_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unsupported continuity version {}", wire.v),
+                format!("unsupported control protocol version {}", wire.v),
             ));
         }
         let env = Self {
@@ -459,6 +505,27 @@ impl ContinuityEnvelope {
                         "invalid disconnect bt_mac",
                     ));
                 }
+                ContinuityCommand::ForgetDevice {
+                    bt_mac,
+                    controller_id,
+                } => {
+                    if let Some(mac) = bt_mac
+                        && (mac.is_empty() || mac.len() > 32 || mac.chars().any(char::is_control))
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid forget_device bt_mac",
+                        ));
+                    }
+                    if let Some(cid) = controller_id
+                        && (cid.is_empty() || cid.len() > 128 || cid.chars().any(char::is_control))
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid forget_device controller_id",
+                        ));
+                    }
+                }
                 _ => {}
             }
         }
@@ -466,98 +533,226 @@ impl ContinuityEnvelope {
     }
 }
 
-/// Bounded streaming Unix NDJSON connection to `greenlightd`.
-pub struct ContinuityClient {
+/// Creates or validates the runtime directory (`0750`), failing closed if it is a symlink or file.
+pub fn ensure_run_dir(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("run_dir is not a real directory: {}", dir.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    if !matches!(dir.to_str(), Some("/" | "/tmp" | "/var/tmp" | "/run")) {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o750));
+    }
+    Ok(())
+}
+
+/// Binds a Unix `SOCK_STREAM` listener at `path` (`0660`), refusing to unlink symlinks or
+/// non-socket files (symlink-safe unlink).
+pub fn bind_unix_stream_safe(path: &Path) -> io::Result<UnixListener> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_run_dir(parent)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("refusing to unlink non-socket control path: {}", path.display()),
+                ));
+            }
+            fs::remove_file(path)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let listener = UnixListener::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
+    listener.set_nonblocking(true)?;
+    Ok(listener)
+}
+
+struct ControlPeer {
     stream: UnixStream,
     read_buf: Vec<u8>,
 }
 
-impl ContinuityClient {
-    pub fn connect(path: &Path) -> io::Result<Self> {
-        let stream = UnixStream::connect(path)?;
+enum PeerReadOutcome {
+    Command(ContinuityCommand),
+    InvalidLine,
+    WouldBlock,
+    Disconnect,
+}
+
+impl ControlPeer {
+    fn new(stream: UnixStream) -> io::Result<Self> {
         stream.set_read_timeout(Some(Duration::from_millis(50)))?;
         stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+        stream.set_nonblocking(true)?;
         Ok(Self {
             stream,
             read_buf: Vec::with_capacity(1024),
         })
     }
 
-    pub fn set_nonblocking(&self, nb: bool) -> io::Result<()> {
-        self.stream.set_nonblocking(nb)
-    }
-
-    pub fn send_event(&mut self, ts_ms: u64, evt: ContinuityEvent) -> io::Result<()> {
-        let line = ContinuityEnvelope::event(ts_ms, evt).to_ndjson_line()?;
+    fn write_line(&mut self, line: &str) -> io::Result<()> {
         self.stream.write_all(line.as_bytes())?;
         self.stream.flush()
     }
 
-    pub fn send_hello(&mut self, ts_ms: u64) -> io::Result<()> {
-        self.send_event(
-            ts_ms,
-            ContinuityEvent::Hello {
-                rx_version: format!("cprxd-{}", env!("CARGO_PKG_VERSION")),
-                capabilities: vec![
-                    "modes".into(),
-                    "night_mode".into(),
-                    "hid".into(),
-                    "hud".into(),
-                    "call_state".into(),
-                    "location".into(),
-                    "alt_audio".into(),
-                    "oem_icons".into(),
-                ],
-            },
-        )
-    }
-
-    /// Reads the next bounded NDJSON command, returning `Ok(None)` on clean EOF.
-    pub fn recv_command(&mut self) -> io::Result<Option<ContinuityCommand>> {
+    fn poll_next(&mut self) -> PeerReadOutcome {
         loop {
             if let Some(nl) = self.read_buf.iter().position(|&b| b == b'\n') {
                 let len = nl + 1;
                 if len > MAX_IPC_LINE_BYTES {
                     self.read_buf.clear();
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "continuity line exceeds 16 KiB",
-                    ));
+                    return PeerReadOutcome::Disconnect;
                 }
                 let raw: Vec<u8> = self.read_buf.drain(..len).collect();
-                let s = std::str::from_utf8(&raw)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                let env = ContinuityEnvelope::from_ndjson_line(s)?;
-                if let ContinuityMessage::Command(cmd) = env.body {
-                    return Ok(Some(cmd));
+                let Ok(s) = std::str::from_utf8(&raw) else {
+                    return PeerReadOutcome::Disconnect;
+                };
+                match ContinuityEnvelope::from_ndjson_line(s) {
+                    Ok(env) => {
+                        if let ContinuityMessage::Command(cmd) = env.body {
+                            return PeerReadOutcome::Command(cmd);
+                        }
+                        continue;
+                    }
+                    Err(_) => return PeerReadOutcome::InvalidLine,
                 }
-                continue;
             }
             if self.read_buf.len() >= MAX_IPC_LINE_BYTES {
                 self.read_buf.clear();
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "continuity buffer overflow",
-                ));
+                return PeerReadOutcome::Disconnect;
             }
             let mut tmp = [0u8; 4096];
             match self.stream.read(&mut tmp) {
-                Ok(0) => return Ok(None),
+                Ok(0) => return PeerReadOutcome::Disconnect,
                 Ok(n) => {
                     if self.read_buf.len() + n > MAX_IPC_LINE_BYTES
                         && !tmp[..n].contains(&b'\n')
                     {
                         self.read_buf.clear();
-                        return Err(io::Error::new(
-                            io::ErrorKind::InvalidData,
-                            "continuity line exceeds 16 KiB",
-                        ));
+                        return PeerReadOutcome::Disconnect;
                     }
                     self.read_buf.extend_from_slice(&tmp[..n]);
                 }
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    return PeerReadOutcome::WouldBlock;
+                }
+                Err(_) => return PeerReadOutcome::Disconnect,
             }
+        }
+    }
+}
+
+/// Bounded streaming Unix NDJSON Control server bound by `cprxd` at `/run/cprxd/control.sock`.
+pub struct ControlServer {
+    path: PathBuf,
+    listener: UnixListener,
+    clients: Vec<ControlPeer>,
+}
+
+impl ControlServer {
+    pub fn bind(path: &Path) -> io::Result<Self> {
+        let listener = bind_unix_stream_safe(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            listener,
+            clients: Vec::with_capacity(MAX_CONTROL_CLIENTS),
+        })
+    }
+
+    pub fn client_count(&self) -> usize {
+        self.clients.len()
+    }
+
+    /// Accepts pending non-blocking connections up to `MAX_CONTROL_CLIENTS`, immediately
+    /// sending `Hello` plus any `initial_events` (such as current `SessionState`/`RadioPriority`).
+    pub fn accept_pending(&mut self, ts_ms: u64, initial_events: &[ContinuityEvent]) -> usize {
+        let mut accepted = 0usize;
+        loop {
+            match self.listener.accept() {
+                Ok((stream, _)) => {
+                    if self.clients.len() >= MAX_CONTROL_CLIENTS {
+                        drop(stream);
+                        continue;
+                    }
+                    let Ok(mut peer) = ControlPeer::new(stream) else {
+                        continue;
+                    };
+                    let mut ok = ContinuityEnvelope::event(ts_ms, hello_event())
+                        .to_ndjson_line()
+                        .and_then(|line| peer.write_line(&line))
+                        .is_ok();
+                    if ok {
+                        for ev in initial_events {
+                            if ContinuityEnvelope::event(ts_ms, ev.clone())
+                                .to_ndjson_line()
+                                .and_then(|line| peer.write_line(&line))
+                                .is_err()
+                            {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok {
+                        self.clients.push(peer);
+                        accepted += 1;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        accepted
+    }
+
+    /// Serializes `evt` once and broadcasts it to every connected client, dropping dead peers.
+    pub fn broadcast_event(&mut self, ts_ms: u64, evt: &ContinuityEvent) {
+        if self.clients.is_empty() {
+            return;
+        }
+        let Ok(line) = ContinuityEnvelope::event(ts_ms, evt.clone()).to_ndjson_line() else {
+            return;
+        };
+        self.clients.retain_mut(|peer| peer.write_line(&line).is_ok());
+    }
+
+    /// Drains all queued valid commands from connected clients, rejecting invalid lines fail-closed
+    /// and removing disconnected or misbehaving (>16 KiB) peers.
+    pub fn poll_commands(&mut self) -> Vec<ContinuityCommand> {
+        let mut out = Vec::new();
+        self.clients.retain_mut(|peer| loop {
+            match peer.poll_next() {
+                PeerReadOutcome::Command(cmd) => out.push(cmd),
+                PeerReadOutcome::InvalidLine => continue,
+                PeerReadOutcome::WouldBlock => return true,
+                PeerReadOutcome::Disconnect => return false,
+            }
+        });
+        out
+    }
+}
+
+impl Drop for ControlServer {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_socket()) {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -567,15 +762,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn wire_json_matches_greenlight_abi_schema() {
-        let env = ContinuityEnvelope::event(
-            100,
-            ContinuityEvent::AltAudioState { active: true },
-        );
+    fn wire_json_matches_ipc_v1_schema() {
+        let env = ContinuityEnvelope::event(100, ContinuityEvent::AltAudioState { active: true });
         let line = env.to_ndjson_line().unwrap();
         assert_eq!(
             line.trim(),
             r#"{"v":1,"ts_ms":100,"event":{"type":"alt_audio_state","active":true}}"#
+        );
+
+        let rp = ContinuityEnvelope::event(
+            101,
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+        )
+        .to_ndjson_line()
+        .unwrap();
+        assert_eq!(
+            rp.trim(),
+            r#"{"v":1,"ts_ms":101,"event":{"type":"radio_priority","wifi_priority":true}}"#
         );
 
         let cmd_json = r#"{"v":1,"ts_ms":2200,"cmd":{"type":"send_hid","action":{"kind":"acHomePulse"}}}"#;
@@ -585,6 +790,43 @@ mod tests {
             ContinuityMessage::Command(ContinuityCommand::SendHid {
                 action: CarPlayHidAction::AcHomePulse
             })
+        );
+
+        // New Fork B commands parse cleanly
+        assert_eq!(
+            ContinuityEnvelope::from_ndjson_line(
+                r#"{"v":1,"ts_ms":2300,"cmd":{"type":"set_pairing_mode","active":true}}"#
+            )
+            .unwrap()
+            .body,
+            ContinuityMessage::Command(ContinuityCommand::SetPairingMode { active: true })
+        );
+        assert_eq!(
+            ContinuityEnvelope::from_ndjson_line(
+                r#"{"v":1,"ts_ms":2301,"cmd":{"type":"forget_device","bt_mac":"AA:BB:CC:DD:EE:FF"}}"#
+            )
+            .unwrap()
+            .body,
+            ContinuityMessage::Command(ContinuityCommand::ForgetDevice {
+                bt_mac: Some("AA:BB:CC:DD:EE:FF".into()),
+                controller_id: None,
+            })
+        );
+        assert_eq!(
+            ContinuityEnvelope::from_ndjson_line(
+                r#"{"v":1,"ts_ms":2302,"cmd":{"type":"clear_pairings"}}"#
+            )
+            .unwrap()
+            .body,
+            ContinuityMessage::Command(ContinuityCommand::ClearPairings)
+        );
+        assert_eq!(
+            ContinuityEnvelope::from_ndjson_line(
+                r#"{"v":1,"ts_ms":2303,"cmd":{"type":"dump_diag"}}"#
+            )
+            .unwrap()
+            .body,
+            ContinuityMessage::Command(ContinuityCommand::DumpDiag)
         );
 
         // Version 2 must fail closed
@@ -602,5 +844,289 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn control_server_binds_symlink_safe_0660_sends_hello_and_roundtrips_commands() {
+        let dir = std::env::temp_dir().join(format!("cprx-ctrl-srv-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Refuse to unlink regular file or symlink
+        let reg = dir.join("important.txt");
+        fs::write(&reg, b"do-not-delete").unwrap();
+        assert!(ControlServer::bind(&reg).is_err());
+        assert_eq!(fs::read(&reg).unwrap(), b"do-not-delete");
+
+        let link = dir.join("evil-link.sock");
+        std::os::unix::fs::symlink(&reg, &link).unwrap();
+        assert!(ControlServer::bind(&link).is_err());
+        assert_eq!(fs::read(&reg).unwrap(), b"do-not-delete");
+
+        // Bind real control.sock with 0660 perms
+        let sock_path = dir.join("control.sock");
+        let mut srv = ControlServer::bind(&sock_path).unwrap();
+        let mode = fs::symlink_metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660);
+
+        let mut client = UnixStream::connect(&sock_path).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        assert_eq!(
+            srv.accept_pending(
+                10,
+                &[ContinuityEvent::RadioPriority {
+                    wifi_priority: false
+                }]
+            ),
+            1
+        );
+        assert_eq!(srv.client_count(), 1);
+
+        // Client receives Hello + initial RadioPriority
+        let mut buf = [0u8; 2048];
+        let n = client.read(&mut buf).unwrap();
+        let rx = std::str::from_utf8(&buf[..n]).unwrap();
+        let lines: Vec<&str> = rx.lines().collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].contains(r#""type":"hello""#));
+        assert!(lines[0].contains(r#""radio_priority""#));
+        assert!(lines[1].contains(r#""type":"radio_priority","wifi_priority":false"#));
+
+        // Client sends an invalid line followed by a valid command -> invalid fails closed, valid succeeds!
+        client
+            .write_all(
+                b"{\"v\":1,\"ts_ms\":11,\"cmd\":{\"type\":\"set_nav_gain\",\"gain_db\":99.0}}\n\
+                  {\"v\":1,\"ts_ms\":12,\"cmd\":{\"type\":\"set_pairing_mode\",\"active\":true}}\n",
+            )
+            .unwrap();
+        let cmds = srv.poll_commands();
+        assert_eq!(cmds, vec![ContinuityCommand::SetPairingMode { active: true }]);
+
+        // Server broadcasts RadioPriority event
+        srv.broadcast_event(
+            20,
+            &ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+        );
+        let n2 = client.read(&mut buf).unwrap();
+        assert_eq!(
+            std::str::from_utf8(&buf[..n2]).unwrap().trim(),
+            r#"{"v":1,"ts_ms":20,"event":{"type":"radio_priority","wifi_priority":true}}"#
+        );
+
+        drop(srv);
+        assert!(!sock_path.exists(), "Drop must clean up bound control.sock");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn golden_ipc_v1_commands_fixture_parses_all_13_variants() {
+        let fixture = include_str!("../../../fixtures/ipc_v1_commands.ndjson");
+        let mut seen = [false; 13];
+        let mut count = 0usize;
+        for (idx, line) in fixture.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            let env = ContinuityEnvelope::from_ndjson_line(line)
+                .unwrap_or_else(|e| panic!("fixture line {} failed to parse: {e}", idx + 1));
+            assert_eq!(env.v, CONTINUITY_API_VERSION);
+            let ContinuityMessage::Command(cmd) = env.body else {
+                panic!("expected command on line {}", idx + 1);
+            };
+            let slot = match cmd {
+                ContinuityCommand::SetNightMode { .. } => 0,
+                ContinuityCommand::ChangeModes { .. } => 1,
+                ContinuityCommand::RequestUi { .. } => 2,
+                ContinuityCommand::RequestKeyframe => 3,
+                ContinuityCommand::SendHid { .. } => 4,
+                ContinuityCommand::SetOemIcons { .. } => 5,
+                ContinuityCommand::SendLocation { .. } => 6,
+                ContinuityCommand::SetNavGain { .. } => 7,
+                ContinuityCommand::DisconnectSession { .. } => 8,
+                ContinuityCommand::SetPairingMode { .. } => 9,
+                ContinuityCommand::ForgetDevice { .. } => 10,
+                ContinuityCommand::ClearPairings => 11,
+                ContinuityCommand::DumpDiag => 12,
+            };
+            seen[slot] = true;
+            count += 1;
+        }
+        assert_eq!(count, 22);
+        assert!(
+            seen.iter().all(|&b| b),
+            "every one of the 13 v1 command variants must be covered in golden fixture: {seen:?}"
+        );
+    }
+
+    #[test]
+    fn golden_ipc_v1_events_fixture_matches_exact_wire_json() {
+        let fixture = include_str!("../../../fixtures/ipc_v1_events.ndjson");
+        let golden_lines: Vec<&str> = fixture
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .collect();
+
+        let expected: Vec<(u64, ContinuityEvent)> = vec![
+            (100, hello_event()),
+            (
+                200,
+                ContinuityEvent::SessionState {
+                    connected: true,
+                    device_name: Some("Test Phone".into()),
+                    wireless: true,
+                },
+            ),
+            (
+                201,
+                ContinuityEvent::SessionState {
+                    connected: false,
+                    device_name: None,
+                    wireless: true,
+                },
+            ),
+            (
+                300,
+                ContinuityEvent::ModesChanged {
+                    snapshot: ModeStateSnapshot {
+                        carplay_connected: true,
+                        screen_owner: Entity::Controller,
+                        screen_permanent_owner: Entity::Controller,
+                        screen_borrowed: false,
+                        main_audio_owner: Entity::Controller,
+                        main_audio_permanent_owner: Entity::Controller,
+                        main_audio_borrowed: false,
+                        turn_by_turn: None,
+                        phone_call: None,
+                        speech: None,
+                        reverse_active: false,
+                    },
+                },
+            ),
+            (
+                400,
+                ContinuityEvent::RouteGuidance {
+                    guidance: CarPlayRouteGuidance {
+                        route_state: CarPlayRouteState::Active,
+                        maneuver: CarPlayManeuverType::RoundaboutExit { exit_number: 2 },
+                        distance_to_maneuver_m: Some(250),
+                        distance_units: Some(DistanceUnits::Meters),
+                        road_name: Some("Main St".into()),
+                        current_road_name: Some("Oak Ave".into()),
+                        destination_name: Some("Downtown".into()),
+                        speed_limit_kph: Some(50),
+                        eta_seconds: Some(420),
+                    },
+                },
+            ),
+            (
+                500,
+                ContinuityEvent::CallState {
+                    call: CarPlayCallState {
+                        status: CallStatus::Active,
+                        call_uuid: Some("00000000-0000-4000-8000-000000000001".into()),
+                        display_name: Some("Caller".into()),
+                        started_mono_ms: Some(500),
+                        direction: Some(CallDirection::Incoming),
+                        muted: false,
+                    },
+                },
+            ),
+            (
+                600,
+                ContinuityEvent::OemIconRequested {
+                    sizes_px: vec![120, 180, 256],
+                },
+            ),
+            (
+                700,
+                ContinuityEvent::LocationControl {
+                    active: true,
+                    mask: NmeaSentenceMask {
+                        gpgga: true,
+                        gprmc: true,
+                        gpvtg: false,
+                        gphdt: true,
+                    },
+                },
+            ),
+            (800, ContinuityEvent::NightModeAck { enabled: true }),
+            (
+                900,
+                ContinuityEvent::HidSetInputMode {
+                    uuid: "9a2b3c4d-1111-4222-8333-000000000002".into(),
+                    mode: HidInputMode::Scrolling,
+                },
+            ),
+            (
+                1000,
+                ContinuityEvent::DisableBluetooth {
+                    device_id: "02:00:00:00:00:01".into(),
+                },
+            ),
+            (1100, ContinuityEvent::AltAudioState { active: true }),
+            (
+                1200,
+                ContinuityEvent::RadioPriority {
+                    wifi_priority: true,
+                },
+            ),
+            (
+                1201,
+                ContinuityEvent::RadioPriority {
+                    wifi_priority: false,
+                },
+            ),
+            (
+                1300,
+                ContinuityEvent::DiagDump {
+                    uptime_ms: 1300,
+                    errors: 0,
+                    audio_trims: 1,
+                    coex_watchdogs: 0,
+                    sessions_connected: 1,
+                    ring_bytes: 128,
+                    truncated: false,
+                    lines: vec![
+                        "BOOT_STAGE stage=mdns_announced ts_us=50000 detail=_airplay._tcp".into(),
+                    ],
+                },
+            ),
+        ];
+
+        assert_eq!(golden_lines.len(), expected.len());
+        for (idx, ((ts_ms, evt), golden)) in expected.into_iter().zip(golden_lines).enumerate() {
+            let actual = ContinuityEnvelope::event(ts_ms, evt)
+                .to_ndjson_line()
+                .unwrap();
+            assert_eq!(
+                actual.trim(),
+                golden,
+                "golden event fixture mismatch on line {}",
+                idx + 1
+            );
+        }
+    }
+
+    #[test]
+    fn golden_ipc_v1_invalid_fixture_fails_closed() {
+        let fixture = include_str!("../../../fixtures/ipc_v1_invalid.ndjson");
+        let mut count = 0usize;
+        for (idx, line) in fixture.lines().enumerate() {
+            if line.trim().is_empty() {
+                continue;
+            }
+            assert!(
+                ContinuityEnvelope::from_ndjson_line(line).is_err(),
+                "invalid fixture line {} MUST fail closed: {line}",
+                idx + 1
+            );
+            count += 1;
+        }
+        assert!(count >= 10);
     }
 }

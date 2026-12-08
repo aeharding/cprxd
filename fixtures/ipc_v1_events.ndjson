@@ -1,0 +1,15 @@
+{"v":1,"ts_ms":100,"event":{"type":"hello","rx_version":"cprxd-0.1.0","capabilities":["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]}}
+{"v":1,"ts_ms":200,"event":{"type":"session_state","connected":true,"device_name":"Test Phone","wireless":true}}
+{"v":1,"ts_ms":201,"event":{"type":"session_state","connected":false,"wireless":true}}
+{"v":1,"ts_ms":300,"event":{"type":"modes_changed","snapshot":{"carplay_connected":true,"screen_owner":"controller","screen_permanent_owner":"controller","screen_borrowed":false,"main_audio_owner":"controller","main_audio_permanent_owner":"controller","main_audio_borrowed":false,"turn_by_turn":null,"phone_call":null,"speech":null,"reverse_active":false}}}
+{"v":1,"ts_ms":400,"event":{"type":"route_guidance","guidance":{"route_state":"active","maneuver":{"kind":"roundabout_exit","exit_number":2},"distance_to_maneuver_m":250,"distance_units":"meters","road_name":"Main St","current_road_name":"Oak Ave","destination_name":"Downtown","speed_limit_kph":50,"eta_seconds":420}}}
+{"v":1,"ts_ms":500,"event":{"type":"call_state","call":{"status":"active","call_uuid":"00000000-0000-4000-8000-000000000001","display_name":"Caller","started_mono_ms":500,"direction":"incoming","muted":false}}}
+{"v":1,"ts_ms":600,"event":{"type":"oem_icon_requested","sizes_px":[120,180,256]}}
+{"v":1,"ts_ms":700,"event":{"type":"location_control","active":true,"mask":{"gpgga":true,"gprmc":true,"gpvtg":false,"gphdt":true}}}
+{"v":1,"ts_ms":800,"event":{"type":"night_mode_ack","enabled":true}}
+{"v":1,"ts_ms":900,"event":{"type":"hid_set_input_mode","uuid":"9a2b3c4d-1111-4222-8333-000000000002","mode":"scrolling"}}
+{"v":1,"ts_ms":1000,"event":{"type":"disable_bluetooth","device_id":"02:00:00:00:00:01"}}
+{"v":1,"ts_ms":1100,"event":{"type":"alt_audio_state","active":true}}
+{"v":1,"ts_ms":1200,"event":{"type":"radio_priority","wifi_priority":true}}
+{"v":1,"ts_ms":1201,"event":{"type":"radio_priority","wifi_priority":false}}
+{"v":1,"ts_ms":1300,"event":{"type":"diag_dump","uptime_ms":1300,"errors":0,"audio_trims":1,"coex_watchdogs":0,"sessions_connected":1,"ring_bytes":128,"truncated":false,"lines":["BOOT_STAGE stage=mdns_announced ts_us=50000 detail=_airplay._tcp"]}}

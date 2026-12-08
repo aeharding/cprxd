@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Commander Knob wheel coalescer preserving strict spin-before-select ordering
-//! (`docs/GREENLIGHT_IPC_ABI.md` §6.1).
+//! (`docs/IPC_V1.md` §6.1).
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct KnobButtons {

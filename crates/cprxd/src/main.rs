@@ -11,7 +11,7 @@ use config::EnvConfig;
 use cprx_hap::aead;
 use cprx_hap::store::PairingStore;
 use cprx_hid::resampler::TouchResamplerConfig;
-use cprx_hid::udp_bridge::{DEFAULT_HID_UDP_ADDR, spawn_hid_udp_bridge};
+use cprx_hid::udp_bridge::spawn_hid_bridge;
 use cprx_iap2::bt_cache::parse_mac;
 use cprx_media::mixer::AudioMixerHandle;
 use cprx_mfi::MfiProvider;
@@ -46,15 +46,21 @@ pub const AIRPLAY_FEATURES_BASE: u64 = (1 << 7)   // SCREEN
     | (1 << 38); // HK_PAIRING_AND_ENCRYPT
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
+static DUMP_DIAG: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn handle_signal(_sig: libc::c_int) {
     SHUTDOWN.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn handle_sigusr1(_sig: libc::c_int) {
+    DUMP_DIAG.store(true, Ordering::SeqCst);
 }
 
 fn install_signal_handlers() {
     unsafe {
         libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGUSR1, handle_sigusr1 as *const () as libc::sighandler_t);
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 }
@@ -183,8 +189,6 @@ fn init_mfi_provider_async(cfg: &EnvConfig) -> Option<Arc<dyn MfiProvider>> {
 
 fn main() -> ExitCode {
     install_signal_handlers();
-    let cfg = EnvConfig::from_env();
-    log::set_verbose(cfg.verbose);
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -194,12 +198,35 @@ fn main() -> ExitCode {
              USAGE:\n\
                cprxd [OPTIONS]\n\n\
              OPTIONS:\n\
-               -h, --help            Print this usage message and exit\n\
-               -V, --version         Print version and NEON status\n\
-               --self-test           Run NEON ChaCha20-Poly1305 + MFi 2.0C self-tests\n\
-               --self-test-neon      Run ChaCha20-Poly1305 vector & throughput self-test\n\
-               --self-test-mfi       Run MFi 2.0C I2C certificate & signing self-test\n\n\
-             Configured via GL_* / GREENLIGHT_* environment variables.",
+               -h, --help                     Print this usage message and exit\n\
+               -V, --version                  Print version and NEON status\n\
+               --self-test                    Run NEON ChaCha20-Poly1305 + MFi 2.0C self-tests\n\
+               --self-test-neon               Run ChaCha20-Poly1305 vector & throughput self-test\n\
+               --self-test-mfi                Run MFi 2.0C I2C certificate & signing self-test\n\
+               --run-dir <dir>                Runtime socket directory (default /run/cprxd, mode 0750)\n\
+               --control-sock <path>          Unix SOCK_STREAM control socket (default <run-dir>/control.sock)\n\
+               --hid-sock <path>              Unix SOCK_DGRAM HID socket (default <run-dir>/hid.sock)\n\
+               --vpu-sock <path>              H.264 Annex-B video sink socket (e.g. /run/mzd/vpu-stream.sock)\n\
+               --bt-coex-path <auto|none|p>   Wi-Fi/BT coex mode (default auto; use 'none' when host owns sysfs)\n\
+               --width <px>                   Display width in pixels (320..=3840, default 800)\n\
+               --height <px>                  Display height in pixels (240..=2160, default 480)\n\
+               --bose-split / --no-bose-split Enable/disable 20 ms Bose L-nav / R-media split (default off)\n\
+               --debug-udp                    Also bind opt-in loopback UDP :49876/:49877 for debug injectors\n\
+               --iface <ifname>               Wi-Fi AP interface (default wlan0)\n\
+               --hci <hci>                    BlueZ HCI adapter (default hci0)\n\
+               --ssid <ssid>                  Wi-Fi AP SSID advertised via iAP2 (passphrase via CPRX_PASS/GL_PASS)\n\
+               --name <alias>                 Accessory / Bluetooth friendly name (default CarPlay)\n\
+               --alsa-dev <dev>               ALSA playback/capture device (default hw:0,0)\n\
+               --rtsp-port <port>             AirPlay RTSP control TCP port (default 7000)\n\
+               --mfi-bus <path>               MFi 2.0C I2C device path (default /dev/i2c-2)\n\
+               --homekit <path>               Persistent HAP identity store (.bin or .json)\n\
+               --bt-cache <path>              Cached last-paired BT MAC file\n\
+               --oem-icon-dir <dir>           Directory of validated square OEM return icon PNGs\n\
+               --oem-icon-label <label>       Label under OEM return icon (default Car)\n\
+               --decoder <path>               Optional fallback H.264 decoder binary if --vpu-sock is absent\n\
+               -v, --verbose                  Enable verbose INFO logs\n\n\
+             Configured via CLI flags, CPRX_* env vars, and backward-compatible GL_* aliases (docs/IPC_V1.md).\n\
+             Send SIGUSR1 or Control command DumpDiag to dump the bounded 64 KiB flight recorder.",
             env!("CARGO_PKG_VERSION")
         );
         return ExitCode::SUCCESS;
@@ -212,6 +239,14 @@ fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
+    let cfg = match EnvConfig::from_env_and_args(&args[1..]) {
+        Ok(c) => c,
+        Err(e) => {
+            cprx_err!("CLI config error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    log::set_verbose(cfg.verbose);
     if args.iter().any(|a| a == "--self-test-neon") {
         return run_self_test_neon();
     }
@@ -227,12 +262,18 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} iface={} hci={} rtsp_port={} primary_input={:?} ev_stop_wait={} alsa_dev={} bose_nav_split={} bt_agent={} bt_disc={}",
+        "version={} neon={} iface={} hci={} rtsp_port={} geom={}x{} coex={:?} run_dir={} vpu_sock={} debug_udp={} primary_input={:?} ev_stop_wait={} alsa_dev={} bose_nav_split={} bt_agent={} bt_disc={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg.iface,
         cfg.hci,
         cfg.rtsp_port,
+        cfg.display_width,
+        cfg.display_height,
+        cfg.bt_coex_mode,
+        cfg.run_dir.display(),
+        cfg.vpu_stream_sock.display(),
+        cfg.debug_udp,
         cfg.primary_input,
         cfg.ev_stop_wait,
         cfg.alsa_dev,
@@ -240,6 +281,13 @@ fn main() -> ExitCode {
         cfg.bt_manage_agent,
         cfg.bt_manage_discoverable
     );
+
+    if let Err(e) = ipc::ensure_run_dir(&cfg.run_dir) {
+        cprx_err!(
+            "Failed to prepare run_dir {}: {e}",
+            cfg.run_dir.display()
+        );
+    }
 
     if let Err(e) = aead::self_test() {
         cprx_err!("AEAD self-test failed: {e}");
@@ -292,7 +340,7 @@ fn main() -> ExitCode {
         session_ctl.clone(),
     );
 
-    // 1. Start Continuity NDJSON IPC client loop (/run/greenlight/carplay-continuity.sock)
+    // 1. Start Control NDJSON IPC server loop (/run/cprxd/control.sock, 0660)
     spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop));
 
     // 1a. Start shared 48 kHz stereo real-time ALSA mixer (lazy open/close + AltAudioState + Bose L/R split)
@@ -331,15 +379,20 @@ fn main() -> ExitCode {
         state.set_audio_mixer(mixer);
     }
 
-    // 1b. Start 127.0.0.1:49876 UDP HID bridge + 50->60 Hz PLL-locked PWL-EMA touch resampler
+    // 1b. Start Unix SOCK_DGRAM HID bridge (/run/cprxd/hid.sock, 0660) + optional --debug-udp
+    //     with 50->60 Hz PLL-locked PWL-EMA touch resampler
     let rs_cfg = TouchResamplerConfig {
         enabled: cfg.touch_resample,
         multitouch: cfg.hid_mt,
         latency_us: cfg.touch_rs_latency_us,
         max_pred_us: cfg.touch_rs_max_pred_us,
+        display_width: cfg.display_width,
+        display_height: cfg.display_height,
     };
-    if let Err(e) = spawn_hid_udp_bridge(
-        DEFAULT_HID_UDP_ADDR,
+    let debug_udp_hid = cfg.debug_udp.then_some(cfg.hid_udp_addr.as_str());
+    if let Err(e) = spawn_hid_bridge(
+        Some(&cfg.hid_sock),
+        debug_udp_hid,
         rs_cfg,
         cfg.touch_rs_phase_us,
         Arc::clone(&state.pll),
@@ -348,11 +401,18 @@ fn main() -> ExitCode {
         },
         Arc::clone(&stop),
     ) {
-        cprx_err!("HID UDP bridge bind failed on {DEFAULT_HID_UDP_ADDR}: {e}");
+        cprx_err!(
+            "HID bridge bind failed on {}: {e}",
+            cfg.hid_sock.display()
+        );
     } else {
         cprx_life!(
-            "HID_UDP_LISTENING",
-            "addr={DEFAULT_HID_UDP_ADDR} resample={} mt={} coalesce={}",
+            "HID_LISTENING",
+            "unix={} debug_udp={:?} geom={}x{} resample={} mt={} coalesce={}",
+            cfg.hid_sock.display(),
+            debug_udp_hid,
+            cfg.display_width,
+            cfg.display_height,
             cfg.touch_resample,
             cfg.hid_mt,
             cfg.touch_coalesce
@@ -404,7 +464,7 @@ fn main() -> ExitCode {
         let mdns_cfg = MdnsServiceConfig {
             iface: cfg.iface.clone(),
             instance_name: cfg.bt_alias.clone(),
-            host_label: "Greenlight".into(),
+            host_label: "cprxd".into(),
             port: cfg.rtsp_port,
             device_id_mac: wifi_mac_upper,
             features: AIRPLAY_FEATURES_BASE,
@@ -556,6 +616,9 @@ fn main() -> ExitCode {
     state.prewarm_info_cache();
 
     while !SHUTDOWN.load(Ordering::Relaxed) {
+        if DUMP_DIAG.swap(false, Ordering::SeqCst) {
+            state.dump_diag(false);
+        }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
 
