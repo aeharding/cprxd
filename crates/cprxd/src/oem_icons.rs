@@ -79,7 +79,12 @@ pub fn validate_oem_png(bytes: &[u8]) -> Result<u16, &'static str> {
     if w == 0 || w != h || !OEM_ICON_SIZES_PX.iter().any(|&s| u32::from(s) == w) {
         return Err("PNG dimensions must be square 120/180/256 px");
     }
-    if bit_depth != 8 || !matches!(color_type, 2 | 6) || compression != 0 || filter != 0 || interlace != 0 {
+    if bit_depth != 8
+        || !matches!(color_type, 2 | 6)
+        || compression != 0
+        || filter != 0
+        || interlace != 0
+    {
         return Err("PNG must be 8-bit non-interlaced RGB/RGBA");
     }
 
@@ -87,9 +92,13 @@ pub fn validate_oem_png(bytes: &[u8]) -> Result<u16, &'static str> {
     let mut saw_idat = false;
     let mut saw_iend = false;
     while off + 12 <= bytes.len() {
-        let clen = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]]) as usize;
+        let clen = u32::from_be_bytes([bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]])
+            as usize;
         let ctype = &bytes[off + 4..off + 8];
-        let crc_start = off.checked_add(8).and_then(|v| v.checked_add(clen)).ok_or("chunk overflow")?;
+        let crc_start = off
+            .checked_add(8)
+            .and_then(|v| v.checked_add(clen))
+            .ok_or("chunk overflow")?;
         let next = crc_start.checked_add(4).ok_or("chunk overflow")?;
         if next > bytes.len() {
             return Err("truncated PNG chunk");
@@ -122,7 +131,10 @@ pub fn validate_oem_png(bytes: &[u8]) -> Result<u16, &'static str> {
 }
 
 /// Loads one validated regular-file OEM icon (rejecting symlinks and `..` traversal).
-pub fn load_oem_icon_file(path: &Path, prerendered: bool) -> Result<ValidatedOemIcon, &'static str> {
+pub fn load_oem_icon_file(
+    path: &Path,
+    prerendered: bool,
+) -> Result<ValidatedOemIcon, &'static str> {
     let path_str = path.to_str().ok_or("non-utf8 icon path")?;
     validate_path(path_str)?;
     let link_meta = fs::symlink_metadata(path).map_err(|_| "stat icon failed")?;
@@ -157,12 +169,11 @@ pub fn load_oem_icon_file(path: &Path, prerendered: bool) -> Result<ValidatedOem
     })
 }
 
-/// Scans `dir` for standard `carplay-mazda-oem-{120,180,256}.png` or `oem-{120,180,256}.png`.
+/// Scans `dir` for standard `carplay-oem-{120,180,256}.png` or `oem-{120,180,256}.png`.
 pub fn load_oem_icons_from_dir(dir: &Path) -> Vec<ValidatedOemIcon> {
     let mut out = Vec::new();
     for size in OEM_ICON_SIZES_PX {
         let candidates = [
-            dir.join(format!("carplay-mazda-oem-{size}.png")),
             dir.join(format!("carplay-oem-{size}.png")),
             dir.join(format!("oem-{size}.png")),
         ];
@@ -214,7 +225,7 @@ mod tests {
         bad[20] ^= 0x01;
         assert!(validate_oem_png(&bad).is_err());
 
-        assert!(validate_path("/usr/share/greenlight/../etc/passwd").is_err());
-        assert!(validate_path("/usr/share/greenlight/assets/icon.png").is_ok());
+        assert!(validate_path("/usr/share/cprxd/../etc/passwd").is_err());
+        assert!(validate_path("/usr/share/cprxd/assets/icon.png").is_ok());
     }
 }

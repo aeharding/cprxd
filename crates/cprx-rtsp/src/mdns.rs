@@ -2,11 +2,11 @@
 //! Clean-room RFC 6762 / RFC 6763 mDNS responder (`_airplay._tcp.local.`) and
 //! `_carplay-ctrl._tcp.local.` browser (`docs/WIRE_SPEC.md` §6).
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(target_os = "linux")]
 use crate::netinfo::{IfaceNetInfo, query_iface};
 #[cfg(target_os = "linux")]
 use std::io;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(target_os = "linux")]
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 #[cfg(target_os = "linux")]
@@ -137,7 +137,14 @@ pub fn build_airplay_response(
     if !goodbye {
         let mut rdata = Vec::new();
         push_dns_name(&mut rdata, AIRPLAY_SERVICE);
-        push_rr(&mut answers, DNSSD_SERVICES_ENUM, TYPE_PTR, CLASS_IN, ttl_long, &rdata);
+        push_rr(
+            &mut answers,
+            DNSSD_SERVICES_ENUM,
+            TYPE_PTR,
+            CLASS_IN,
+            ttl_long,
+            &rdata,
+        );
         ancount += 1;
     }
 
@@ -145,7 +152,14 @@ pub fn build_airplay_response(
     {
         let mut rdata = Vec::new();
         push_dns_name(&mut rdata, &inst_fqdn);
-        push_rr(&mut answers, AIRPLAY_SERVICE, TYPE_PTR, CLASS_IN, ttl_long, &rdata);
+        push_rr(
+            &mut answers,
+            AIRPLAY_SERVICE,
+            TYPE_PTR,
+            CLASS_IN,
+            ttl_long,
+            &rdata,
+        );
         ancount += 1;
     }
 
@@ -156,7 +170,14 @@ pub fn build_airplay_response(
         rdata.extend_from_slice(&0u16.to_be_bytes()); // weight
         rdata.extend_from_slice(&cfg.port.to_be_bytes());
         push_dns_name(&mut rdata, &host_fqdn);
-        push_rr(&mut answers, &inst_fqdn, TYPE_SRV, CLASS_IN_FLUSH, ttl_short, &rdata);
+        push_rr(
+            &mut answers,
+            &inst_fqdn,
+            TYPE_SRV,
+            CLASS_IN_FLUSH,
+            ttl_short,
+            &rdata,
+        );
         ancount += 1;
     }
 
@@ -169,19 +190,40 @@ pub fn build_airplay_response(
             rdata.push(len as u8);
             rdata.extend_from_slice(&b[..len]);
         }
-        push_rr(&mut answers, &inst_fqdn, TYPE_TXT, CLASS_IN_FLUSH, ttl_long, &rdata);
+        push_rr(
+            &mut answers,
+            &inst_fqdn,
+            TYPE_TXT,
+            CLASS_IN_FLUSH,
+            ttl_long,
+            &rdata,
+        );
         ancount += 1;
     }
 
     // 5. A <host>.local
     if let Some(v4) = ipv4 {
-        push_rr(&mut answers, &host_fqdn, TYPE_A, CLASS_IN_FLUSH, ttl_short, &v4.octets());
+        push_rr(
+            &mut answers,
+            &host_fqdn,
+            TYPE_A,
+            CLASS_IN_FLUSH,
+            ttl_short,
+            &v4.octets(),
+        );
         ancount += 1;
     }
 
     // 6. AAAA <host>.local
     if let Some(v6) = ipv6 {
-        push_rr(&mut answers, &host_fqdn, TYPE_AAAA, CLASS_IN_FLUSH, ttl_short, &v6.octets());
+        push_rr(
+            &mut answers,
+            &host_fqdn,
+            TYPE_AAAA,
+            CLASS_IN_FLUSH,
+            ttl_short,
+            &v6.octets(),
+        );
         ancount += 1;
     }
 
@@ -747,9 +789,7 @@ where
                 thread::sleep(Duration::from_millis(20));
             };
 
-            if cfg.device_id_mac.is_empty()
-                || cfg.device_id_mac == "02:00:00:00:00:01"
-            {
+            if cfg.device_id_mac.is_empty() || cfg.device_id_mac == "02:00:00:00:00:01" {
                 cfg.device_id_mac = info.mac_upper_colon();
             }
 
@@ -762,12 +802,8 @@ where
             let mut sock_v4 = cur_ipv4.and_then(|v4| bind_mdns_v4(cur_if_index, v4).ok());
 
             let mcast_v4 = SocketAddr::V4(SocketAddrV4::new(MDNS_MCAST_V4, MDNS_PORT));
-            let mut mcast_v6 = SocketAddr::V6(SocketAddrV6::new(
-                MDNS_MCAST_V6,
-                MDNS_PORT,
-                0,
-                cur_if_index,
-            ));
+            let mut mcast_v6 =
+                SocketAddr::V6(SocketAddrV6::new(MDNS_MCAST_V6, MDNS_PORT, 0, cur_if_index));
 
             let send_announce = |v4_sock: &Option<UdpSocket>,
                                  v6_sock: &Option<UdpSocket>,
@@ -866,7 +902,9 @@ where
                                 && last_ctrl_announce
                                     .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
                             {
-                                send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                                send_announce(
+                                    &sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false,
+                                );
                                 last_ctrl_announce = Some(Instant::now());
                             }
                             on_ctrl_peer(ctrl);
@@ -890,7 +928,9 @@ where
                                 && last_ctrl_announce
                                     .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
                             {
-                                send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                                send_announce(
+                                    &sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false,
+                                );
                                 last_ctrl_announce = Some(Instant::now());
                             }
                             on_ctrl_peer(ctrl);
@@ -927,9 +967,7 @@ where
                         {
                             sock_v4 = bind_mdns_v4(cur_if_index, v4).ok();
                         }
-                        if (sock_v6.is_none() || v6_changed || if_changed)
-                            && cur_ipv6.is_some()
-                        {
+                        if (sock_v6.is_none() || v6_changed || if_changed) && cur_ipv6.is_some() {
                             sock_v6 = bind_mdns_v6(cur_if_index).ok();
                         }
                         if is_idle() {
@@ -944,7 +982,8 @@ where
                 // (150 / 300 / 500 / 800 ms), then 300 ms while boosted, 1500 ms steady idle.
                 if is_idle() {
                     if burst_idx < BURST_SCHEDULE_MS.len()
-                        && burst_origin.elapsed() >= Duration::from_millis(BURST_SCHEDULE_MS[burst_idx])
+                        && burst_origin.elapsed()
+                            >= Duration::from_millis(BURST_SCHEDULE_MS[burst_idx])
                     {
                         burst_idx += 1;
                         send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
@@ -991,13 +1030,13 @@ mod tests {
     fn sample_cfg() -> MdnsServiceConfig {
         MdnsServiceConfig {
             iface: "wlan0".into(),
-            instance_name: "Greenlight".into(),
-            host_label: "Greenlight".into(),
+            instance_name: "CarPlay".into(),
+            host_label: "cprxd".into(),
             port: 7000,
             device_id_mac: "02:11:22:33:44:56".into(),
             features: 0x0000_C061_6817_8280,
             flags: 0x04,
-            model: "Greenlight,1".into(),
+            model: "CarPlay".into(),
             srcvers: "366.0".into(),
             protovers: "1.1".into(),
             pi_uuid: "11111111-2222-4333-8444-555555555555".into(),
@@ -1011,7 +1050,9 @@ mod tests {
         assert_eq!(cfg.features_txt_value(), "0x68178280,0xC061");
 
         let v4 = Some(Ipv4Addr::new(192, 168, 50, 1));
-        let v6 = Some(Ipv6Addr::new(0xfe80, 0, 0, 0, 0x0211, 0x22ff, 0xfe33, 0x4456));
+        let v6 = Some(Ipv6Addr::new(
+            0xfe80, 0, 0, 0, 0x0211, 0x22ff, 0xfe33, 0x4456,
+        ));
         let pkt = build_airplay_response(&cfg, v4, v6, false);
         assert!(pkt.len() > 120);
         // Header flags = 0x8400, ANCOUNT = 6 (services PTR, airplay PTR, SRV, TXT, A, AAAA)
@@ -1034,7 +1075,14 @@ mod tests {
 
         let mut ptr_rd = Vec::new();
         push_dns_name(&mut ptr_rd, inst);
-        push_rr(&mut answers, CARPLAY_CTRL_SERVICE, TYPE_PTR, CLASS_IN, 120, &ptr_rd);
+        push_rr(
+            &mut answers,
+            CARPLAY_CTRL_SERVICE,
+            TYPE_PTR,
+            CLASS_IN,
+            120,
+            &ptr_rd,
+        );
 
         let mut srv_rd = Vec::new();
         srv_rd.extend_from_slice(&[0, 0, 0, 0]);
@@ -1048,7 +1096,14 @@ mod tests {
         push_rr(&mut answers, inst, TYPE_TXT, CLASS_IN_FLUSH, 120, &txt_rd);
 
         let ip6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 1, 2, 3, 4);
-        push_rr(&mut answers, host, TYPE_AAAA, CLASS_IN_FLUSH, 120, &ip6.octets());
+        push_rr(
+            &mut answers,
+            host,
+            TYPE_AAAA,
+            CLASS_IN_FLUSH,
+            120,
+            &ip6.octets(),
+        );
 
         let mut pkt = vec![0, 0, 0x84, 0x00, 0, 0, 0, 4, 0, 0, 0, 0];
         pkt.extend_from_slice(&answers);
@@ -1076,18 +1131,29 @@ mod tests {
         pkt1.extend_from_slice(&ans1);
 
         let sender = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0x11, 0x22, 0x33, 0x44));
-        let peer1 = cache.ingest(&pkt1, Some(sender)).expect("resolve via sender_ip");
+        let peer1 = cache
+            .ingest(&pkt1, Some(sender))
+            .expect("resolve via sender_ip");
         assert_eq!(peer1.port, 50867);
         assert_eq!(peer1.addrs, vec![sender]);
 
         // Packet 2: AAAA arrives separately -> updates resolved peer with advertised IPv6!
         let ip6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd);
         let mut ans2 = Vec::new();
-        push_rr(&mut ans2, host, TYPE_AAAA, CLASS_IN_FLUSH, 120, &ip6.octets());
+        push_rr(
+            &mut ans2,
+            host,
+            TYPE_AAAA,
+            CLASS_IN_FLUSH,
+            120,
+            &ip6.octets(),
+        );
         let mut pkt2 = vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
         pkt2.extend_from_slice(&ans2);
 
-        let peer2 = cache.ingest(&pkt2, Some(sender)).expect("resolve via cached SRV + AAAA");
+        let peer2 = cache
+            .ingest(&pkt2, Some(sender))
+            .expect("resolve via cached SRV + AAAA");
         assert_eq!(peer2.port, 50867);
         assert_eq!(peer2.addrs, vec![IpAddr::V6(ip6)]);
     }

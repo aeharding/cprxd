@@ -10,7 +10,6 @@ use std::net::{TcpListener, TcpStream};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
@@ -162,74 +161,27 @@ fn read_be_nal_len(slice: &[u8]) -> usize {
     v
 }
 
-enum VpuSink {
-    Unix(UnixStream),
-    ChildPipe {
-        child: Child,
-        stdin: Option<ChildStdin>,
-    },
-}
-
-impl Drop for VpuSink {
-    fn drop(&mut self) {
-        if let Self::ChildPipe { child, stdin } = self {
-            // Close stdin first so the fallback decoder observes EOF, then reap cleanly (zero zombies).
-            let _ = stdin.take();
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
+struct VpuSink(UnixStream);
 
 impl VpuSink {
-    fn open(sock_path: &Path, fallback_decoder: &Path) -> io::Result<Self> {
-        match UnixStream::connect(sock_path) {
-            Ok(sock) => {
-                let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
-                let snd = VPU_SOCK_SNDBUF;
-                unsafe {
-                    libc::setsockopt(
-                        sock.as_raw_fd(),
-                        libc::SOL_SOCKET,
-                        libc::SO_SNDBUF,
-                        &snd as *const _ as *const libc::c_void,
-                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                    );
-                }
-                Ok(Self::Unix(sock))
-            }
-            Err(e) => {
-                if fallback_decoder.is_file() {
-                    let mut child = Command::new(fallback_decoder)
-                        .stdin(Stdio::piped())
-                        .spawn()?;
-                    let stdin = child
-                        .stdin
-                        .take()
-                        .ok_or_else(|| io::Error::other("decoder stdin unavailable"))?;
-                    #[cfg(target_os = "linux")]
-                    unsafe {
-                        libc::fcntl(stdin.as_raw_fd(), libc::F_SETPIPE_SZ, VPU_SOCK_SNDBUF);
-                    }
-                    Ok(Self::ChildPipe {
-                        child,
-                        stdin: Some(stdin),
-                    })
-                } else {
-                    Err(e)
-                }
-            }
+    fn open(sock_path: &Path) -> io::Result<Self> {
+        let sock = UnixStream::connect(sock_path)?;
+        let _ = sock.set_write_timeout(Some(Duration::from_millis(500)));
+        let snd = VPU_SOCK_SNDBUF;
+        unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                &snd as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
         }
+        Ok(Self(sock))
     }
 
     fn write_frame(&mut self, framed: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Unix(s) => s.write_all(framed),
-            Self::ChildPipe { stdin, .. } => stdin
-                .as_mut()
-                .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "decoder stdin closed"))?
-                .write_all(framed),
-        }
+        self.0.write_all(framed)
     }
 }
 
@@ -238,7 +190,6 @@ pub struct ScreenStreamConfig {
     pub shared_secret: [u8; 32],
     pub stream_connection_id: u64,
     pub vpu_stream_sock: PathBuf,
-    pub fallback_decoder: PathBuf,
     pub screen_rcvbuf: u32,
 }
 
@@ -384,7 +335,7 @@ fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
                 std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
             );
         }
-        // Leave SO_RCVBUF unlocked (Linux TCP DRS) unless explicitly overridden via GL_SCREEN_RCVBUF > 0
+        // Leave SO_RCVBUF unlocked (Linux TCP DRS) unless explicitly overridden via CPRX_SCREEN_RCVBUF > 0
         if rcvbuf > 0 {
             let sz = rcvbuf as libc::c_int;
             libc::setsockopt(
@@ -431,7 +382,11 @@ fn mono_us() -> u64 {
     0
 }
 
-fn read_exact_stoppable(stream: &mut TcpStream, buf: &mut [u8], stop: &AtomicBool) -> io::Result<bool> {
+fn read_exact_stoppable(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    stop: &AtomicBool,
+) -> io::Result<bool> {
     let fd = stream.as_raw_fd();
     let mut off = 0usize;
     let mut stalled_ticks = 0u8;
@@ -545,12 +500,9 @@ where
             let mut frame_counter: u64 = 0;
             let mut first_idr_seen = false;
 
-            let mut vpu_sink = match VpuSink::open(&cfg.vpu_stream_sock, &cfg.fallback_decoder) {
+            let mut vpu_sink = match VpuSink::open(&cfg.vpu_stream_sock) {
                 Ok(s) => {
-                    on_vpu_attached(match s {
-                        VpuSink::Unix(_) => "direct",
-                        VpuSink::ChildPipe { .. } => "spawn",
-                    });
+                    on_vpu_attached("direct");
                     Some(s)
                 }
                 Err(e) => {
@@ -692,8 +644,7 @@ where
                             &mut vpu_buf,
                         ) {
                             if vpu_sink.is_none()
-                                && let Ok(s) =
-                                    VpuSink::open(&cfg.vpu_stream_sock, &cfg.fallback_decoder)
+                                && let Ok(s) = VpuSink::open(&cfg.vpu_stream_sock)
                             {
                                 on_vpu_attached("reconnect");
                                 vpu_sink = Some(s);

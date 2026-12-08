@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Network interface inspection (`GL_IFACE` MAC, IPv4, non-tentative IPv6 `fe80::`, ifindex).
+//! Network interface inspection (`CPRX_IFACE` MAC, IPv4, non-tentative IPv6 `fe80::`, ifindex).
 
 use std::ffi::CString;
 use std::fs;
@@ -115,7 +115,8 @@ fn query_iface_ipv4(iface: &str) -> Option<Ipv4Addr> {
     if rc < 0 {
         return None;
     }
-    let sa = unsafe { &*(&ifr.ifr_ifru.ifru_addr as *const libc::sockaddr as *const libc::sockaddr_in) };
+    let sa =
+        unsafe { &*(&ifr.ifr_ifru.ifru_addr as *const libc::sockaddr as *const libc::sockaddr_in) };
     Some(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)))
 }
 

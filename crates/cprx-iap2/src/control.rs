@@ -550,11 +550,13 @@ mod tests {
 
     #[test]
     fn vector_3_location_information_exact_bytes() {
-        let frame = Iap2ControlSession::encode_location_information(&[
-            "$GPHDT,180.5,T*39\r\n".to_string(),
-        ]);
+        let frame =
+            Iap2ControlSession::encode_location_information(&["$GPHDT,180.5,T*39\r\n".to_string()]);
         assert_eq!(frame.len(), 30);
-        assert_eq!(&frame[0..10], &[0x40, 0x40, 0x00, 0x1E, 0xFF, 0xFB, 0x00, 0x18, 0x00, 0x00]);
+        assert_eq!(
+            &frame[0..10],
+            &[0x40, 0x40, 0x00, 0x1E, 0xFF, 0xFB, 0x00, 0x18, 0x00, 0x00]
+        );
         assert_eq!(&frame[10..29], b"$GPHDT,180.5,T*39\r\n");
         assert_eq!(frame[29], 0x00);
     }
@@ -564,15 +566,15 @@ mod tests {
         let mfi = MockMfiProvider::new(vec![0x30; 128], vec![0xAA; 128]);
         let cfg = Iap2SessionConfig {
             mode: Iap2TransportMode::BluetoothBootstrap,
-            name: "Greenlight".into(),
-            model: "Greenlight-Gen1".into(),
-            manufacturer: "Greenlight".into(),
+            name: "CarPlay".into(),
+            model: "cprxd-1".into(),
+            manufacturer: "cprxd".into(),
             serial: "GL00112233".into(),
             firmware_version: "0.1.0".into(),
             hardware_version: "1.0".into(),
             bt_mac: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
             wifi_bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
-            wifi_ssid: "Greenlight-CarPlay".into(),
+            wifi_ssid: "CarPlay-AP".into(),
             wifi_passphrase: "test-passphrase-123".into(),
             wifi_channel: 6,
             enable_location: true,
@@ -607,7 +609,10 @@ mod tests {
         assert!(id_msg.find(0x0014).is_some());
         assert!(id_msg.find(0x0018).is_some());
         assert!(id_msg.find(0x001B).is_none());
-        assert!(id_msg.find(0x0016).is_none(), "BT bootstrap must not declare Wi-Fi Location");
+        assert!(
+            id_msg.find(0x0016).is_none(),
+            "BT bootstrap must not declare Wi-Fi Location"
+        );
 
         // 4. RequestAccessoryWiFiConfigurationInformation -> 0x5703
         let (out, evs) = sess
@@ -616,8 +621,11 @@ mod tests {
         assert_eq!(evs, vec![Iap2Event::WifiCredentialsSent]);
         let wifi = CsmMessage::decode(&out[0]).unwrap();
         assert_eq!(wifi.msg_id, MSG_WIFI_CONFIG_INFO);
-        assert_eq!(wifi.find(0x0000).unwrap(), &[0x02, 0x11, 0x22, 0x33, 0x44, 0x56]);
-        assert_eq!(wifi.find_str(0x0001).as_deref(), Some("Greenlight-CarPlay"));
+        assert_eq!(
+            wifi.find(0x0000).unwrap(),
+            &[0x02, 0x11, 0x22, 0x33, 0x44, 0x56]
+        );
+        assert_eq!(wifi.find_str(0x0001).as_deref(), Some("CarPlay-AP"));
         assert_eq!(wifi.find_u8(0x0003), Some(0x02));
         assert_eq!(wifi.find_u8(0x0004), Some(6));
 

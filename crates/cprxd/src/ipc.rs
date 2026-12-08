@@ -215,7 +215,9 @@ pub enum CarPlayManeuverType {
     UTurnLeft,
     #[allow(dead_code)]
     UTurnRight,
-    RoundaboutExit { exit_number: u8 },
+    RoundaboutExit {
+        exit_number: u8,
+    },
     MergeLeft,
     MergeRight,
     KeepLeft,
@@ -296,14 +298,30 @@ pub enum HidInputMode {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContinuityCommand {
-    SetNightMode { enabled: bool },
-    ChangeModes { request: ModeChangeRequest },
-    RequestUi { url: String },
+    SetNightMode {
+        enabled: bool,
+    },
+    ChangeModes {
+        request: ModeChangeRequest,
+    },
+    RequestUi {
+        url: String,
+    },
     RequestKeyframe,
-    SendHid { action: CarPlayHidAction },
-    SetOemIcons { label: String, icons: Vec<OemIconDescriptor> },
-    SendLocation { fix: GnssFix, nmea_sentences: Vec<String> },
-    SetNavGain { gain_db: f32 },
+    SendHid {
+        action: CarPlayHidAction,
+    },
+    SetOemIcons {
+        label: String,
+        icons: Vec<OemIconDescriptor>,
+    },
+    SendLocation {
+        fix: GnssFix,
+        nmea_sentences: Vec<String>,
+    },
+    SetNavGain {
+        gain_db: f32,
+    },
     DisconnectSession {
         #[serde(default)]
         clear_bt_last: bool,
@@ -311,7 +329,6 @@ pub enum ContinuityCommand {
         bt_mac: Option<String>,
     },
     SetPairingMode {
-        #[serde(alias = "enabled")]
         active: bool,
     },
     ForgetDevice {
@@ -571,7 +588,10 @@ pub fn bind_unix_stream_safe(path: &Path) -> io::Result<UnixListener> {
             if !meta.file_type().is_socket() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!("refusing to unlink non-socket control path: {}", path.display()),
+                    format!(
+                        "refusing to unlink non-socket control path: {}",
+                        path.display()
+                    ),
                 ));
             }
             fs::remove_file(path)?;
@@ -643,9 +663,7 @@ impl ControlPeer {
             match self.stream.read(&mut tmp) {
                 Ok(0) => return PeerReadOutcome::Disconnect,
                 Ok(n) => {
-                    if self.read_buf.len() + n > MAX_IPC_LINE_BYTES
-                        && !tmp[..n].contains(&b'\n')
-                    {
+                    if self.read_buf.len() + n > MAX_IPC_LINE_BYTES && !tmp[..n].contains(&b'\n') {
                         self.read_buf.clear();
                         return PeerReadOutcome::Disconnect;
                     }
@@ -738,19 +756,22 @@ impl ControlServer {
         let Ok(line) = ContinuityEnvelope::event(ts_ms, evt.clone()).to_ndjson_line() else {
             return;
         };
-        self.clients.retain_mut(|peer| peer.write_line(&line).is_ok());
+        self.clients
+            .retain_mut(|peer| peer.write_line(&line).is_ok());
     }
 
     /// Drains all queued valid commands from connected clients, rejecting invalid lines fail-closed
     /// and removing disconnected or misbehaving (>16 KiB) peers.
     pub fn poll_commands(&mut self) -> Vec<ContinuityCommand> {
         let mut out = Vec::new();
-        self.clients.retain_mut(|peer| loop {
-            match peer.poll_next() {
-                PeerReadOutcome::Command(cmd) => out.push(cmd),
-                PeerReadOutcome::InvalidLine => continue,
-                PeerReadOutcome::WouldBlock => return true,
-                PeerReadOutcome::Disconnect => return false,
+        self.clients.retain_mut(|peer| {
+            loop {
+                match peer.poll_next() {
+                    PeerReadOutcome::Command(cmd) => out.push(cmd),
+                    PeerReadOutcome::InvalidLine => continue,
+                    PeerReadOutcome::WouldBlock => return true,
+                    PeerReadOutcome::Disconnect => return false,
+                }
             }
         });
         out
@@ -791,7 +812,8 @@ mod tests {
             r#"{"v":1,"ts_ms":101,"event":{"type":"radio_priority","wifi_priority":true}}"#
         );
 
-        let cmd_json = r#"{"v":1,"ts_ms":2200,"cmd":{"type":"send_hid","action":{"kind":"acHomePulse"}}}"#;
+        let cmd_json =
+            r#"{"v":1,"ts_ms":2200,"cmd":{"type":"send_hid","action":{"kind":"acHomePulse"}}}"#;
         let parsed = ContinuityEnvelope::from_ndjson_line(cmd_json).unwrap();
         assert_eq!(
             parsed.body,
@@ -800,7 +822,7 @@ mod tests {
             })
         );
 
-        // New Fork B commands parse cleanly (including enabled alias on set_pairing_mode)
+        // New Fork B commands parse cleanly (strict canonical `active` field only; `enabled` rejected)
         assert_eq!(
             ContinuityEnvelope::from_ndjson_line(
                 r#"{"v":1,"ts_ms":2300,"cmd":{"type":"set_pairing_mode","active":true}}"#
@@ -809,13 +831,11 @@ mod tests {
             .body,
             ContinuityMessage::Command(ContinuityCommand::SetPairingMode { active: true })
         );
-        assert_eq!(
+        assert!(
             ContinuityEnvelope::from_ndjson_line(
                 r#"{"v":1,"ts_ms":2300,"cmd":{"type":"set_pairing_mode","enabled":true}}"#
             )
-            .unwrap()
-            .body,
-            ContinuityMessage::Command(ContinuityCommand::SetPairingMode { active: true })
+            .is_err()
         );
         assert_eq!(
             ContinuityEnvelope::from_ndjson_line(
@@ -890,7 +910,11 @@ mod tests {
         // Bind real control.sock with 0660 perms
         let sock_path = dir.join("control.sock");
         let mut srv = ControlServer::bind(&sock_path).unwrap();
-        let mode = fs::symlink_metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        let mode = fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o660);
 
         // Idle accept_pending must NOT invoke initial_events_fn (zero idle allocs/locks)
@@ -938,7 +962,10 @@ mod tests {
             )
             .unwrap();
         let cmds = srv.poll_commands();
-        assert_eq!(cmds, vec![ContinuityCommand::SetPairingMode { active: true }]);
+        assert_eq!(
+            cmds,
+            vec![ContinuityCommand::SetPairingMode { active: true }]
+        );
 
         // Server broadcasts RadioPriority event
         srv.broadcast_event(

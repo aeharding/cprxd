@@ -4,10 +4,9 @@
 use crate::config::{AcHomeMode, BtCoexMode, EnvConfig, KnobMode};
 use crate::ipc::{
     CallDirection, CallStatus, CarPlayCallState, CarPlayHidAction, CarPlayManeuverType,
-    CarPlayRouteGuidance, CarPlayRouteState, ContinuityCommand, ContinuityEnvelope,
-    ContinuityEvent, ContinuityMessage, ControlServer, DistanceUnits, Entity, HidInputMode,
-    ModeStateSnapshot, ModeTransferType, NmeaSentenceMask, ResourceConstraint, SpeechMode,
-    SpeechState,
+    CarPlayRouteGuidance, CarPlayRouteState, ContinuityCommand, ContinuityEvent, ControlServer,
+    DistanceUnits, Entity, HidInputMode, ModeStateSnapshot, ModeTransferType, NmeaSentenceMask,
+    ResourceConstraint, SpeechMode, SpeechState,
 };
 use crate::log;
 use crate::oem_icons::{ValidatedOemIcon, load_oem_icon_file, load_oem_icons_from_dir};
@@ -17,8 +16,8 @@ use cprx_hid::descriptors::{
     DISPLAY_MAIN_UUID, HID_AC_HOME_UUID, HID_KNOB_UUID, HID_MEDIA_UUID, HID_TELEPHONY_UUID,
     HID_TOUCH_UUID, KnobProfile,
 };
+use cprx_hid::hid_bridge::HidOutputSink;
 use cprx_hid::pll::VideoFramePll;
-use cprx_hid::udp_bridge::HidOutputSink;
 use cprx_iap2::bt_cache::clear_bt_last;
 use cprx_iap2::control::{
     Iap2ControlSession, Iap2Event, Iap2SessionConfig, Iap2TransportMode, LocationMask,
@@ -30,12 +29,10 @@ use cprx_rtsp::bplist;
 use cprx_rtsp::events::{EventPriority, ReverseEventSender};
 use cprx_rtsp::info::{AccessoryInfoConfig, OemIconInfo, build_info_plist};
 use cprx_rtsp::server::{
-    ActiveSessionControl, AudioStreamSetup, RtspCallbacks, WireModesState,
-    build_change_modes_plist,
+    ActiveSessionControl, AudioStreamSetup, RtspCallbacks, WireModesState, build_change_modes_plist,
 };
 use std::collections::VecDeque;
 use std::io;
-use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -148,10 +145,7 @@ impl BtCoexController {
     }
 
     fn current_gen(&self) -> u32 {
-        self.inner
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .gen_id
+        self.inner.lock().unwrap_or_else(|p| p.into_inner()).gen_id
     }
 
     fn is_bt_pairing(&self) -> bool {
@@ -737,17 +731,20 @@ impl SharedRuntimeState {
                         return;
                     }
                 }
-                if st_wd.bt_coex.restore_if_gen(my_gen, "connect_watchdog", || {
-                    st_wd.session_ctl.is_active()
-                }) {
+                if st_wd
+                    .bt_coex
+                    .restore_if_gen(my_gen, "connect_watchdog", || st_wd.session_ctl.is_active())
+                {
                     log::inc_coex_watchdog();
                     st_wd.emit_radio_priority(false);
                 }
             })
             .is_err()
-            && self.bt_coex.restore_if_gen(my_gen, "watchdog_spawn_failed", || {
-                self.session_ctl.is_active()
-            })
+            && self
+                .bt_coex
+                .restore_if_gen(my_gen, "watchdog_spawn_failed", || {
+                    self.session_ctl.is_active()
+                })
         {
             self.emit_radio_priority(false);
         }
@@ -796,12 +793,11 @@ impl SharedRuntimeState {
                     return;
                 }
                 st.disconnect_bt_acl_keep_cache();
-                let (run_wd, transitioned) = st.bt_coex.set_off_for_handoff(
-                    my_gen,
-                    "post_wifi_creds",
-                    &st.stop,
-                    || st.session_ctl.is_active(),
-                );
+                let (run_wd, transitioned) =
+                    st.bt_coex
+                        .set_off_for_handoff(my_gen, "post_wifi_creds", &st.stop, || {
+                            st.session_ctl.is_active()
+                        });
                 if transitioned {
                     st.emit_radio_priority(true);
                 }
@@ -817,17 +813,20 @@ impl SharedRuntimeState {
                         return;
                     }
                 }
-                if st.bt_coex.restore_if_gen(my_gen, "connect_watchdog", || {
-                    st.session_ctl.is_active()
-                }) {
+                if st
+                    .bt_coex
+                    .restore_if_gen(my_gen, "connect_watchdog", || st.session_ctl.is_active())
+                {
                     log::inc_coex_watchdog();
                     st.emit_radio_priority(false);
                 }
             })
             .is_err()
-            && self.bt_coex.restore_if_gen(my_gen, "handoff_spawn_failed", || {
-                self.session_ctl.is_active()
-            })
+            && self
+                .bt_coex
+                .restore_if_gen(my_gen, "handoff_spawn_failed", || {
+                    self.session_ctl.is_active()
+                })
         {
             self.emit_radio_priority(false);
         }
@@ -888,7 +887,7 @@ impl SharedRuntimeState {
             primary_input_device: self.cfg.primary_input as u8,
             hid_multitouch: self.cfg.hid_mt,
             knob_profile: match self.cfg.knob_mode {
-                KnobMode::Full => KnobProfile::MazdaFull,
+                KnobMode::Full => KnobProfile::Full,
                 KnobMode::AppleDial => KnobProfile::AppleSpecDial,
             },
             oem_icon_label: oem_label,
@@ -925,7 +924,8 @@ impl SharedRuntimeState {
         {
             return bytes.clone();
         }
-        let encoded = bplist::encode(&build_info_plist(&self.build_info_config())).unwrap_or_default();
+        let encoded =
+            bplist::encode(&build_info_plist(&self.build_info_config())).unwrap_or_default();
         if let Ok(mut g) = self.info_cache.lock() {
             *g = Some((key, encoded.clone()));
         }
@@ -1077,11 +1077,7 @@ impl SharedRuntimeState {
                 if !self.location_active.load(Ordering::Relaxed) {
                     return;
                 }
-                let mask = self
-                    .location_mask
-                    .lock()
-                    .map(|g| *g)
-                    .unwrap_or_default();
+                let mask = self.location_mask.lock().map(|g| *g).unwrap_or_default();
                 let filtered: Vec<String> = nmea_sentences
                     .into_iter()
                     .filter(|s| {
@@ -1231,47 +1227,61 @@ fn dispatch_continuity_hid(
     match action {
         CarPlayHidAction::AcHomePulse => {
             // Mandatory >= 100 ms pulse so wireless RTT never squashes short-Home on backboardd
-            let _ = thread::Builder::new().name("cprx-hid-pulse".into()).spawn(move || {
-                match ac_home_mode {
-                    AcHomeMode::SoftHome => {
-                        // Synthetic 105 ms touch tap on the CarPlay dock Home button (works on iOS 15-26 with HIGHFI_TOUCH+KNOBS!)
-                        let down = build_touch_tap_report(hid_mt, true, soft_home_xy.0, soft_home_xy.1);
-                        let up = build_touch_tap_report(hid_mt, false, soft_home_xy.0, soft_home_xy.1);
-                        tx.send_hid_report(HID_TOUCH_UUID, &down);
-                        thread::sleep(Duration::from_millis(105));
-                        tx.send_hid_report(HID_TOUCH_UUID, &up);
+            let _ = thread::Builder::new()
+                .name("cprx-hid-pulse".into())
+                .spawn(move || {
+                    match ac_home_mode {
+                        AcHomeMode::SoftHome => {
+                            // Synthetic 105 ms touch tap on the CarPlay dock Home button (works on iOS 15-26 with HIGHFI_TOUCH+KNOBS!)
+                            let down = build_touch_tap_report(
+                                hid_mt,
+                                true,
+                                soft_home_xy.0,
+                                soft_home_xy.1,
+                            );
+                            let up = build_touch_tap_report(
+                                hid_mt,
+                                false,
+                                soft_home_xy.0,
+                                soft_home_xy.1,
+                            );
+                            tx.send_hid_report(HID_TOUCH_UUID, &down);
+                            thread::sleep(Duration::from_millis(105));
+                            tx.send_hid_report(HID_TOUCH_UUID, &up);
+                        }
+                        AcHomeMode::Consumer => {
+                            tx.send_hid_report(HID_AC_HOME_UUID, &[0x01]);
+                            thread::sleep(Duration::from_millis(110));
+                            tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]);
+                        }
+                        AcHomeMode::Menu => {
+                            tx.send_hid_report(HID_AC_HOME_UUID, &[0x02]);
+                            thread::sleep(Duration::from_millis(110));
+                            tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]);
+                        }
+                        AcHomeMode::RequestUi => {
+                            tx.send_request_ui("");
+                        }
+                        AcHomeMode::Knob => {
+                            tx.send_hid_report(HID_KNOB_UUID, &[0x02, 0, 0, 0]);
+                            thread::sleep(Duration::from_millis(110));
+                            tx.send_hid_report(HID_KNOB_UUID, &[0x00, 0, 0, 0]);
+                        }
                     }
-                    AcHomeMode::Consumer => {
-                        tx.send_hid_report(HID_AC_HOME_UUID, &[0x01]);
-                        thread::sleep(Duration::from_millis(110));
-                        tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]);
-                    }
-                    AcHomeMode::Menu => {
-                        tx.send_hid_report(HID_AC_HOME_UUID, &[0x02]);
-                        thread::sleep(Duration::from_millis(110));
-                        tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]);
-                    }
-                    AcHomeMode::RequestUi => {
-                        tx.send_request_ui("");
-                    }
-                    AcHomeMode::Knob => {
-                        tx.send_hid_report(HID_KNOB_UUID, &[0x02, 0, 0, 0]);
-                        thread::sleep(Duration::from_millis(110));
-                        tx.send_hid_report(HID_KNOB_UUID, &[0x00, 0, 0, 0]);
-                    }
-                }
-            });
+                });
         }
         CarPlayHidAction::AcBack { pressed } => {
             let b0 = if pressed { 0x04 } else { 0x00 };
             tx.send_hid_report(HID_KNOB_UUID, &[b0, 0, 0, 0]);
         }
         CarPlayHidAction::SiriVoicePulse => {
-            let _ = thread::Builder::new().name("cprx-siri-pulse".into()).spawn(move || {
-                tx.send_request_siri(2); // ButtonDown
-                thread::sleep(Duration::from_millis(110));
-                tx.send_request_siri(3); // ButtonUp
-            });
+            let _ = thread::Builder::new()
+                .name("cprx-siri-pulse".into())
+                .spawn(move || {
+                    tx.send_request_siri(2); // ButtonDown
+                    thread::sleep(Duration::from_millis(110));
+                    tx.send_request_siri(3); // ButtonUp
+                });
         }
         CarPlayHidAction::PlayPausePulse => pulse_1b_hid(tx, HID_MEDIA_UUID, 0x03),
         CarPlayHidAction::NextTrackPulse => pulse_1b_hid(tx, HID_MEDIA_UUID, 0x04),
@@ -1282,14 +1292,19 @@ fn dispatch_continuity_hid(
 }
 
 fn pulse_1b_hid(tx: ReverseEventSender, uuid: &'static str, code: u8) {
-    let _ = thread::Builder::new().name("cprx-hid-1b".into()).spawn(move || {
-        tx.send_hid_report(uuid, &[code]);
-        thread::sleep(Duration::from_millis(75));
-        tx.send_hid_report(uuid, &[0x00]);
-    });
+    let _ = thread::Builder::new()
+        .name("cprx-hid-1b".into())
+        .spawn(move || {
+            tx.send_hid_report(uuid, &[code]);
+            thread::sleep(Duration::from_millis(75));
+            tx.send_hid_report(uuid, &[0x00]);
+        });
 }
 
-fn snapshot_from_wire_modes(m: &WireModesState, screen_accessory_override: bool) -> ModeStateSnapshot {
+fn snapshot_from_wire_modes(
+    m: &WireModesState,
+    screen_accessory_override: bool,
+) -> ModeStateSnapshot {
     let map_e = |v: u8| {
         if v == 1 {
             Entity::Controller
@@ -1435,10 +1450,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_session_live(&self, device_name: Option<String>, _event_tx: ReverseEventSender) {
         log::inc_sessions_connected();
-        cprx_life!(
-            "SESSION_CONNECTED",
-            "device={device_name:?} wireless=true"
-        );
+        cprx_life!("SESSION_CONNECTED", "device={device_name:?} wireless=true");
         if let Ok(mut g) = self.state.live_device_name.lock() {
             *g = device_name.clone();
         }
@@ -1455,15 +1467,21 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         {
             ctl.set_wifi_carplay_active(true);
         }
-        self.state.continuity_out.push(ContinuityEvent::SessionState {
-            connected: true,
-            device_name,
-            wireless: true,
-        });
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::SessionState {
+                connected: true,
+                device_name,
+                wireless: true,
+            });
         // Defer Wi-Fi iAP2 (`start_wifi_iap2`) until AFTER `SCREEN_FIRST_IDR` (with a 600 ms
         // fallback if Screen stream doesn't open) so MFi I2C + `accessoryd` XPC never contend
         // with `SETUP Screen` / first H.264 IDR frame!
-        let sess_gen = self.state.session_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        let sess_gen = self
+            .state
+            .session_gen
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
         if self.state.cfg.wifi_iap2 {
             let st_fb = Arc::clone(&self.state);
             let _ = thread::Builder::new()
@@ -1528,11 +1546,13 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         {
             ctl.set_wifi_carplay_active(false);
         }
-        self.state.continuity_out.push(ContinuityEvent::SessionState {
-            connected: false,
-            device_name: None,
-            wireless: true,
-        });
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::SessionState {
+                connected: false,
+                device_name: None,
+                wireless: true,
+            });
     }
 
     fn on_setup_screen(&self, shared_secret: [u8; 32], stream_conn_id: u64) -> io::Result<u16> {
@@ -1541,7 +1561,6 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             shared_secret,
             stream_connection_id: stream_conn_id,
             vpu_stream_sock: self.state.cfg.vpu_stream_sock.clone(),
-            fallback_decoder: self.state.cfg.decoder.clone(),
             screen_rcvbuf: self.state.cfg.screen_rcvbuf,
         };
         let state_kf = Arc::clone(&self.state);
@@ -1862,8 +1881,7 @@ fn map_iap2_maneuver(code: u16, exit_number: Option<u8>) -> CarPlayManeuverType 
     }
 }
 
-/// Spawns the Control NDJSON IPC server thread (`cprxd` binds `/run/cprxd/control.sock` `0660`,
-/// with optional localhost UDP `:49877`/`:49878` ONLY when `--debug-udp` is explicitly enabled).
+/// Spawns the Control NDJSON IPC server thread (`cprxd` binds `/run/cprxd/control.sock` `0660`).
 pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBool>) {
     let _ = thread::Builder::new()
         .name("cprx-control".into())
@@ -1872,9 +1890,8 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                 Ok(s) => {
                     cprx_life!(
                         "CONTROL_LISTENING",
-                        "path={} debug_udp={}",
-                        state.cfg.control_sock.display(),
-                        state.cfg.debug_udp
+                        "path={}",
+                        state.cfg.control_sock.display()
                     );
                     Some(s)
                 }
@@ -1887,26 +1904,6 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                 }
             };
 
-            let (udp_rx, udp_tx, udp_evt_target) = if state.cfg.debug_udp {
-                let rx = UdpSocket::bind(&state.cfg.continuity_cmd_udp).ok();
-                if let Some(ref s) = rx {
-                    let _ = s.set_nonblocking(true);
-                }
-                let tx = UdpSocket::bind("127.0.0.1:0").ok();
-                let target: Option<SocketAddr> = state.cfg.continuity_evt_udp.parse().ok();
-                cprx_life!(
-                    "CONTROL_DEBUG_UDP_LISTENING",
-                    "cmd={} evt={}",
-                    state.cfg.continuity_cmd_udp,
-                    state.cfg.continuity_evt_udp
-                );
-                (rx, tx, target)
-            } else {
-                (None, None, None)
-            };
-
-            let mut udp_buf = [0u8; 8192];
-
             while !stop.load(Ordering::Relaxed) {
                 // 1. Poll inbound commands first: immediately reaps disconnected peers (freeing
                 //    client slots before accept_pending) and ensures synchronous replies such as
@@ -1914,16 +1911,6 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                 if let Some(ref mut srv) = server {
                     for cmd in srv.poll_commands() {
                         state.handle_continuity_command(cmd);
-                    }
-                }
-                if let Some(ref s) = udp_rx {
-                    while let Ok((n, _)) = s.recv_from(&mut udp_buf) {
-                        if let Ok(line) = std::str::from_utf8(&udp_buf[..n])
-                            && let Ok(env) = ContinuityEnvelope::from_ndjson_line(line)
-                            && let ContinuityMessage::Command(cmd) = env.body
-                        {
-                            state.handle_continuity_command(cmd);
-                        }
                     }
                 }
 
@@ -1937,26 +1924,16 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                     );
                 }
 
-                // 3. Flush outbound Control events to all connected Unix clients (+ optional debug UDP)
+                // 3. Flush outbound Control events to all connected Unix clients
                 let events = state.continuity_out.drain_all();
-                for ev in events {
-                    let ts = log::mono_ms();
-                    if let Some(ref mut srv) = server {
-                        srv.broadcast_event(ts, &ev);
-                    }
-                    if let (Some(s), Some(dst)) = (&udp_tx, udp_evt_target)
-                        && let Ok(line) = ContinuityEnvelope::event(ts, ev).to_ndjson_line()
-                    {
-                        let _ = s.send_to(line.as_bytes(), dst);
+                if let Some(ref mut srv) = server {
+                    for ev in events {
+                        srv.broadcast_event(log::mono_ms(), &ev);
                     }
                 }
 
                 let has_clients = server.as_ref().is_some_and(|s| s.client_count() > 0);
-                thread::sleep(Duration::from_millis(if has_clients || udp_rx.is_some() {
-                    15
-                } else {
-                    100
-                }));
+                thread::sleep(Duration::from_millis(if has_clients { 15 } else { 100 }));
             }
         });
 }
@@ -1976,25 +1953,6 @@ impl HidOutputSink for HidBridgeSink {
     fn send_knob_report(&self, report: &[u8; 4]) {
         if let Some(tx) = self.state.session_ctl.event_sender() {
             tx.send_hid_report(HID_KNOB_UUID, report);
-        }
-    }
-
-    fn on_keyframe_request(&self) {
-        self.state.request_keyframe();
-    }
-
-    fn on_mode_take(&self) {
-        if let Some(tx) = self.state.session_ctl.event_sender() {
-            let pl = build_change_modes_plist(Some((1, 500, 500)), None, None, None, None);
-            tx.send_command("changeModes", pl, EventPriority::Control);
-        }
-    }
-
-    fn on_mode_untake(&self) {
-        if let Some(tx) = self.state.session_ctl.event_sender() {
-            let pl = build_change_modes_plist(Some((2, 100, 100)), None, None, None, None);
-            tx.send_command("changeModes", pl, EventPriority::Control);
-            tx.send_request_ui("");
         }
     }
 
@@ -2039,10 +1997,7 @@ mod tests {
 
     #[test]
     fn bt_coex_controller_prevents_orphaned_watchdog_toctou_and_shutdown_races() {
-        let dir = std::env::temp_dir().join(format!(
-            "cprx-coex-test-{}",
-            std::process::id()
-        ));
+        let dir = std::env::temp_dir().join(format!("cprx-coex-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let coex_path = dir.join("bt_coex_state");
         std::fs::write(&coex_path, "1\n").unwrap();
@@ -2314,12 +2269,9 @@ mod tests {
                 }
                 "post_wifi_creds" => {
                     let g = st.bt_coex.allocate_handoff_gen();
-                    let (run_wd, tr) = st.bt_coex.set_off_for_handoff(
-                        g,
-                        "post_wifi_creds",
-                        &stop,
-                        || false,
-                    );
+                    let (run_wd, tr) =
+                        st.bt_coex
+                            .set_off_for_handoff(g, "post_wifi_creds", &stop, || false);
                     assert!(run_wd);
                     if tr {
                         st.emit_radio_priority(true);
@@ -2331,10 +2283,14 @@ mod tests {
                     }
                 }
                 "set_pairing_mode_true" => {
-                    st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: true });
+                    st.handle_continuity_command(ContinuityCommand::SetPairingMode {
+                        active: true,
+                    });
                 }
                 "set_pairing_mode_false" => {
-                    st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: false });
+                    st.handle_continuity_command(ContinuityCommand::SetPairingMode {
+                        active: false,
+                    });
                 }
                 "session_ended" => {
                     st.restore_bt_coex("session_ended");
@@ -2346,10 +2302,7 @@ mod tests {
                 ContinuityEvent::RadioPriority { wifi_priority } => Some(wifi_priority),
                 _ => None,
             });
-            assert_eq!(
-                got, expected,
-                "RadioPriority mismatch on action '{action}'"
-            );
+            assert_eq!(got, expected, "RadioPriority mismatch on action '{action}'");
         }
 
         // 4. Verify ForgetDevice removes target controller & bt-last.txt, suppresses mDNS
@@ -2384,7 +2337,7 @@ mod tests {
             .into_iter()
             .find(|ev| matches!(ev, ContinuityEvent::DiagDump { .. }))
             .expect("DumpDiag must emit ContinuityEvent::DiagDump");
-        let line = ContinuityEnvelope::event(999, diag_ev.clone())
+        let line = crate::ipc::ContinuityEnvelope::event(999, diag_ev.clone())
             .to_ndjson_line()
             .expect("DiagDump line must stay <= 16 KiB");
         assert!(line.len() <= crate::ipc::MAX_IPC_LINE_BYTES);
@@ -2464,13 +2417,17 @@ mod tests {
             Err(_) => true,
             Ok(_) => false,
         };
-        assert!(closed, "incoming RTSP TCP MUST be refused during pairing_mode=true");
+        assert!(
+            closed,
+            "incoming RTSP TCP MUST be refused during pairing_mode=true"
+        );
 
         let diag = log::snapshot_diag(0);
         assert!(
             diag.lines
                 .iter()
-                .any(|l| l.contains("pairing_mode=true: suppressing CarPlay auto-reconnect source=rtsp")),
+                .any(|l| l
+                    .contains("pairing_mode=true: suppressing CarPlay auto-reconnect source=rtsp")),
             "expected RTSP suppression marker in flight recorder: {:?}",
             diag.lines
         );

@@ -5,7 +5,7 @@
 use crate::bt_cache::parse_mac;
 
 /// Builds the ordered, deduplicated Bluetooth peer paging candidate list while strictly rejecting
-/// malformed MACs and our own local `hci0` adapter MAC (e.g., when `/init` exports `GL_BT_MAC`
+/// malformed MACs and our own local `hci0` adapter MAC (e.g., when a supervisor exports `CPRX_BT_MAC`
 /// with the local adapter address for `GET /info` `bluetoothIDs`).
 pub fn collect_paging_candidates(
     adapter_mac: &str,
@@ -18,10 +18,7 @@ pub fn collect_paging_candidates(
     let adapter_upper = adapter_mac.to_ascii_uppercase();
     let mut push_unique = |mac: &str| {
         let up = mac.to_ascii_uppercase();
-        if parse_mac(&up).is_some()
-            && up != adapter_upper
-            && !candidates.iter().any(|m| m == &up)
-        {
+        if parse_mac(&up).is_some() && up != adapter_upper && !candidates.iter().any(|m| m == &up) {
             candidates.push(up);
         }
     };
@@ -41,7 +38,7 @@ pub fn collect_paging_candidates(
 }
 
 /// Tracks BlueZ `Adapter1.Discoverable` / `Pairable` transitions to detect an active user
-/// pairing window (including `greenlightd`'s `POST_SSP_HANDOFF_GRACE_MS` where `Discoverable`
+/// pairing window (including post-SSP handoff grace where `Discoverable`
 /// turns `false` while `Pairable` remains `true`) without false-triggering on stock BlueZ's
 /// default `Pairable=true, Discoverable=false` boot state.
 #[derive(Debug, Default)]
@@ -107,17 +104,18 @@ pub struct DisconnectHoldState {
 }
 
 impl DisconnectHoldState {
-    pub fn arm(
-        &mut self,
-        mac: Option<&str>,
-        now: std::time::Instant,
-        dur: std::time::Duration,
-    ) {
+    pub fn arm(&mut self, mac: Option<&str>, now: std::time::Instant, dur: std::time::Duration) {
         let was_active = self.is_paging_suppressed(now);
         let next_mac = mac
             .map(|m| m.to_ascii_uppercase())
             .filter(|m| parse_mac(m).is_some())
-            .or_else(|| if was_active { self.suppressed_mac.clone() } else { None });
+            .or_else(|| {
+                if was_active {
+                    self.suppressed_mac.clone()
+                } else {
+                    None
+                }
+            });
         let next_until = now + dur;
         self.hold_until = Some(match self.hold_until {
             Some(prev) if prev > next_until => prev,
@@ -157,13 +155,15 @@ impl DisconnectHoldState {
 
 #[cfg(feature = "bluez-dbus")]
 pub mod dbus_impl {
-    use crate::bt_cache::{clear_bt_last, list_bonded_peers, parse_mac, read_bt_last, write_bt_last};
+    use crate::bt_cache::{
+        clear_bt_last, list_bonded_peers, parse_mac, read_bt_last, write_bt_last,
+    };
     use crate::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode};
     use crate::rfcomm_runner::run_rfcomm_session;
     use cprx_mfi::MfiProvider;
     use dbus::arg::{ArgType, OwnedFd, PropMap, RefArg, Variant};
-    use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
     use dbus::blocking::Connection;
+    use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
     use dbus::channel::{MatchingReceiver, Sender};
     use dbus::message::MatchRule;
     use std::collections::HashMap;
@@ -237,11 +237,11 @@ pub mod dbus_impl {
         pub wifi_passphrase: String,
         pub wifi_channel: u8,
         pub firmware_version: String,
-        /// Opt-in BlueZ SSP Agent registration (`GL_BT_MANAGE_AGENT=1`).
-        /// Default `false` so `greenlightd` remains the sole default pairing agent.
+        /// Opt-in BlueZ SSP Agent registration (`CPRX_BT_MANAGE_AGENT=1`).
+        /// Default `false` so the host supervisor remains the sole default pairing agent.
         pub manage_agent: bool,
-        /// Opt-in BlueZ `Adapter1.Discoverable`/`Pairable` management (`GL_BT_MANAGE_DISCOVERABLE=1`).
-        /// Default `false` so `greenlightd` owns bounded discoverability & 2.4 GHz coex.
+        /// Opt-in BlueZ `Adapter1.Discoverable`/`Pairable` management (`CPRX_BT_MANAGE_DISCOVERABLE=1`).
+        /// Default `false` so the host supervisor owns bounded discoverability & 2.4 GHz coex.
         pub manage_discoverable: bool,
     }
 
@@ -470,7 +470,7 @@ pub mod dbus_impl {
         let pairing_tracker = Arc::new(Mutex::new(super::AdapterPairingTracker::new(
             init_disc, init_pair,
         )));
-        // Only treat Adapter1.Discoverable as an external *Pair Phone* window when `greenlightd`
+        // Only treat Adapter1.Discoverable as an external *Pair Phone* window when the host supervisor
         // owns discoverability (`!cfg.manage_discoverable`); standalone mode toggles it itself!
         if !cfg.manage_discoverable && init_disc {
             on_status(BtStatusEvent::AdapterPairingWindow { active: true });
@@ -483,7 +483,7 @@ pub mod dbus_impl {
 
         // Subscribe to BlueZ Device1 PropertiesChanged(Connected=true | ServicesResolved=true)
         // using lightweight `add_match_no_cb` + `Iter` (zero PropMap/ReadAll monomorphization bloat)
-        // so the instant greenlightd (#64) or an inbound iPhone brings up the BT ACL, we fire
+        // so the instant an external BT manager or an inbound iPhone brings up the BT ACL, we fire
         // ConnectProfile(IAP2_PHONE_UUID) with 0 ms backoff delay!
         {
             let npa_sig = Arc::clone(&next_page_at);
@@ -650,8 +650,9 @@ pub mod dbus_impl {
                             let _ = conn.send(msg.method_return());
 
                             if let Some(ofd) = owned_fd {
-                                let dup_fd =
-                                    unsafe { libc::fcntl(ofd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
+                                let dup_fd = unsafe {
+                                    libc::fcntl(ofd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0)
+                                };
                                 if dup_fd >= 0 {
                                     if parse_mac(&peer_mac).is_some()
                                         && peer_mac != "00:00:00:00:00:00"
@@ -666,7 +667,7 @@ pub mod dbus_impl {
                                     });
 
                                     let serial = format!(
-                                        "GL{:02X}{:02X}{:02X}{:02X}",
+                                        "CP{:02X}{:02X}{:02X}{:02X}",
                                         cfg_c.wifi_bssid[2],
                                         cfg_c.wifi_bssid[3],
                                         cfg_c.wifi_bssid[4],
@@ -675,8 +676,8 @@ pub mod dbus_impl {
                                     let sess_cfg = Iap2SessionConfig {
                                         mode: Iap2TransportMode::BluetoothBootstrap,
                                         name: cfg_c.alias.clone(),
-                                        model: "Greenlight-Gen1".into(),
-                                        manufacturer: "Greenlight".into(),
+                                        model: "cprxd-1".into(),
+                                        manufacturer: "cprxd".into(),
                                         serial,
                                         firmware_version: cfg_c.firmware_version.clone(),
                                         hardware_version: "1.0".into(),
@@ -744,8 +745,8 @@ pub mod dbus_impl {
             );
         }
 
-        // Register SSP Agent1 only when explicitly opted in (`GL_BT_MANAGE_AGENT=1`)
-        // so `greenlightd` stays the sole default BlueZ pairing agent.
+        // Register SSP Agent1 only when explicitly opted in (`CPRX_BT_MANAGE_AGENT=1`)
+        // so the host supervisor stays the sole default BlueZ pairing agent.
         let bluez_root = conn.with_proxy("org.bluez", "/org/bluez", Duration::from_secs(3));
         if cfg.manage_agent
             && let Ok(agent_path) = dbus::Path::new(AGENT_PATH)
@@ -765,10 +766,22 @@ pub mod dbus_impl {
         // Register iAP2 Accessory Server Profile (inbound from iPhone, ch 19 + SDP XML)
         if let Ok(srv_path) = dbus::Path::new(IAP2_SERVER_PROFILE_PATH) {
             let mut opts: PropMap = HashMap::new();
-            opts.insert("Role".into(), Variant(Box::new("server".to_string()) as Box<dyn RefArg>));
-            opts.insert("Channel".into(), Variant(Box::new(IAP2_RFCOMM_CHANNEL) as Box<dyn RefArg>));
-            opts.insert("RequireAuthentication".into(), Variant(Box::new(true) as Box<dyn RefArg>));
-            opts.insert("RequireAuthorization".into(), Variant(Box::new(false) as Box<dyn RefArg>));
+            opts.insert(
+                "Role".into(),
+                Variant(Box::new("server".to_string()) as Box<dyn RefArg>),
+            );
+            opts.insert(
+                "Channel".into(),
+                Variant(Box::new(IAP2_RFCOMM_CHANNEL) as Box<dyn RefArg>),
+            );
+            opts.insert(
+                "RequireAuthentication".into(),
+                Variant(Box::new(true) as Box<dyn RefArg>),
+            );
+            opts.insert(
+                "RequireAuthorization".into(),
+                Variant(Box::new(false) as Box<dyn RefArg>),
+            );
             opts.insert(
                 "ServiceRecord".into(),
                 Variant(Box::new(IAP2_SDP_XML.to_string()) as Box<dyn RefArg>),
@@ -788,8 +801,14 @@ pub mod dbus_impl {
         // Must NOT include Channel or ServiceRecord so BlueZ resolves iPhone's RFCOMM channel via SDP!
         if let Ok(cli_path) = dbus::Path::new(IAP2_CLIENT_PROFILE_PATH) {
             let mut cli_opts: PropMap = HashMap::new();
-            cli_opts.insert("Role".into(), Variant(Box::new("client".to_string()) as Box<dyn RefArg>));
-            cli_opts.insert("AutoConnect".into(), Variant(Box::new(true) as Box<dyn RefArg>));
+            cli_opts.insert(
+                "Role".into(),
+                Variant(Box::new("client".to_string()) as Box<dyn RefArg>),
+            );
+            cli_opts.insert(
+                "AutoConnect".into(),
+                Variant(Box::new(true) as Box<dyn RefArg>),
+            );
             if let Err(e) = bluez_root.method_call::<(), _, _, _>(
                 "org.bluez.ProfileManager1",
                 "RegisterProfile",
@@ -804,8 +823,14 @@ pub mod dbus_impl {
         // Register CarPlay EIR UUID so iOS Settings -> General -> CarPlay discovers the head unit
         if let Ok(eir_path) = dbus::Path::new(CARPLAY_EIR_PROFILE_PATH) {
             let mut eir_opts: PropMap = HashMap::new();
-            eir_opts.insert("Role".into(), Variant(Box::new("server".to_string()) as Box<dyn RefArg>));
-            eir_opts.insert("Name".into(), Variant(Box::new("CarPlay".to_string()) as Box<dyn RefArg>));
+            eir_opts.insert(
+                "Role".into(),
+                Variant(Box::new("server".to_string()) as Box<dyn RefArg>),
+            );
+            eir_opts.insert(
+                "Name".into(),
+                Variant(Box::new("CarPlay".to_string()) as Box<dyn RefArg>),
+            );
             let _: Result<(), _> = bluez_root.method_call(
                 "org.bluez.ProfileManager1",
                 "RegisterProfile",
@@ -872,10 +897,7 @@ pub mod dbus_impl {
             }
 
             // Honor explicit Bluetooth disconnect requests (disableBluetooth / DisconnectSession / ForgetDevice)
-            let pending_disc = disconnect_req
-                .lock()
-                .ok()
-                .and_then(|mut g| g.take());
+            let pending_disc = disconnect_req.lock().ok().and_then(|mut g| g.take());
             if let Some((target_mac_opt, clear_cache)) = pending_disc {
                 let target_mac = target_mac_opt
                     .or_else(|| last_connected_mac.lock().ok().and_then(|g| g.clone()))
@@ -891,13 +913,16 @@ pub mod dbus_impl {
                 }
                 if let Some(mac) = target_mac {
                     let dev_path = mac_to_device_path(&cfg.hci, &mac);
-                    let _ = thread::Builder::new().name("cprx-bt-disc".into()).spawn(move || {
-                        if let Ok(c) = Connection::new_system() {
-                            let dev_proxy = c.with_proxy("org.bluez", &dev_path, Duration::from_secs(2));
-                            let _: Result<(), _> =
-                                dev_proxy.method_call("org.bluez.Device1", "Disconnect", ());
-                        }
-                    });
+                    let _ = thread::Builder::new()
+                        .name("cprx-bt-disc".into())
+                        .spawn(move || {
+                            if let Ok(c) = Connection::new_system() {
+                                let dev_proxy =
+                                    c.with_proxy("org.bluez", &dev_path, Duration::from_secs(2));
+                                let _: Result<(), _> =
+                                    dev_proxy.method_call("org.bluez.Device1", "Disconnect", ());
+                            }
+                        });
                 }
             }
 
@@ -913,11 +938,8 @@ pub mod dbus_impl {
                 rr_index = 1;
             }
             let now = Instant::now();
-            let ready_to_page = triggered_now
-                || next_page_at
-                    .lock()
-                    .map(|g| now >= *g)
-                    .unwrap_or(false);
+            let ready_to_page =
+                triggered_now || next_page_at.lock().map(|g| now >= *g).unwrap_or(false);
             let paging_paused = pause_paging_until
                 .lock()
                 .ok()
@@ -974,7 +996,11 @@ pub mod dbus_impl {
 
                 if let Some(peer_mac) = target {
                     let dev_path = mac_to_device_path(&cfg.hci, &peer_mac);
-                    let wait_ms = backoff_ms.get(backoff_idx).copied().unwrap_or(1500).max(150);
+                    let wait_ms = backoff_ms
+                        .get(backoff_idx)
+                        .copied()
+                        .unwrap_or(1500)
+                        .max(150);
                     backoff_idx = (backoff_idx + 1).min(backoff_ms.len());
 
                     page_in_flight.store(true, Ordering::SeqCst);
@@ -1004,7 +1030,7 @@ pub mod dbus_impl {
                                     Err(e) => {
                                         let msg = e.to_string();
                                         if msg.contains("InProgress") || msg.contains("busy") {
-                                            // ACL bring-up in flight (e.g. greenlightd #64) -> retry fast
+                                            // ACL bring-up in flight -> retry fast
                                             Duration::from_millis(150)
                                         } else if msg.contains("UnknownObject") {
                                             Duration::from_millis(300)
@@ -1068,7 +1094,7 @@ mod tests {
             "aa:bb:cc:dd:ee:01".to_string(), // duplicate of bt_last -> must be deduplicated
             "not-a-mac".to_string(),         // invalid -> must be filtered
         ];
-        // explicit_bt_mac matches local adapter (as exported by /init GL_BT_MAC) -> must be filtered!
+        // explicit_bt_mac matches local adapter (e.g. CPRX_BT_MAC) -> must be filtered!
         let got = collect_paging_candidates(
             adapter,
             None,
@@ -1091,7 +1117,7 @@ mod tests {
         assert_eq!(tr.update(None, Some(true)), None);
         assert!(!tr.is_active());
 
-        // greenlightd *Settings -> Pair Phone*: Discoverable=true enters pairing window
+        // Host supervisor *Pair Phone*: Discoverable=true enters pairing window
         assert_eq!(tr.update(Some(true), Some(true)), Some(true));
         assert!(tr.is_active());
 
@@ -1120,17 +1146,15 @@ mod tests {
         assert!(hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(1)));
 
         // Disconnected Phone A bouncing Connected/ServicesResolved MUST be suppressed (case-insensitive)
-        assert!(!hold.on_device_connected(
-            "AA:BB:CC:DD:EE:01",
-            t0 + std::time::Duration::from_secs(2)
-        ));
+        assert!(
+            !hold.on_device_connected("AA:BB:CC:DD:EE:01", t0 + std::time::Duration::from_secs(2))
+        );
         assert!(hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(2)));
 
         // Newly paired Phone B connecting MUST immediately clear hold and return true!
-        assert!(hold.on_device_connected(
-            "AA:BB:CC:DD:EE:02",
-            t0 + std::time::Duration::from_secs(3)
-        ));
+        assert!(
+            hold.on_device_connected("AA:BB:CC:DD:EE:02", t0 + std::time::Duration::from_secs(3))
+        );
         assert!(!hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(3)));
 
         // After 25 s hold expires, Phone A is allowed to reconnect cleanly
@@ -1142,10 +1166,9 @@ mod tests {
         // newly paired phone connecting immediately clears hold and is allowed!
         hold.arm(None, t0, dur);
         assert!(hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(1)));
-        assert!(hold.on_device_connected(
-            "AA:BB:CC:DD:EE:03",
-            t0 + std::time::Duration::from_secs(2)
-        ));
+        assert!(
+            hold.on_device_connected("AA:BB:CC:DD:EE:03", t0 + std::time::Duration::from_secs(2))
+        );
         assert!(!hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(2)));
 
         // DisconnectSession(Phone A, 25 s) followed by SetPairingMode(None, 180 s) MUST preserve

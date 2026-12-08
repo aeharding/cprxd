@@ -10,8 +10,8 @@ mod session;
 use config::EnvConfig;
 use cprx_hap::aead;
 use cprx_hap::store::PairingStore;
+use cprx_hid::hid_bridge::spawn_hid_bridge;
 use cprx_hid::resampler::TouchResamplerConfig;
-use cprx_hid::udp_bridge::spawn_hid_bridge;
 use cprx_iap2::bt_cache::parse_mac;
 use cprx_media::mixer::AudioMixerHandle;
 use cprx_mfi::MfiProvider;
@@ -58,9 +58,18 @@ extern "C" fn handle_sigusr1(_sig: libc::c_int) {
 
 fn install_signal_handlers() {
     unsafe {
-        libc::signal(libc::SIGTERM, handle_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, handle_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGUSR1, handle_sigusr1 as *const () as libc::sighandler_t);
+        libc::signal(
+            libc::SIGTERM,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGINT,
+            handle_signal as *const () as libc::sighandler_t,
+        );
+        libc::signal(
+            libc::SIGUSR1,
+            handle_sigusr1 as *const () as libc::sighandler_t,
+        );
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
 }
@@ -106,7 +115,11 @@ fn run_self_test_mfi(cfg: &EnvConfig) -> ExitCode {
     ) {
         Ok(m) => m,
         Err(e) => {
-            cprx_life!("CARPLAY_MFI_ERROR", "stage=init bus={} err={e}", cfg.mfi_bus);
+            cprx_life!(
+                "CARPLAY_MFI_ERROR",
+                "stage=init bus={} err={e}",
+                cfg.mfi_bus
+            );
             return ExitCode::FAILURE;
         }
     };
@@ -136,7 +149,11 @@ fn run_self_test_mfi(cfg: &EnvConfig) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(e) => {
-            cprx_life!("CARPLAY_MFI_ERROR", "stage=sign bus={} err={e}", cfg.mfi_bus);
+            cprx_life!(
+                "CARPLAY_MFI_ERROR",
+                "stage=sign bus={} err={e}",
+                cfg.mfi_bus
+            );
             ExitCode::FAILURE
         }
     }
@@ -211,10 +228,9 @@ fn main() -> ExitCode {
                --width <px>                   Display width in pixels (320..=3840, default 800)\n\
                --height <px>                  Display height in pixels (240..=2160, default 480)\n\
                --bose-split / --no-bose-split Enable/disable 20 ms Bose L-nav / R-media split (default off)\n\
-               --debug-udp                    Also bind opt-in loopback UDP :49876/:49877 for debug injectors\n\
                --iface <ifname>               Wi-Fi AP interface (default wlan0)\n\
                --hci <hci>                    BlueZ HCI adapter (default hci0)\n\
-               --ssid <ssid>                  Wi-Fi AP SSID advertised via iAP2 (passphrase via CPRX_PASS/GL_PASS)\n\
+               --ssid <ssid>                  Wi-Fi AP SSID advertised via iAP2 (passphrase via CPRX_PASS)\n\
                --name <alias>                 Accessory / Bluetooth friendly name (default CarPlay)\n\
                --alsa-dev <dev>               ALSA playback/capture device (default hw:0,0)\n\
                --rtsp-port <port>             AirPlay RTSP control TCP port (default 7000)\n\
@@ -223,9 +239,8 @@ fn main() -> ExitCode {
                --bt-cache <path>              Cached last-paired BT MAC file\n\
                --oem-icon-dir <dir>           Directory of validated square OEM return icon PNGs\n\
                --oem-icon-label <label>       Label under OEM return icon (default Car)\n\
-               --decoder <path>               Optional fallback H.264 decoder binary if --vpu-sock is absent\n\
                -v, --verbose                  Enable verbose INFO logs\n\n\
-             Configured via CLI flags, CPRX_* env vars, and backward-compatible GL_* aliases (docs/IPC_V1.md).\n\
+             Configured via CLI flags and CPRX_* environment variables (docs/IPC_V1.md).\n\
              Send SIGUSR1 or Control command DumpDiag to dump the bounded 64 KiB flight recorder.",
             env!("CARGO_PKG_VERSION")
         );
@@ -262,7 +277,7 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} iface={} hci={} rtsp_port={} geom={}x{} coex={:?} run_dir={} vpu_sock={} debug_udp={} primary_input={:?} ev_stop_wait={} alsa_dev={} bose_nav_split={} bt_agent={} bt_disc={}",
+        "version={} neon={} iface={} hci={} rtsp_port={} geom={}x{} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} alsa_dev={} bose_nav_split={} bt_agent={} bt_disc={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg.iface,
@@ -273,7 +288,6 @@ fn main() -> ExitCode {
         cfg.bt_coex_mode,
         cfg.run_dir.display(),
         cfg.vpu_stream_sock.display(),
-        cfg.debug_udp,
         cfg.primary_input,
         cfg.ev_stop_wait,
         cfg.alsa_dev,
@@ -283,10 +297,7 @@ fn main() -> ExitCode {
     );
 
     if let Err(e) = ipc::ensure_run_dir(&cfg.run_dir) {
-        cprx_err!(
-            "Failed to prepare run_dir {}: {e}",
-            cfg.run_dir.display()
-        );
+        cprx_err!("Failed to prepare run_dir {}: {e}", cfg.run_dir.display());
         return ExitCode::FAILURE;
     }
 
@@ -321,10 +332,7 @@ fn main() -> ExitCode {
         .and_then(parse_mac_str)
         .unwrap_or(iface_info.mac);
     let wifi_mac_upper = iface_info.mac_upper_colon();
-    let bt_mac_upper = cfg
-        .bt_mac
-        .clone()
-        .unwrap_or_else(|| wifi_mac_upper.clone());
+    let bt_mac_upper = cfg.bt_mac.clone().unwrap_or_else(|| wifi_mac_upper.clone());
     let bt_mac_bytes = parse_mac(&bt_mac_upper).unwrap_or(wifi_bssid);
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -362,10 +370,18 @@ fn main() -> ExitCode {
     {
         struct NullSink;
         impl cprx_media::alsa::StereoPlaybackSink for NullSink {
-            fn ensure_open(&mut self) -> std::io::Result<()> { Ok(()) }
-            fn is_open(&self) -> bool { false }
-            fn write_frames(&mut self, buf: &[i16]) -> std::io::Result<usize> { Ok(buf.len() / 2) }
-            fn delay_frames(&self) -> Option<isize> { Some(0) }
+            fn ensure_open(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+            fn is_open(&self) -> bool {
+                false
+            }
+            fn write_frames(&mut self, buf: &[i16]) -> std::io::Result<usize> {
+                Ok(buf.len() / 2)
+            }
+            fn delay_frames(&self) -> Option<isize> {
+                Some(0)
+            }
             fn drop_and_prepare(&mut self) {}
             fn close(&mut self) {}
         }
@@ -380,8 +396,8 @@ fn main() -> ExitCode {
         state.set_audio_mixer(mixer);
     }
 
-    // 1b. Start Unix SOCK_DGRAM HID bridge (/run/cprxd/hid.sock, 0660) + optional --debug-udp
-    //     with 50->60 Hz PLL-locked PWL-EMA touch resampler
+    // 1b. Start Unix SOCK_DGRAM HID bridge (/run/cprxd/hid.sock, 0660) with 50->60 Hz
+    //     PLL-locked PWL-EMA touch resampler
     let rs_cfg = TouchResamplerConfig {
         enabled: cfg.touch_resample,
         multitouch: cfg.hid_mt,
@@ -390,10 +406,8 @@ fn main() -> ExitCode {
         display_width: cfg.display_width,
         display_height: cfg.display_height,
     };
-    let debug_udp_hid = cfg.debug_udp.then_some(cfg.hid_udp_addr.as_str());
     if let Err(e) = spawn_hid_bridge(
-        Some(&cfg.hid_sock),
-        debug_udp_hid,
+        &cfg.hid_sock,
         rs_cfg,
         cfg.touch_rs_phase_us,
         Arc::clone(&state.pll),
@@ -402,16 +416,12 @@ fn main() -> ExitCode {
         },
         Arc::clone(&stop),
     ) {
-        cprx_err!(
-            "HID bridge bind failed on {}: {e}",
-            cfg.hid_sock.display()
-        );
+        cprx_err!("HID bridge bind failed on {}: {e}", cfg.hid_sock.display());
     } else {
         cprx_life!(
             "HID_LISTENING",
-            "unix={} debug_udp={:?} geom={}x{} resample={} mt={} coalesce={}",
+            "unix={} geom={}x{} resample={} mt={} coalesce={}",
             cfg.hid_sock.display(),
-            debug_udp_hid,
             cfg.display_width,
             cfg.display_height,
             cfg.touch_resample,
@@ -490,10 +500,8 @@ fn main() -> ExitCode {
             move || !sess_for_mdns.is_active() && !state_for_mdns.is_mdns_autoconnect_suppressed(),
             move |info| {
                 inviter_for_ann.update_iface(info.mac, info.if_index);
-                state_for_ann.update_wifi_iface(
-                    info.mac_upper_colon(),
-                    explicit_bssid.unwrap_or(info.mac),
-                );
+                state_for_ann
+                    .update_wifi_iface(info.mac_upper_colon(), explicit_bssid.unwrap_or(info.mac));
                 log::emit_boot_stage("mdns_announced", Some("_airplay._tcp"));
                 cprx_life!(
                     "MDNS_ANNOUNCED",

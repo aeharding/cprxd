@@ -9,3 +9,4 @@
 {"v":1,"ts_ms":9,"cmd":{"type":"forget_device","controller_id":""}}
 {"v":1,"ts_ms":10,"cmd":{"type":"unknown_command"}}
 {"v":1,"ts_ms":11,"event":{"type":"radio_priority","wifi_priority":true}}
+{"v":1,"ts_ms":12,"cmd":{"type":"set_pairing_mode","enabled":true}}

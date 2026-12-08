@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Unix `SOCK_DGRAM` (`/run/cprxd/hid.sock`, mode `0660`) and optional opt-in `--debug-udp`
-//! (`127.0.0.1:49876`) HID bridge parser and 60 Hz PLL-locked worker (`docs/IPC_V1.md` §§4–6).
+//! Unix `SOCK_DGRAM` (`/run/cprxd/hid.sock`, mode `0660`) HID bridge parser and
+//! 60 Hz PLL-locked touch/knob worker (`docs/IPC_V1.md` §§4–6).
 
 use crate::descriptors::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use crate::knob::{KnobButtons, KnobCoalescer};
@@ -8,7 +8,6 @@ use crate::pll::VideoFramePll;
 use crate::resampler::{TouchContact, TouchResampler, TouchResamplerConfig};
 use std::fs;
 use std::io;
-use std::net::UdpSocket;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixDatagram;
@@ -17,17 +16,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 
-pub const DEFAULT_HID_UDP_ADDR: &str = "127.0.0.1:49876";
-pub const MAX_HID_UDP_BYTES: usize = 128;
+pub const MAX_HID_DATAGRAM_BYTES: usize = 128;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum HidUdpDatagram {
+pub enum HidDatagram {
     Touch(Vec<TouchContact>),
     Knob { buttons: KnobButtons, wheel: i8 },
-    ModeTake,
-    ModeUntake,
-    Keyframe,
-    GestureIgnored,
 }
 
 fn parse_01(tok: &str) -> Option<bool> {
@@ -39,8 +33,8 @@ fn parse_01(tok: &str) -> Option<bool> {
 }
 
 /// Strictly parses one ASCII HID datagram bounded to `(max_x, max_y)` (fail-closed on oversized/control chars).
-pub fn parse_hid_datagram_bounds(raw: &str, max_x: u16, max_y: u16) -> Option<HidUdpDatagram> {
-    if raw.len() > MAX_HID_UDP_BYTES {
+pub fn parse_hid_datagram_bounds(raw: &str, max_x: u16, max_y: u16) -> Option<HidDatagram> {
+    if raw.len() > MAX_HID_DATAGRAM_BYTES {
         return None;
     }
     let trimmed = raw.trim_end_matches(['\r', '\n']);
@@ -59,7 +53,7 @@ pub fn parse_hid_datagram_bounds(raw: &str, max_x: u16, max_y: u16) -> Option<Hi
             if x > max_x || y > max_y {
                 return None;
             }
-            Some(HidUdpDatagram::Touch(vec![TouchContact {
+            Some(HidDatagram::Touch(vec![TouchContact {
                 slot: 0,
                 down,
                 x,
@@ -86,7 +80,7 @@ pub fn parse_hid_datagram_bounds(raw: &str, max_x: u16, max_y: u16) -> Option<Hi
                 }
                 contacts.push(TouchContact { slot, down, x, y });
             }
-            Some(HidUdpDatagram::Touch(contacts))
+            Some(HidDatagram::Touch(contacts))
         }
         "K" => {
             if parts.len() != 7 {
@@ -98,7 +92,7 @@ pub fn parse_hid_datagram_bounds(raw: &str, max_x: u16, max_y: u16) -> Option<Hi
             let dpad_x = parts[4].parse::<i8>().ok()?;
             let dpad_y = parts[5].parse::<i8>().ok()?;
             let wheel = parts[6].parse::<i8>().ok()?;
-            Some(HidUdpDatagram::Knob {
+            Some(HidDatagram::Knob {
                 buttons: KnobButtons {
                     select,
                     home,
@@ -109,29 +103,19 @@ pub fn parse_hid_datagram_bounds(raw: &str, max_x: u16, max_y: u16) -> Option<Hi
                 wheel,
             })
         }
-        "M" => match parts.get(1).copied() {
-            Some("keyframe") if parts.len() == 2 => Some(HidUdpDatagram::Keyframe),
-            Some("take") if parts.len() == 2 => Some(HidUdpDatagram::ModeTake),
-            Some("untake") if parts.len() == 2 => Some(HidUdpDatagram::ModeUntake),
-            _ => None,
-        },
-        "G" => Some(HidUdpDatagram::GestureIgnored),
         _ => None,
     }
 }
 
 /// Strictly parses one ASCII HID datagram bounded to the default `800x480` geometry.
-pub fn parse_hid_datagram(raw: &str) -> Option<HidUdpDatagram> {
+pub fn parse_hid_datagram(raw: &str) -> Option<HidDatagram> {
     parse_hid_datagram_bounds(raw, DISPLAY_WIDTH, DISPLAY_HEIGHT)
 }
 
-/// Sink trait delivering resampled touch/knob reports and legacy mode triggers to the AirPlay session.
+/// Sink trait delivering resampled touch/knob reports to the AirPlay session.
 pub trait HidOutputSink: Send + 'static {
     fn send_touch_report(&self, report: &[u8]);
     fn send_knob_report(&self, report: &[u8; 4]);
-    fn on_keyframe_request(&self);
-    fn on_mode_take(&self);
-    fn on_mode_untake(&self);
     /// Returns monotonic count of acknowledged outbound HID commands (for knob stop-and-wait drain).
     fn hid_ack_counter(&self) -> u32;
     /// Returns true if the session was reset since last check (resets resampler & knob state).
@@ -159,7 +143,10 @@ fn ensure_parent_dir_safe(dir: &Path) -> io::Result<()> {
             if !meta.file_type().is_dir() {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
-                    format!("HID socket parent is not a real directory: {}", dir.display()),
+                    format!(
+                        "HID socket parent is not a real directory: {}",
+                        dir.display()
+                    ),
                 ));
             }
         }
@@ -201,74 +188,18 @@ pub fn bind_unix_dgram_safe(path: &Path) -> io::Result<UnixDatagram> {
     Ok(sock)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn dispatch_datagram<S: HidOutputSink>(
-    s: &str,
-    rx_us: u64,
-    rs_cfg: TouchResamplerConfig,
-    phase_us: u64,
-    pll: &VideoFramePll,
-    resampler: &mut TouchResampler,
-    knob: &mut KnobCoalescer,
-    next_tick: &mut Option<u64>,
-    sink: &S,
-) {
-    if let Some(msg) = parse_hid_datagram_bounds(s, rs_cfg.display_width, rs_cfg.display_height) {
-        match msg {
-            HidUdpDatagram::Touch(contacts) => {
-                if let Some(rep) = resampler.feed(&contacts, rx_us) {
-                    sink.send_touch_report(&rep);
-                }
-                if resampler.any_streaming(rx_us) {
-                    if next_tick.is_none() {
-                        *next_tick = Some(pll.next_tick_us(rx_us, 2_000, phase_us));
-                    }
-                } else {
-                    *next_tick = None;
-                }
-            }
-            HidUdpDatagram::Knob { buttons, wheel } => {
-                if let Some(rep) = knob.feed(buttons, wheel) {
-                    sink.send_knob_report(&rep);
-                }
-            }
-            HidUdpDatagram::Keyframe => sink.on_keyframe_request(),
-            HidUdpDatagram::ModeTake => sink.on_mode_take(),
-            HidUdpDatagram::ModeUntake => sink.on_mode_untake(),
-            HidUdpDatagram::GestureIgnored => {}
-        }
-    }
-}
-
-/// Spawns the HID bridge worker binding Unix `SOCK_DGRAM` (`unix_path`, mode `0660`, symlink-safe)
-/// and optionally a localhost debug UDP socket (`debug_udp_addr`, only when `--debug-udp` is enabled).
+/// Spawns the Unix `SOCK_DGRAM` HID bridge (`unix_path`, mode `0660`, symlink-safe) with the
+/// 50->60 Hz PLL-locked PWL-EMA touch resampler and rotary knob coalescer.
 pub fn spawn_hid_bridge<S: HidOutputSink>(
-    unix_path: Option<&Path>,
-    debug_udp_addr: Option<&str>,
+    unix_path: &Path,
     rs_cfg: TouchResamplerConfig,
     phase_us: u64,
     pll: Arc<VideoFramePll>,
     sink: S,
     stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let unix_sock = match unix_path {
-        Some(p) => Some((bind_unix_dgram_safe(p)?, p.to_path_buf())),
-        None => None,
-    };
-    let udp_sock = match debug_udp_addr {
-        Some(addr) => {
-            let s = UdpSocket::bind(addr)?;
-            s.set_nonblocking(true)?;
-            Some(s)
-        }
-        None => None,
-    };
-    if unix_sock.is_none() && udp_sock.is_none() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "HID bridge requires at least one socket (unix_path or debug_udp_addr)",
-        ));
-    }
+    let sock = bind_unix_dgram_safe(unix_path)?;
+    let sock_path = unix_path.to_path_buf();
 
     thread::Builder::new()
         .name("cprx-hid-dgram".into())
@@ -309,80 +240,53 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
                     20_000
                 };
 
-                let mut pfds = [
-                    libc::pollfd {
-                        fd: -1,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                    libc::pollfd {
-                        fd: -1,
-                        events: libc::POLLIN,
-                        revents: 0,
-                    },
-                ];
-                let mut nfds: usize = 0;
-                if let Some((ref us, _)) = unix_sock {
-                    pfds[nfds].fd = us.as_raw_fd();
-                    nfds += 1;
-                }
-                if let Some(ref ud) = udp_sock {
-                    pfds[nfds].fd = ud.as_raw_fd();
-                    nfds += 1;
-                }
-
+                let mut pfd = libc::pollfd {
+                    fd: sock.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
                 #[cfg(target_os = "linux")]
                 {
                     let ts = libc::timespec {
                         tv_sec: 0,
                         tv_nsec: (timeout_us * 1_000) as libc::c_long,
                     };
-                    let _ = unsafe {
-                        libc::ppoll(pfds.as_mut_ptr(), nfds as libc::nfds_t, &ts, std::ptr::null())
-                    };
+                    let _ = unsafe { libc::ppoll(&mut pfd, 1, &ts, std::ptr::null()) };
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
                     let timeout_ms = timeout_us.div_ceil(1_000) as libc::c_int;
-                    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds as libc::nfds_t, timeout_ms) };
+                    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
                 }
 
                 // Drain all queued Unix SOCK_DGRAM HID datagrams immediately (< 50 us edge latency)
-                if let Some((ref us, _)) = unix_sock {
-                    while let Ok(n) = us.recv(&mut buf) {
-                        let rx_us = mono_us();
-                        if let Ok(s) = std::str::from_utf8(&buf[..n]) {
-                            dispatch_datagram(
-                                s,
-                                rx_us,
-                                rs_cfg,
-                                phase_us,
-                                &pll,
-                                &mut resampler,
-                                &mut knob,
-                                &mut next_tick,
-                                &sink,
-                            );
-                        }
-                    }
-                }
-
-                // Drain optional opt-in --debug-udp datagrams
-                if let Some(ref ud) = udp_sock {
-                    while let Ok((n, _)) = ud.recv_from(&mut buf) {
-                        let rx_us = mono_us();
-                        if let Ok(s) = std::str::from_utf8(&buf[..n]) {
-                            dispatch_datagram(
-                                s,
-                                rx_us,
-                                rs_cfg,
-                                phase_us,
-                                &pll,
-                                &mut resampler,
-                                &mut knob,
-                                &mut next_tick,
-                                &sink,
-                            );
+                while let Ok(n) = sock.recv(&mut buf) {
+                    let rx_us = mono_us();
+                    if let Ok(s) = std::str::from_utf8(&buf[..n])
+                        && let Some(msg) = parse_hid_datagram_bounds(
+                            s,
+                            rs_cfg.display_width,
+                            rs_cfg.display_height,
+                        )
+                    {
+                        match msg {
+                            HidDatagram::Touch(contacts) => {
+                                if let Some(rep) = resampler.feed(&contacts, rx_us) {
+                                    sink.send_touch_report(&rep);
+                                }
+                                if resampler.any_streaming(rx_us) {
+                                    if next_tick.is_none() {
+                                        next_tick = Some(pll.next_tick_us(rx_us, 2_000, phase_us));
+                                    }
+                                } else {
+                                    next_tick = None;
+                                }
+                            }
+                            HidDatagram::Knob { buttons, wheel } => {
+                                if let Some(rep) = knob.feed(buttons, wheel) {
+                                    sink.send_knob_report(&rep);
+                                }
+                            }
                         }
                     }
                 }
@@ -403,27 +307,12 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
                 }
             }
 
-            if let Some((_, path)) = unix_sock
-                && fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket())
-            {
-                let _ = fs::remove_file(&path);
+            if fs::symlink_metadata(&sock_path).is_ok_and(|m| m.file_type().is_socket()) {
+                let _ = fs::remove_file(&sock_path);
             }
         })?;
 
     Ok(())
-}
-
-/// Legacy UDP-only wrapper calling [`spawn_hid_bridge`] with `unix_path = None`.
-#[allow(dead_code)]
-pub fn spawn_hid_udp_bridge<S: HidOutputSink>(
-    bind_addr: &str,
-    rs_cfg: TouchResamplerConfig,
-    phase_us: u64,
-    pll: Arc<VideoFramePll>,
-    sink: S,
-    stop: Arc<AtomicBool>,
-) -> io::Result<()> {
-    spawn_hid_bridge(None, Some(bind_addr), rs_cfg, phase_us, pll, sink, stop)
 }
 
 #[cfg(test)]
@@ -431,10 +320,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_valid_t_mt_k_m_and_rejects_malformed() {
+    fn parses_valid_t_mt_k_and_rejects_malformed_and_legacy() {
         assert_eq!(
             parse_hid_datagram("T 1 400 240"),
-            Some(HidUdpDatagram::Touch(vec![TouchContact {
+            Some(HidDatagram::Touch(vec![TouchContact {
                 slot: 0,
                 down: true,
                 x: 400,
@@ -443,14 +332,24 @@ mod tests {
         );
         assert_eq!(
             parse_hid_datagram("MT 2 0 1 300 240 1 1 500 240"),
-            Some(HidUdpDatagram::Touch(vec![
-                TouchContact { slot: 0, down: true, x: 300, y: 240 },
-                TouchContact { slot: 1, down: true, x: 500, y: 240 },
+            Some(HidDatagram::Touch(vec![
+                TouchContact {
+                    slot: 0,
+                    down: true,
+                    x: 300,
+                    y: 240
+                },
+                TouchContact {
+                    slot: 1,
+                    down: true,
+                    x: 500,
+                    y: 240
+                },
             ]))
         );
         assert_eq!(
             parse_hid_datagram("K 1 0 0 127 0 -2"),
-            Some(HidUdpDatagram::Knob {
+            Some(HidDatagram::Knob {
                 buttons: KnobButtons {
                     select: true,
                     home: false,
@@ -461,10 +360,11 @@ mod tests {
                 wheel: -2,
             })
         );
-        assert_eq!(parse_hid_datagram("M keyframe"), Some(HidUdpDatagram::Keyframe));
-        assert_eq!(parse_hid_datagram("M take"), Some(HidUdpDatagram::ModeTake));
-        assert_eq!(parse_hid_datagram("M untake"), Some(HidUdpDatagram::ModeUntake));
-        assert_eq!(parse_hid_datagram("G pinch"), Some(HidUdpDatagram::GestureIgnored));
+        // Legacy control/gesture datagrams fail closed (control RPCs belong on control.sock).
+        assert!(parse_hid_datagram("M keyframe").is_none());
+        assert!(parse_hid_datagram("M take").is_none());
+        assert!(parse_hid_datagram("M untake").is_none());
+        assert!(parse_hid_datagram("G pinch").is_none());
 
         // Fail-closed bounds
         assert!(parse_hid_datagram("T 1 801 240").is_none());
@@ -475,7 +375,7 @@ mod tests {
         // Custom display bounds (e.g. 1280x720)
         assert_eq!(
             parse_hid_datagram_bounds("T 1 1280 720", 1280, 720),
-            Some(HidUdpDatagram::Touch(vec![TouchContact {
+            Some(HidDatagram::Touch(vec![TouchContact {
                 slot: 0,
                 down: true,
                 x: 1280,
@@ -513,7 +413,11 @@ mod tests {
         // Fresh socket path succeeds with mode 0660 and allows safe re-bind over stale socket
         let sock_path = dir.join("hid.sock");
         let s1 = bind_unix_dgram_safe(&sock_path).unwrap();
-        let mode = fs::symlink_metadata(&sock_path).unwrap().permissions().mode() & 0o777;
+        let mode = fs::symlink_metadata(&sock_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o660);
         drop(s1);
         let _s2 = bind_unix_dgram_safe(&sock_path).unwrap();

@@ -125,8 +125,14 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
         Plist::dict(vec![
             ("type", Plist::UInt(100)),
             ("audioType", Plist::String("speechRecognition".into())),
-            ("audioInputFormats", Plist::UInt(FMT_PCM_24000_MONO | opus_24)),
-            ("audioOutputFormats", Plist::UInt(FMT_PCM_24000_MONO | opus_24)),
+            (
+                "audioInputFormats",
+                Plist::UInt(FMT_PCM_24000_MONO | opus_24),
+            ),
+            (
+                "audioOutputFormats",
+                Plist::UInt(FMT_PCM_24000_MONO | opus_24),
+            ),
         ]),
         Plist::dict(vec![
             ("type", Plist::UInt(101)),
@@ -264,17 +270,17 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
             "resources",
             Plist::Array(vec![
                 Plist::dict(vec![
-                    ("resourceID", Plist::UInt(1)), // MainScreen
-                    ("transferType", Plist::UInt(1)), // Take
+                    ("resourceID", Plist::UInt(1)),         // MainScreen
+                    ("transferType", Plist::UInt(1)),       // Take
                     ("transferPriority", Plist::UInt(100)), // NiceToHave
-                    ("takeConstraint", Plist::UInt(100)), // Anytime
+                    ("takeConstraint", Plist::UInt(100)),   // Anytime
                     ("borrowConstraint", Plist::UInt(100)), // Anytime
                 ]),
                 Plist::dict(vec![
-                    ("resourceID", Plist::UInt(2)), // MainAudio
-                    ("transferType", Plist::UInt(1)), // Take
+                    ("resourceID", Plist::UInt(2)),         // MainAudio
+                    ("transferType", Plist::UInt(1)),       // Take
                     ("transferPriority", Plist::UInt(100)), // NiceToHave
-                    ("takeConstraint", Plist::UInt(100)), // Anytime
+                    ("takeConstraint", Plist::UInt(100)),   // Anytime
                     ("borrowConstraint", Plist::UInt(100)), // Anytime
                 ]),
             ]),
@@ -306,7 +312,10 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
         ("model", Plist::String(cfg.model.clone())),
         ("name", Plist::String(cfg.name.clone())),
         ("sourceVersion", Plist::String(cfg.source_version.clone())),
-        ("protocolVersion", Plist::String(cfg.protocol_version.clone())),
+        (
+            "protocolVersion",
+            Plist::String(cfg.protocol_version.clone()),
+        ),
         ("pi", Plist::String(cfg.pi_uuid.clone())),
         ("pk", Plist::Data(cfg.pk_bytes.to_vec())),
         (
@@ -427,8 +436,8 @@ mod tests {
             bt_mac: "02:11:22:33:44:55".into(),
             features: 0x0000_C061_6817_8280,
             status_flags: 0x04,
-            model: "Greenlight,1".into(),
-            name: "Greenlight".into(),
+            model: "CarPlay".into(),
+            name: "CarPlay".into(),
             source_version: "366.0".into(),
             protocol_version: "1.1".into(),
             pi_uuid: "11111111-2222-4333-8444-555555555555".into(),
@@ -440,8 +449,8 @@ mod tests {
             max_fps: 60,
             primary_input_device: 3,
             hid_multitouch: true,
-            knob_profile: KnobProfile::MazdaFull,
-            oem_icon_label: "Mazda".into(),
+            knob_profile: KnobProfile::Full,
+            oem_icon_label: "Car".into(),
             oem_icons: Vec::new(),
             advertise_aac_lc: true,
             advertise_opus: true,
@@ -449,24 +458,49 @@ mod tests {
         let pl = build_info_plist(&cfg);
         let raw = bplist::encode(&pl).expect("encode /info bplist00");
         let dec = bplist::decode(&raw).expect("decode /info bplist00");
-        assert_eq!(dec.get("hidDevices").and_then(Plist::as_array).unwrap().len(), 5);
+        assert_eq!(
+            dec.get("hidDevices")
+                .and_then(Plist::as_array)
+                .unwrap()
+                .len(),
+            5
+        );
         let fmts = dec.get("audioFormats").and_then(Plist::as_array).unwrap();
         assert_eq!(fmts.len(), 9);
         for f in fmts {
-            let out_mask = f.get("audioOutputFormats").and_then(Plist::as_u64).unwrap_or(0);
+            let out_mask = f
+                .get("audioOutputFormats")
+                .and_then(Plist::as_u64)
+                .unwrap_or(0);
             let has_aac = (out_mask & (FMT_AAC_LC_44100_STEREO | FMT_AAC_LC_48000_STEREO)) != 0;
-            let has_opus = (out_mask & (FMT_OPUS_16000_MONO | FMT_OPUS_24000_MONO | FMT_OPUS_48000_MONO)) != 0;
-            assert!(!(has_aac && has_opus), "never mix AAC-LC and Opus in one audioFormat entry");
+            let has_opus =
+                (out_mask & (FMT_OPUS_16000_MONO | FMT_OPUS_24000_MONO | FMT_OPUS_48000_MONO)) != 0;
+            assert!(
+                !(has_aac && has_opus),
+                "never mix AAC-LC and Opus in one audioFormat entry"
+            );
             if let Some(in_mask) = f.get("audioInputFormats").and_then(Plist::as_u64) {
-                assert!(in_mask != 0, "omit audioInputFormats on output-only entries");
+                assert!(
+                    in_mask != 0,
+                    "omit audioInputFormats on output-only entries"
+                );
             }
         }
-        assert_eq!(dec.get("audioLatencies").and_then(Plist::as_array).unwrap().len(), 9);
+        assert_eq!(
+            dec.get("audioLatencies")
+                .and_then(Plist::as_array)
+                .unwrap()
+                .len(),
+            9
+        );
         assert_eq!(dec.get("nightMode").and_then(Plist::as_bool), Some(true));
         let disp = &dec.get("displays").and_then(Plist::as_array).unwrap()[0];
         assert_eq!(disp.get("widthPixels").and_then(Plist::as_u64), Some(800));
         assert_eq!(disp.get("heightPixels").and_then(Plist::as_u64), Some(480));
-        assert_eq!(disp.get("primaryInputDevice").and_then(Plist::as_u64), Some(3));
+        assert_eq!(
+            disp.get("primaryInputDevice").and_then(Plist::as_u64),
+            Some(3)
+        );
         assert_eq!(disp.get("features").and_then(Plist::as_u64), Some(14));
     }
 }

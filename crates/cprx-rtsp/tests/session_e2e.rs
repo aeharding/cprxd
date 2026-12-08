@@ -54,7 +54,7 @@ impl RtspCallbacks for MockCallbacks {
             features: (0x61u64 << 32) | 0x4454_0380u64,
             status_flags: 0x04,
             model: "CarPlay".into(),
-            name: "Greenlight".into(),
+            name: "CarPlay".into(),
             source_version: "320.20".into(),
             protocol_version: "1.0".into(),
             pi_uuid: self.pi_uuid.clone(),
@@ -66,8 +66,8 @@ impl RtspCallbacks for MockCallbacks {
             max_fps: 60,
             primary_input_device: 3,
             hid_multitouch: true,
-            knob_profile: KnobProfile::MazdaFull,
-            oem_icon_label: "Mazda".into(),
+            knob_profile: KnobProfile::Full,
+            oem_icon_label: "Car".into(),
             oem_icons: Vec::new(),
             advertise_aac_lc: true,
             advertise_opus: true,
@@ -161,7 +161,9 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     let ctrl_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
     let ctrl_sk = SigningKey::from_bytes(&[0x33u8; 32]);
     let ctrl_pk = ctrl_sk.verifying_key().to_bytes();
-    store.upsert_controller(ctrl_id.to_string(), ctrl_pk).unwrap();
+    store
+        .upsert_controller(ctrl_id.to_string(), ctrl_pk)
+        .unwrap();
 
     let cb = Arc::new(MockCallbacks {
         pi_uuid: store.device_id().to_string(),
@@ -237,10 +239,7 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
         (tlv8::TAG_SIGNATURE, &sig),
     ]);
     let enc_m3 = aead::seal_vec(&sess_key, &hap_label_nonce(b"PV-Msg03"), &[], &sub_m3);
-    let m3 = tlv8::encode(&[
-        (tlv8::TAG_STATE, &[3]),
-        (tlv8::TAG_ENCRYPTED_DATA, &enc_m3),
-    ]);
+    let m3 = tlv8::encode(&[(tlv8::TAG_STATE, &[3]), (tlv8::TAG_ENCRYPTED_DATA, &enc_m3)]);
     conn.write_all_rtsp(&encode_rtsp_request(
         "POST",
         "/pair-verify",
@@ -253,7 +252,9 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     assert_eq!(r_m4.status_code, 200);
 
     // Upgrade client RTSP socket to HAP Control encryption!
-    conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_control_keys(&shared))));
+    conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_control_keys(
+        &shared,
+    ))));
 
     // 3. Encrypted GET /info
     conn.write_all_rtsp(&encode_rtsp_request("GET", "/info", 3, None, &[]))
@@ -261,12 +262,25 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     let r_info = conn.read_response().unwrap().unwrap();
     assert_eq!(r_info.status_code, 200);
     let info_pl = bplist::decode(&r_info.body).unwrap();
-    assert_eq!(info_pl.get("model").and_then(Plist::as_str), Some("CarPlay"));
-    assert_eq!(info_pl.get("manufacturer").and_then(Plist::as_str), Some("cprxd"));
-    assert_eq!(info_pl.get("keepAliveLowPower").and_then(Plist::as_bool), Some(false));
+    assert_eq!(
+        info_pl.get("model").and_then(Plist::as_str),
+        Some("CarPlay")
+    );
+    assert_eq!(
+        info_pl.get("manufacturer").and_then(Plist::as_str),
+        Some("cprxd")
+    );
+    assert_eq!(
+        info_pl.get("keepAliveLowPower").and_then(Plist::as_bool),
+        Some(false)
+    );
     assert!(info_pl.get("vv").is_none());
     assert_eq!(
-        info_pl.get("hidDevices").and_then(Plist::as_array).unwrap().len(),
+        info_pl
+            .get("hidDevices")
+            .and_then(Plist::as_array)
+            .unwrap()
+            .len(),
         5
     );
 
@@ -322,7 +336,10 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     assert_eq!(r_setup.status_code, 200);
     let setup_pl = bplist::decode(&r_setup.body).unwrap();
     let event_port = setup_pl.get("eventPort").and_then(Plist::as_u64).unwrap() as u16;
-    let keepalive_port = setup_pl.get("keepAlivePort").and_then(Plist::as_u64).unwrap() as u16;
+    let keepalive_port = setup_pl
+        .get("keepAlivePort")
+        .and_then(Plist::as_u64)
+        .unwrap() as u16;
     assert!(event_port > 0);
     assert!(keepalive_port > 0);
 
@@ -342,11 +359,19 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
         .set_read_timeout(Some(Duration::from_secs(3)))
         .unwrap();
     let mut ev_conn = RtspConn::new(ev_stream);
-    ev_conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_event_keys(&shared))));
+    ev_conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_event_keys(
+        &shared,
+    ))));
 
     // 5. RECORD -> 200 OK sent first, then session_live callback fires immediately
-    conn.write_all_rtsp(&encode_rtsp_request("RECORD", "rtsp://127.0.0.1/1", 5, None, &[]))
-        .unwrap();
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "RECORD",
+        "rtsp://127.0.0.1/1",
+        5,
+        None,
+        &[],
+    ))
+    .unwrap();
     assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
     for _ in 0..50 {
         if cb.session_live.load(Ordering::SeqCst) {
@@ -415,7 +440,12 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     let r_cm = conn.read_response().unwrap().unwrap();
     assert_eq!(r_cm.status_code, 200);
     assert_eq!(
-        cb.last_modes.lock().unwrap().as_ref().unwrap().main_audio_entity,
+        cb.last_modes
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .main_audio_entity,
         1
     );
 
@@ -469,7 +499,10 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
 
     let unduck_body = bplist::encode(&Plist::dict(vec![
         ("type", Plist::String("unduckAudio".into())),
-        ("params", Plist::dict(vec![("durationMs", Plist::Real(250.0))])),
+        (
+            "params",
+            Plist::dict(vec![("durationMs", Plist::Real(250.0))]),
+        ),
     ]))
     .unwrap();
     conn.write_all_rtsp(&encode_rtsp_request(
@@ -483,8 +516,14 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
     assert_eq!(*cb.last_unduck_db.lock().unwrap(), Some(0.0));
 
-    conn.write_all_rtsp(&encode_rtsp_request("PAUSE", "rtsp://127.0.0.1/1", 73, None, &[]))
-        .unwrap();
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "PAUSE",
+        "rtsp://127.0.0.1/1",
+        73,
+        None,
+        &[],
+    ))
+    .unwrap();
     assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
 
     conn.write_all_rtsp(&encode_rtsp_request(
@@ -656,10 +695,7 @@ fn disconnect_active_triggers_full_screen_audio_and_session_teardown() {
         (tlv8::TAG_SIGNATURE, &sig),
     ]);
     let enc_m3 = aead::seal_vec(&sess_key, &hap_label_nonce(b"PV-Msg03"), &[], &sub_m3);
-    let m3 = tlv8::encode(&[
-        (tlv8::TAG_STATE, &[3]),
-        (tlv8::TAG_ENCRYPTED_DATA, &enc_m3),
-    ]);
+    let m3 = tlv8::encode(&[(tlv8::TAG_STATE, &[3]), (tlv8::TAG_ENCRYPTED_DATA, &enc_m3)]);
     conn.write_all_rtsp(&encode_rtsp_request(
         "POST",
         "/pair-verify",
@@ -669,10 +705,18 @@ fn disconnect_active_triggers_full_screen_audio_and_session_teardown() {
     ))
     .unwrap();
     assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
-    conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_control_keys(&shared))));
+    conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_control_keys(
+        &shared,
+    ))));
 
-    conn.write_all_rtsp(&encode_rtsp_request("RECORD", "rtsp://127.0.0.1/1", 3, None, &[]))
-        .unwrap();
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "RECORD",
+        "rtsp://127.0.0.1/1",
+        3,
+        None,
+        &[],
+    ))
+    .unwrap();
     assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
     assert!(session_ctl.is_active());
 
@@ -832,10 +876,7 @@ fn ios_18_26_wire_fixture_txt_airplay_pause_flushbuffered_volume_and_duck_db_e2e
         (tlv8::TAG_SIGNATURE, &sig),
     ]);
     let enc_m3 = aead::seal_vec(&sess_key, &hap_label_nonce(b"PV-Msg03"), &[], &sub_m3);
-    let m3 = tlv8::encode(&[
-        (tlv8::TAG_STATE, &[3]),
-        (tlv8::TAG_ENCRYPTED_DATA, &enc_m3),
-    ]);
+    let m3 = tlv8::encode(&[(tlv8::TAG_STATE, &[3]), (tlv8::TAG_ENCRYPTED_DATA, &enc_m3)]);
     conn.write_all_rtsp(&encode_rtsp_request(
         "POST",
         "/pair-verify",
@@ -845,7 +886,9 @@ fn ios_18_26_wire_fixture_txt_airplay_pause_flushbuffered_volume_and_duck_db_e2e
     ))
     .unwrap();
     assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
-    conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_control_keys(&shared))));
+    conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_control_keys(
+        &shared,
+    ))));
 
     // Verify all required DNS-SD TXT prefixes on POST /info qualifier=["txtAirPlay"]
     let txt_req = bplist::encode(&Plist::dict(vec![(
@@ -864,7 +907,8 @@ fn ios_18_26_wire_fixture_txt_airplay_pause_flushbuffered_volume_and_duck_db_e2e
     let r_txt = conn.read_response().unwrap().unwrap();
     assert_eq!(r_txt.status_code, 200);
     let txt_pl = bplist::decode(&r_txt.body).unwrap();
-    let txt_str = String::from_utf8_lossy(txt_pl.get("txtAirPlay").and_then(Plist::as_data).unwrap());
+    let txt_str =
+        String::from_utf8_lossy(txt_pl.get("txtAirPlay").and_then(Plist::as_data).unwrap());
     for key in [
         "deviceid=",
         "features=0x",
@@ -903,8 +947,14 @@ fn ios_18_26_wire_fixture_txt_airplay_pause_flushbuffered_volume_and_duck_db_e2e
         assert_eq!(*cb.last_duck_db.lock().unwrap(), Some(*db));
     }
 
-    conn.write_all_rtsp(&encode_rtsp_request("PAUSE", "rtsp://127.0.0.1/1", 20, None, &[]))
-        .unwrap();
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "PAUSE",
+        "rtsp://127.0.0.1/1",
+        20,
+        None,
+        &[],
+    ))
+    .unwrap();
     assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
     conn.write_all_rtsp(&encode_rtsp_request(
         "FLUSHBUFFERED",
@@ -1014,7 +1064,12 @@ impl RtspCallbacks for SuppressibleCallbacks {
     }
 }
 
-fn pair_verify_and_record(port: u16, ctrl_id: &str, ctrl_sk: &SigningKey, seed: u8) -> io::Result<RtspConn> {
+fn pair_verify_and_record(
+    port: u16,
+    ctrl_id: &str,
+    ctrl_sk: &SigningKey,
+    seed: u8,
+) -> io::Result<RtspConn> {
     let stream = TcpStream::connect(("127.0.0.1", port))?;
     stream.set_read_timeout(Some(Duration::from_secs(2)))?;
     let mut conn = RtspConn::new(stream);
@@ -1061,10 +1116,7 @@ fn pair_verify_and_record(port: u16, ctrl_id: &str, ctrl_sk: &SigningKey, seed: 
         (tlv8::TAG_SIGNATURE, &sig),
     ]);
     let enc_m3 = aead::seal_vec(&sess_key, &hap_label_nonce(b"PV-Msg03"), &[], &sub_m3);
-    let m3 = tlv8::encode(&[
-        (tlv8::TAG_STATE, &[3]),
-        (tlv8::TAG_ENCRYPTED_DATA, &enc_m3),
-    ]);
+    let m3 = tlv8::encode(&[(tlv8::TAG_STATE, &[3]), (tlv8::TAG_ENCRYPTED_DATA, &enc_m3)]);
     conn.write_all_rtsp(&encode_rtsp_request(
         "POST",
         "/pair-verify",
@@ -1083,9 +1135,17 @@ fn pair_verify_and_record(port: u16, ctrl_id: &str, ctrl_sk: &SigningKey, seed: 
             format!("unexpected M4 status {}", r_m4.status_code),
         ));
     }
-    conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_control_keys(&shared))));
-    conn.write_all_rtsp(&encode_rtsp_request("RECORD", "rtsp://127.0.0.1/1", 3, None, &[]))
-        .map_err(|e| io::Error::other(format!("{e}")))?;
+    conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_control_keys(
+        &shared,
+    ))));
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "RECORD",
+        "rtsp://127.0.0.1/1",
+        3,
+        None,
+        &[],
+    ))
+    .map_err(|e| io::Error::other(format!("{e}")))?;
     let r_rec = conn
         .read_response()
         .map_err(|e| io::Error::other(format!("{e}")))?

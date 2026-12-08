@@ -32,7 +32,7 @@
    - Default runtime directory: **`/run/cprxd`** (configurable via `--run-dir` or `CPRX_RUN_DIR`, mode **`0750`**). `cprxd` fails closed if `run_dir` is a symlink or non-directory.
    - `cprxd` **binds and owns** both `/run/cprxd/control.sock` (`AF_UNIX`, `SOCK_STREAM`, mode **`0660`**) and `/run/cprxd/hid.sock` (`AF_UNIX`, `SOCK_DGRAM`, mode **`0660`**).
    - **Symlink-safe unlink:** Before removing an existing path prior to `bind()`, `cprxd` calls `lstat()` (`symlink_metadata`) and verifies `S_ISSOCK`. Regular files, directories, FIFOs, and symlinks are **never** unlinked.
-   - **No default loopback UDP listeners:** Loopback UDP (`127.0.0.1:49876` HID and `127.0.0.1:49877`/`:49878` control) is **disabled by default** and only opened when `--debug-udp` (`CPRX_DEBUG_UDP=1`) is explicitly passed.
+   - **Unix sockets only:** `cprxd` speaks strictly over local `AF_UNIX` sockets (`/run/cprxd/control.sock` and `/run/cprxd/hid.sock`) — zero loopback UDP IPC sockets.
 2. **Hardware boundary & radio coexistence delegation:**
    - `cprxd` owns AirPlay TCP/UDP listeners on `--iface`, MFi 2.0C I2C (`--mfi-bus`), BlueZ iAP2 RFCOMM profile on `--hci`, and CarPlay ALSA playback/capture (`--alsa-dev`) only while a CarPlay audio stream is live (lazy open/close).
    - Display presentation, touch/knob hardware capture, and platform power/camera switching remain owned by the host compositor/supervisor.
@@ -50,10 +50,9 @@
 
 ### 2.1 Transport & Connection Model
 
-- **Path:** `--vpu-sock <path>` / `CPRX_VPU_SOCK` / legacy `GL_VPU_STREAM_SOCK` (default `<run-dir>/vpu-stream.sock`; e.g., `/run/mzd/vpu-stream.sock` on `mzd-kit`).
+- **Path:** `--vpu-sock <path>` / `CPRX_VPU_SOCK` (default `<run-dir>/vpu-stream.sock`; e.g., `/run/mzd/vpu-stream.sock` on `mzd-kit`).
 - **Owner / Direction:** Host video decoder binds and listens (`AF_UNIX`, `SOCK_STREAM`). **`cprxd` connects as a client** when the CarPlay Screen TCP stream opens and closes the socket when the stream closes.
 - **Socket tuning:** `SO_SNDBUF = 1,048,576` (`1 MiB`) absorbs IDR bursts without stalling Screen TCP decryption.
-- **Optional fallback child decoder:** If `--vpu-sock` is absent/refused AND `--decoder <path>` (`CPRX_DECODER` / `GL_DECODER`) points to an executable file, `cprxd` spawns it with a `1 MiB` stdin pipe (`F_SETPIPE_SZ`) carrying the identical binary framing.
 
 ### 2.2 Binary Wire Framing
 
@@ -69,7 +68,7 @@
 | Keepalive (`body_len == 0`) | Valid no-op keepalive (safely skipped by decoder) |
 | Hard maximum (`MAX_VPU_FRAME_BYTES`) | **`4,194,304` B (`4 MiB`)** — frames exceeding this bound are rejected fail-closed |
 | Bitstream format | `<width>×<height> @ max_fps` H.264 Annex-B (`00 00 00 01` start codes; YUV420) |
-| Parameter sets (`SPS` + `PPS`) | Prepended before EVERY `IDR` (`NAL & 0x1F == 5`), on first frame after connect/reconnect, and upon `request_keyframe` / `M keyframe` |
+| Parameter sets (`SPS` + `PPS`) | Prepended before EVERY `IDR` (`NAL & 0x1F == 5`), on first frame after connect/reconnect, and upon `request_keyframe` |
 | Broken pipe / decoder restart | Closes fd, reconnects to `--vpu-sock`, triggers AirPlay `forceKeyFrame`, and resumes with `SPS+PPS+IDR` |
 
 ---
@@ -80,8 +79,7 @@
 
 | Transport | Endpoint | Owner / Role | Framing & Hard Size Cap |
 |---|---|---|---|
-| **Primary (Unix stream)** | `--control-sock` / `CPRX_CONTROL_SOCK` / `GL_CONTINUITY_SOCK` (default `/run/cprxd/control.sock`, mode `0660`) | **`cprxd` binds & listens** (up to `4` concurrent clients); host UI & CLI tools connect as clients | UTF-8 `\n`-delimited JSON (`NDJSON`), **max `16,384` B (`16 KiB`) per line** |
-| **Debug-only UDP (opt-in `--debug-udp`)** | `CPRX_CONTROL_CMD_UDP` (`127.0.0.1:49877`) / `CPRX_CONTROL_EVT_UDP` (`127.0.0.1:49878`) | Disabled by default; enabled ONLY with `--debug-udp` / `CPRX_DEBUG_UDP=1` | Single NDJSON line per datagram, **max `8,192` B (`8 KiB`)** |
+| **Unix stream** | `--control-sock` / `CPRX_CONTROL_SOCK` (default `/run/cprxd/control.sock`, mode `0660`) | **`cprxd` binds & listens** (up to `4` concurrent clients); host UI & CLI tools connect as clients | UTF-8 `\n`-delimited JSON (`NDJSON`), **max `16,384` B (`16 KiB`) per line** |
 
 ### 3.2 Versioned Wire Envelope (`CONTINUITY_API_VERSION = 1`)
 
@@ -112,12 +110,12 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 6. **`set_oem_icons`** — `{"v":1,"ts_ms":1013,"cmd":{"type":"set_oem_icons","label":"Car","icons":[...]}}`  
    Fail-closed validation: `label <= 64 B` (no control chars), `<= 8` icons, each path `<= 256 B`, no `..`, regular file (`O_NOFOLLOW`), `<= 512 KiB`, valid PNG signature/IHDR/CRC-32, square `120`/`180`/`256` px.
 7. **`send_location`** — `{"v":1,"ts_ms":1014,"cmd":{"type":"send_location","fix":{...},"nmea_sentences":[...]}}`  
-   Forwards matching NMEA 0183 sentences (`$GPGGA`, `$GPRMC`, `$GPHDT`) over Wi-Fi iAP2 `LocationInformation` (`0xFFFB`) when active. Never synthesizes mock GNSS unless `CPRX_BENCH_GPS=1` (or `GREENLIGHT_BENCH_GPS=1`).
+   Forwards matching NMEA 0183 sentences (`$GPGGA`, `$GPRMC`, `$GPHDT`) over Wi-Fi iAP2 `LocationInformation` (`0xFFFB`) when active. Never synthesizes mock GNSS unless `CPRX_BENCH_GPS=1`.
 8. **`set_nav_gain`** — `{"v":1,"ts_ms":1015,"cmd":{"type":"set_nav_gain","gain_db":-3.0}}`  
    Finite gain strictly within `-24.0..=+12.0` dB applied smoothly to spoken navigation (`AltPrompt`) PCM.
 9. **`disconnect_session`** — `{"v":1,"ts_ms":1016,"cmd":{"type":"disconnect_session","clear_bt_last":true,"bt_mac":"02:00:00:00:00:01"}}`  
    Tears down active CarPlay session, arms a 25 s mDNS & per-peer Bluetooth paging hold (released immediately for any *other* newly paired peer), restores balanced radio coex, and removes `bt-last.txt` if `clear_bt_last == true`.
-10. **`set_pairing_mode`** — `{"v":1,"ts_ms":1017,"cmd":{"type":"set_pairing_mode","active":true}}` *(accepts `"enabled"` as alias for `"active"`)*  
+10. **`set_pairing_mode`** — `{"v":1,"ts_ms":1017,"cmd":{"type":"set_pairing_mode","active":true}}`  
     Explicitly opens/closes a bounded (`180 s` safety timeout) Bluetooth pairing window: when `active: true`, immediately disconnects any live CarPlay session, restores balanced Wi-Fi/BT coex (`RadioPriority { wifi_priority: false }` / `bt_coex_state=1`), suppresses `_airplay._tcp` mDNS ads / `_carplay-ctrl` invites, refuses incoming Wi-Fi TCP/RTSP auto-reconnects, and holds off the previous BT peer (while immediately allowing any newly paired peer); when `active: false` (or on `WifiCredentialsSent` / timeout expiry), clears the hold and resumes discovery.
 11. **`forget_device`** — `{"v":1,"ts_ms":1019,"cmd":{"type":"forget_device","bt_mac":"02:00:00:00:00:01","controller_id":"11111111-2222-4333-8444-555555555555"}}`  
     Both `bt_mac` (`1..=32` chars) and `controller_id` (`1..=128` chars) are optional. Tears down active session with 25 s hold, clears `bt-last.txt` + disconnects BT ACL, removes `controller_id` from the HAP `PairingStore` if provided, and restores balanced radio coex.
@@ -150,7 +148,7 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 
 ## 4. Channel 3 — Low-Latency Unix `SOCK_DGRAM` HID Bridge (`/run/cprxd/hid.sock`)
 
-`cprxd` binds a Unix `SOCK_DGRAM` socket at `--hid-sock` (default `/run/cprxd/hid.sock`, mode `0660`, symlink-safe unlink) polled with `50 µs` Linux timer slack (`PR_SET_TIMERSLACK` + `ppoll`). When `--debug-udp` is explicitly passed, `cprxd` also polls `127.0.0.1:49876` on the same thread.
+`cprxd` binds a Unix `SOCK_DGRAM` socket at `--hid-sock` (default `/run/cprxd/hid.sock`, mode `0660`, symlink-safe unlink) polled with `50 µs` Linux timer slack (`PR_SET_TIMERSLACK` + `ppoll`).
 
 Single-line ASCII datagrams (`<= 128` bytes, reject control characters other than trailing `\r`/`\n`):
 
@@ -158,9 +156,9 @@ Single-line ASCII datagrams (`<= 128` bytes, reject control characters other tha
 |---|---|---|
 | `T` | `T <down:0\|1> <x:0..=width> <y:0..=height>` | Single-finger slot `0` touch (`down=1` press/move, `down=0` lift). Bounds match `--width` / `--height` (default `800×480`). Fed into 50→60 Hz PWL-EMA resampler (§5). |
 | `MT` | `MT <count:1..=4> <slot0:0..=3> <down0:0\|1> <x0> <y0> [...]` | 1..4 simultaneous multi-touch contacts (pinch/zoom/pan), encoding the 24-byte 4-finger Multi-Touch HID report (`WIRE_SPEC.md §9.1`). |
-| `K` | `K <sel:0\|1> <back:0\|1> <home:0\|1> <dx:i8> <dy:i8> <wheel:i8>` | Rotary/D-pad knob input routed through Commander Knob Coalescer (§6.1). Neutral release is `K 0 0 0 0 0 0`. |
-| `G` | `G <action>` | Reserved diagnostic/gesture token (ignored gracefully). |
-| `M` | `M take` \| `M untake` \| `M keyframe` | Legacy mode/keyframe triggers (`Take MainScreen`, `Untake MainScreen + requestUI("")`, `forceKeyFrame`). |
+| `K` | `K <sel:0\|1> <back:0\|1> <home:0\|1> <dx:i8> <dy:i8> <wheel:i8>` | Rotary/D-pad knob input routed through the Rotary Knob Coalescer (§6.1). Neutral release is `K 0 0 0 0 0 0`. |
+
+*(Mode changes and keyframe requests belong strictly on `control.sock` via `change_modes` / `request_keyframe` — non-HID datagrams are dropped fail-closed.)*
 
 ---
 
@@ -196,42 +194,40 @@ Accumulates rapid rotary spins into saturating `i8` `pending_wheel` under 1-in-f
 
 ## 7. CLI Options, Environment Variables & Persistent Key Files
 
-Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **backward-compatible `GL_*` / `GREENLIGHT_*` env** → **head-unit-agnostic defaults**.
+Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-unit-agnostic defaults**.
 
 ### 7.1 Primary CLI Flags & Environment Contract
 
-| CLI Flag | `CPRX_*` Env | Legacy `GL_*` Alias | Default | Semantics |
-|---|---|---|---|---|
-| `--run-dir <dir>` | `CPRX_RUN_DIR` | — | `/run/cprxd` | Runtime socket directory (`0750`) |
-| `--control-sock <path>` | `CPRX_CONTROL_SOCK` | `GL_CONTINUITY_SOCK` | `<run-dir>/control.sock` | Control NDJSON Unix `SOCK_STREAM` (`0660`) |
-| `--hid-sock <path>` | `CPRX_HID_SOCK` | — | `<run-dir>/hid.sock` | HID ASCII Unix `SOCK_DGRAM` (`0660`) |
-| `--vpu-sock <path>` | `CPRX_VPU_SOCK` | `GL_VPU_STREAM_SOCK` | `<run-dir>/vpu-stream.sock` | Host H.264 Annex-B video sink socket |
-| `--bt-coex-path <mode>` | `CPRX_BT_COEX_PATH` | `GL_BT_COEX_PATH` | `auto` | `auto` (probe `wl12xx`), `none` (`RadioPriority` IPC only), or explicit sysfs path |
-| `--width <px>` | `CPRX_WIDTH` | — | `800` | Advertised CarPlay & HID touch width (`320..=3840`) |
-| `--height <px>` | `CPRX_HEIGHT` | — | `480` | Advertised CarPlay & HID touch height (`240..=2160`) |
-| `--bose-split` / `--no-bose-split` | `CPRX_BOSE_SPLIT` | `GL_BOSE_NAV_SPLIT` | `false` (`0`) | 20 ms smooth L-nav / R-media-mono split during live spoken nav prompts |
-| `--debug-udp` | `CPRX_DEBUG_UDP` | `GL_DEBUG_UDP` | `false` (`0`) | Opt-in loopback UDP `:49876` (HID) and `:49877`/`:49878` (control) |
-| `--iface <ifname>` | `CPRX_IFACE` | `GL_IFACE` | `wlan0` | AP network interface for mDNS & AirPlay |
-| `--hci <hci>` | `CPRX_HCI` | `GL_HCI` | `hci0` | BlueZ HCI adapter |
-| `--ssid <ssid>` | `CPRX_SSID` | `GL_SSID` | `CarPlay-AP` | Wi-Fi AP SSID sent over Bluetooth iAP2 (`0x5703`) |
-| *(env only — never argv!)* | `CPRX_PASS` | `GL_PASS` | *(empty)* | Wi-Fi AP WPA2-PSK sent over iAP2 (`0x5703`); **never logged** |
-| `--name <alias>` | `CPRX_NAME` | `GL_BT_ALIAS` | `CarPlay` | Accessory & Bluetooth friendly name |
-| `--alsa-dev <dev>` | `CPRX_ALSA_DEV` | `GL_ALSA_DEV` | `hw:0,0` | Direct kernel Linux ALSA playback/capture PCM device |
-| `--rtsp-port <port>` | `CPRX_RTSP_PORT` | `GL_RTSP_PORT` | `7000` | AirPlay RTSP/1.0 TCP port |
-| `--mfi-bus <path>` | `CPRX_MFI_BUS` | `GL_MFI_BUS` | `/dev/i2c-2` | Apple MFi 2.0C I2C device path (`0x10`) |
-| `--homekit <path>` | `CPRX_HOMEKIT` | `GL_HOMEKIT` | `/var/lib/cprxd/homekit.bin` | Persistent HAP pairing store (`.bin` or `.json`, `0600`) |
-| `--bt-cache <path>` | `CPRX_BT_CACHE` | `GL_BT_CACHE` | `/var/lib/cprxd/bt-last.txt` | Cached last-connected Bluetooth MAC (`0600`) |
-| `--oem-icon-dir <dir>` | `CPRX_OEM_ICON_DIR` | `GL_OEM_ICON_DIR` | `/usr/share/cprxd/assets` | Validated square `120`/`180`/`256` px OEM return icon PNGs |
-| `--oem-icon-label <label>` | `CPRX_OEM_ICON_LABEL` | `GL_OEM_ICON_LABEL` | `Car` | Label under OEM return icon |
-| `--decoder <path>` | `CPRX_DECODER` | `GL_DECODER` | *(unset)* | Optional fallback H.264 decoder binary if `--vpu-sock` is absent |
-| `-v`, `--verbose` | `CPRX_VERBOSE` | `GL_VERBOSE` | `false` (`0`) | Enable `INFO` stderr logs |
+| CLI Flag | `CPRX_*` Env | Default | Semantics |
+|---|---|---|---|
+| `--run-dir <dir>` | `CPRX_RUN_DIR` | `/run/cprxd` | Runtime socket directory (`0750`) |
+| `--control-sock <path>` | `CPRX_CONTROL_SOCK` | `<run-dir>/control.sock` | Control NDJSON Unix `SOCK_STREAM` (`0660`) |
+| `--hid-sock <path>` | `CPRX_HID_SOCK` | `<run-dir>/hid.sock` | HID ASCII Unix `SOCK_DGRAM` (`0660`) |
+| `--vpu-sock <path>` | `CPRX_VPU_SOCK` | `<run-dir>/vpu-stream.sock` | Host H.264 Annex-B video sink socket |
+| `--bt-coex-path <mode>` | `CPRX_BT_COEX_PATH` | `auto` | `auto` (probe `wl12xx`), `none` (`RadioPriority` IPC only), or explicit sysfs path |
+| `--width <px>` | `CPRX_WIDTH` | `800` | Advertised CarPlay & HID touch width (`320..=3840`) |
+| `--height <px>` | `CPRX_HEIGHT` | `480` | Advertised CarPlay & HID touch height (`240..=2160`) |
+| `--bose-split` / `--no-bose-split` | `CPRX_BOSE_SPLIT` | `false` (`0`) | 20 ms smooth L-nav / R-media-mono split during live spoken nav prompts |
+| `--iface <ifname>` | `CPRX_IFACE` | `wlan0` | AP network interface for mDNS & AirPlay |
+| `--hci <hci>` | `CPRX_HCI` | `hci0` | BlueZ HCI adapter |
+| `--ssid <ssid>` | `CPRX_SSID` | `CarPlay-AP` | Wi-Fi AP SSID sent over Bluetooth iAP2 (`0x5703`) |
+| *(env only — never argv!)* | `CPRX_PASS` | *(empty)* | Wi-Fi AP WPA2-PSK sent over iAP2 (`0x5703`); **never logged** |
+| `--name <alias>` | `CPRX_NAME` | `CarPlay` | Accessory & Bluetooth friendly name |
+| `--alsa-dev <dev>` | `CPRX_ALSA_DEV` | `hw:0,0` | Direct kernel Linux ALSA playback/capture PCM device |
+| `--rtsp-port <port>` | `CPRX_RTSP_PORT` | `7000` | AirPlay RTSP/1.0 TCP port |
+| `--mfi-bus <path>` | `CPRX_MFI_BUS` | `/dev/i2c-2` | Apple MFi 2.0C I2C device path (`0x10`) |
+| `--homekit <path>` | `CPRX_HOMEKIT` | `/var/lib/cprxd/homekit.bin` | Persistent HAP pairing store (`.bin` or `.json`, `0600`) |
+| `--bt-cache <path>` | `CPRX_BT_CACHE` | `/var/lib/cprxd/bt-last.txt` | Cached last-connected Bluetooth MAC (`0600`) |
+| `--oem-icon-dir <dir>` | `CPRX_OEM_ICON_DIR` | `/usr/share/cprxd/assets` | Validated square `120`/`180`/`256` px OEM return icon PNGs |
+| `--oem-icon-label <label>` | `CPRX_OEM_ICON_LABEL` | `Car` | Label under OEM return icon |
+| `-v`, `--verbose` | `CPRX_VERBOSE` | `false` (`0`) | Enable `INFO` stderr logs |
 
-### 7.2 Additional Tuning Variables (`CPRX_*` / `GL_*`)
+### 7.2 Additional Tuning Variables (`CPRX_*`)
 
 - **Input & Modes:** `CPRX_PRIMARY_INPUT` (`knob`|`touch`|`touchpad`, default `knob`), `CPRX_KNOB_MODE` (`full`|`apple_dial`, default `full`), `CPRX_AC_HOME_MODE` (`soft_home`|`consumer`|`menu`|`request_ui`|`knob`, default `soft_home`), `CPRX_SOFT_HOME_XY`, `CPRX_HID_MT` (`1`), `CPRX_MAX_FPS` (`60`), `CPRX_RIGHT_HAND_DRIVE` (`0`), `CPRX_OEM_RETURN_TAKE_SCREEN` (`0`).
 - **Touch Resampler & Socket QoS:** `CPRX_TOUCH_RESAMPLE` (`1`), `CPRX_TOUCH_RS_LATENCY_US` (`10000`), `CPRX_TOUCH_RS_MAX_PRED_US` (`8000`), `CPRX_TOUCH_RS_PHASE_US` (`0`), `CPRX_TOUCH_COALESCE` (`1`), `CPRX_EV_AC_VO` (`1`), `CPRX_EV_STOP_WAIT` (`1`), `CPRX_SCREEN_RCVBUF` (`0` = unlocked DRS), `CPRX_MIC_TX_SNDBUF` (`32768`).
 - **Wi-Fi / Bluetooth:** `CPRX_CHANNEL` (`6`), `CPRX_BSSID`, `CPRX_BT_MAC`, `CPRX_WIFI_IAP2` (`1`), `CPRX_IAP2_ROUTE_GUIDANCE` (`1`), `CPRX_IAP2_CALL_STATE` (`1`), `CPRX_BT_DISABLE_ON_IAP2` (`1`), `CPRX_BT_MANAGE_AGENT` (`0`), `CPRX_BT_MANAGE_DISCOVERABLE` (`0`).
-- **Fail-Closed Bench Opt-Ins:** `CPRX_BENCH_GPS` / `GREENLIGHT_BENCH_GPS` (exact `"1"` only) and `CPRX_BENCH_KEYS` / `GREENLIGHT_BENCH_KEYS` (exact `"1"` only).
+- **Fail-Closed Bench Opt-Ins:** `CPRX_BENCH_GPS` (exact `"1"` only) and `CPRX_BENCH_KEYS` (exact `"1"` only).
 
 ### 7.3 On-Disk Pairing Files (`homekit.bin` / `homekit.json` & `bt-last.txt`)
 
@@ -244,7 +240,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **backwar
 
 ### 8.1 Always-On `LIFE` Lines & Column-0 `BOOT_STAGE` Markers
 
-Even in quiet mode (`CPRX_VERBOSE=0`), `cprxd` emits monotonic `[<secs:5>.<ms:03>s LIFE  cprxd]` lifecycle transitions (`DAEMON_START`, `CONTROL_LISTENING`, `HID_LISTENING`, `SESSION_CONNECTED`, `SESSION_DISCONNECTED`, `BT_COEX`, `SCREEN_CADENCE`, `CARPLAY_OPEN_AUDIO`, `CARPLAY_CLOSE_AUDIO`, `CARPLAY_AUDIO_DUCK`, `CARPLAY_AUDIO_UNDUCK`, `CARPLAY_ALT_AUDIO_STATE`, `CARPLAY_AUDIO_NAV_SPLIT`, `SET_PAIRING_MODE`, `FORGET_DEVICE`, `CLEAR_PAIRINGS`, `DISCONNECT_SESSION`) and column-0 `BOOT_STAGE stage=<name> ts_us=<mono_us> [detail=<token>]` markers to `stderr`. Secrets (`CPRX_PASS`, `GL_PASS`, Ed25519 seeds) are **never** logged.
+Even in quiet mode (`CPRX_VERBOSE=0`), `cprxd` emits monotonic `[<secs:5>.<ms:03>s LIFE  cprxd]` lifecycle transitions (`DAEMON_START`, `CONTROL_LISTENING`, `HID_LISTENING`, `SESSION_CONNECTED`, `SESSION_DISCONNECTED`, `BT_COEX`, `SCREEN_CADENCE`, `CARPLAY_OPEN_AUDIO`, `CARPLAY_CLOSE_AUDIO`, `CARPLAY_AUDIO_DUCK`, `CARPLAY_AUDIO_UNDUCK`, `CARPLAY_ALT_AUDIO_STATE`, `CARPLAY_AUDIO_NAV_SPLIT`, `SET_PAIRING_MODE`, `PAIRING_MODE_SUPPRESS`, `FORGET_DEVICE`, `CLEAR_PAIRINGS`, `DISCONNECT_SESSION`) and column-0 `BOOT_STAGE stage=<name> ts_us=<mono_us> [detail=<token>]` markers to `stderr`. Secrets (`CPRX_PASS`, Ed25519 seeds) are **never** logged.
 
 ### 8.2 Bounded ~64 KiB In-Memory Ring Flight Recorder (`SIGUSR1` / `DumpDiag`)
 

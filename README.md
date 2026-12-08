@@ -65,10 +65,9 @@ cprxd [OPTIONS]
   --bt-coex-path <auto|none|p>   Wi-Fi/BT coex mode (default auto; 'none' delegates via RadioPriority)
   --width <px> / --height <px>   Display geometry (default 800x480)
   --bose-split / --no-bose-split Enable/disable 20 ms Bose L-nav / R-media split (default off)
-  --debug-udp                    Also bind opt-in loopback UDP :49876/:49877 for debug injectors
 ```
 
-Full CLI flags, `CPRX_*` environment variables (with backward-compatible `GL_*` aliases), NDJSON `v1` schemas, and golden conformance fixtures are specified in [docs/IPC_V1.md](docs/IPC_V1.md).
+Full CLI flags, `CPRX_*` environment variables, NDJSON `v1` schemas, and golden conformance fixtures are specified in [docs/IPC_V1.md](docs/IPC_V1.md).
 
 ## Specifications & Fixtures
 

@@ -83,12 +83,10 @@ fn default_format_for_path(path: &Path) -> StoreFormat {
 
 impl PairingStore {
     /// Loads bench override (`/tmp/cprxd-bench-keys.json`) ONLY when fail-closed opt-in
-    /// `CPRX_BENCH_KEYS=1` (or legacy `GREENLIGHT_BENCH_KEYS=1`) is set and the file exists;
-    /// otherwise loads or initializes `primary_path` (auto-detecting JSON `'{'` vs binary `0x53`).
+    /// `CPRX_BENCH_KEYS=1` is set and the file exists; otherwise loads or initializes
+    /// `primary_path` (auto-detecting JSON `'{'` vs binary `0x53`).
     pub fn load_with_bench_override(primary_path: &Path) -> Result<Self, HapError> {
-        if std::env::var("CPRX_BENCH_KEYS").ok().as_deref() == Some("1")
-            || std::env::var("GREENLIGHT_BENCH_KEYS").ok().as_deref() == Some("1")
-        {
+        if std::env::var("CPRX_BENCH_KEYS").ok().as_deref() == Some("1") {
             let bench = Path::new(DEFAULT_BENCH_KEYS_PATH);
             if bench.is_file() {
                 return Self::load_existing(bench);
@@ -180,7 +178,11 @@ impl PairingStore {
         }
 
         let mut controllers = Vec::new();
-        for c in disk.paired_controllers.into_iter().take(MAX_PAIRED_CONTROLLERS) {
+        for c in disk
+            .paired_controllers
+            .into_iter()
+            .take(MAX_PAIRED_CONTROLLERS)
+        {
             if c.id.is_empty() || c.id.len() > 128 {
                 continue;
             }
@@ -237,7 +239,9 @@ impl PairingStore {
         let count = usize::from(raw[101]);
         if count > 127 {
             seed_bytes.zeroize();
-            return Err(HapError::InvalidFormat("unsupported multi-byte controller count".into()));
+            return Err(HapError::InvalidFormat(
+                "unsupported multi-byte controller count".into(),
+            ));
         }
         let expected_len = 102 + 49 * count;
         if raw.len() != expected_len {
@@ -350,7 +354,8 @@ impl PairingStore {
 
     pub fn remove_controller(&mut self, id: &str) -> Result<bool, HapError> {
         let before = self.controllers.len();
-        self.controllers.retain(|(cid, _)| !cid.eq_ignore_ascii_case(id));
+        self.controllers
+            .retain(|(cid, _)| !cid.eq_ignore_ascii_case(id));
         if self.controllers.len() != before {
             self.save()?;
             return Ok(true);
@@ -475,8 +480,22 @@ impl PairingStore {
 pub fn format_uuid_bytes(b: &[u8; 16]) -> String {
     format!(
         "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7], b[8], b[9], b[10], b[11], b[12], b[13],
-        b[14], b[15]
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
     )
 }
 
@@ -566,9 +585,11 @@ mod tests {
         assert_eq!(reloaded.device_id(), id);
         assert_eq!(reloaded.public_key_bytes(), pk);
         // Case-insensitive lookup works for uppercase iOS UUIDs too!
-        assert!(reloaded
-            .find_controller("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")
-            .is_some());
+        assert!(
+            reloaded
+                .find_controller("AAAAAAAA-BBBB-CCCC-DDDD-EEEEEEEEEEEE")
+                .is_some()
+        );
 
         // Corrupt file is backed up rather than silently clobbered.
         fs::write(&path, b"not-json").unwrap();
@@ -597,7 +618,11 @@ mod tests {
             .unwrap();
 
         let raw = fs::read(&path).unwrap();
-        assert_eq!(raw.len(), 151, "1 controller homekit.bin MUST be exact 151 bytes");
+        assert_eq!(
+            raw.len(),
+            151,
+            "1 controller homekit.bin MUST be exact 151 bytes"
+        );
         assert_eq!(raw[0], 0x53);
         assert_eq!(&raw[1..17], &PKCS8_V2_DER_PREFIX);
         assert_eq!(&raw[49..52], &PKCS8_V2_DER_PUB_TAG);
@@ -610,17 +635,21 @@ mod tests {
         assert_eq!(reloaded.format(), StoreFormat::BinaryHomekitBin);
         assert_eq!(reloaded.device_id(), store.device_id());
         assert_eq!(reloaded.public_key_bytes(), store.public_key_bytes());
-        assert!(reloaded
-            .find_controller("11223344-5566-4777-8888-99AABBCCDDEE")
-            .is_some());
+        assert!(
+            reloaded
+                .find_controller("11223344-5566-4777-8888-99AABBCCDDEE")
+                .is_some()
+        );
 
         // External ClearAllPairings removing homekit.bin on disk clears in-memory controllers
         fs::remove_file(&path).unwrap();
         store.sync_from_disk();
         assert_eq!(store.paired_count(), 0);
-        assert!(store
-            .find_controller("11223344-5566-4777-8888-99aabbccddee")
-            .is_none());
+        assert!(
+            store
+                .find_controller("11223344-5566-4777-8888-99aabbccddee")
+                .is_none()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

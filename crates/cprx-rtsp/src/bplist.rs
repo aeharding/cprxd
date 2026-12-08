@@ -127,7 +127,11 @@ enum FlatObj<'a> {
     Dict(Vec<usize>, Vec<usize>),
 }
 
-fn flatten<'a>(val: &'a Plist, objs: &mut Vec<FlatObj<'a>>, depth: usize) -> Result<usize, PlistError> {
+fn flatten<'a>(
+    val: &'a Plist,
+    objs: &mut Vec<FlatObj<'a>>,
+    depth: usize,
+) -> Result<usize, PlistError> {
     if depth > MAX_PLIST_DEPTH {
         return Err(PlistError("maximum nesting depth exceeded".into()));
     }
@@ -403,7 +407,9 @@ fn decode_object(
             0x00 | 0x0F => Ok(Plist::Null),
             0x08 => Ok(Plist::Bool(false)),
             0x09 => Ok(Plist::Bool(true)),
-            _ => Err(PlistError(format!("unknown primitive marker 0x{marker:02x}"))),
+            _ => Err(PlistError(format!(
+                "unknown primitive marker 0x{marker:02x}"
+            ))),
         },
         0x01 => {
             if lo > 4 {
@@ -576,7 +582,9 @@ fn decode_object(
             }
             Ok(Plist::Dict(entries))
         }
-        _ => Err(PlistError(format!("unsupported bplist marker 0x{marker:02x}"))),
+        _ => Err(PlistError(format!(
+            "unsupported bplist marker 0x{marker:02x}"
+        ))),
     }
 }
 
@@ -612,9 +620,15 @@ pub fn decode(buf: &[u8]) -> Result<Plist, PlistError> {
 
     let mut offsets = Vec::with_capacity(num_objects);
     for i in 0..num_objects {
-        let o = read_be_usize(buf, offset_table_offset + i * offset_int_size, offset_int_size)?;
+        let o = read_be_usize(
+            buf,
+            offset_table_offset + i * offset_int_size,
+            offset_int_size,
+        )?;
         if o < 8 || o >= offset_table_offset {
-            return Err(PlistError("object offset points outside object region".into()));
+            return Err(PlistError(
+                "object offset points outside object region".into(),
+            ));
         }
         offsets.push(o);
     }
@@ -633,7 +647,7 @@ mod tests {
     #[test]
     fn bplist00_full_type_roundtrip() {
         let doc = Plist::dict(vec![
-            ("name", Plist::String("Greenlight 🚗".into())),
+            ("name", Plist::String("cprxd 🚗".into())),
             ("features", Plist::UInt(0x0000_C061_6817_8280)),
             ("neg", Plist::Int(-1)),
             ("vol", Plist::Real(0.25)),
@@ -651,7 +665,10 @@ mod tests {
         let bytes = encode(&doc).unwrap();
         assert!(bytes.starts_with(b"bplist00"));
         let decoded = decode(&bytes).unwrap();
-        assert_eq!(decoded.get("name").and_then(Plist::as_str), Some("Greenlight 🚗"));
+        assert_eq!(
+            decoded.get("name").and_then(Plist::as_str),
+            Some("cprxd 🚗")
+        );
         assert_eq!(
             decoded.get("features").and_then(Plist::as_u64),
             Some(0x0000_C061_6817_8280)
@@ -659,7 +676,10 @@ mod tests {
         assert_eq!(decoded.get("neg").and_then(Plist::as_i64), Some(-1));
         assert_eq!(decoded.get("vol").and_then(Plist::as_f64), Some(0.25));
         assert_eq!(decoded.get("night").and_then(Plist::as_bool), Some(true));
-        assert_eq!(decoded.get("pk").and_then(Plist::as_data), Some(&[0xAB; 32][..]));
+        assert_eq!(
+            decoded.get("pk").and_then(Plist::as_data),
+            Some(&[0xAB; 32][..])
+        );
     }
 
     #[test]
