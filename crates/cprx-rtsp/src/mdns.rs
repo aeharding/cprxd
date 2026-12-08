@@ -573,14 +573,16 @@ fn bind_mdns_v6(if_index: u32) -> io::Result<UdpSocket> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn spawn_mdns_responder<FAnn, FPeer>(
+pub fn spawn_mdns_responder<FAnn, FPeer, FIdle>(
     mut cfg: MdnsServiceConfig,
     stop: Arc<AtomicBool>,
+    is_idle: FIdle,
     on_announced: FAnn,
     on_ctrl_peer: FPeer,
 ) where
     FAnn: Fn(&IfaceNetInfo) + Send + 'static,
     FPeer: Fn(CarPlayCtrlPeer) + Send + 'static,
+    FIdle: Fn() -> bool + Send + 'static,
 {
     thread::Builder::new()
         .name("cprx-mdns".into())
@@ -644,6 +646,7 @@ pub fn spawn_mdns_responder<FAnn, FPeer>(
             let mut burst_stage = 1u8;
             let mut last_reannounce = Instant::now();
             let mut last_addr_refresh = Instant::now();
+            let mut last_ctrl_query = Instant::now();
             let mut buf = [0u8; 2048];
 
             while !stop.load(Ordering::Relaxed) {
@@ -702,6 +705,19 @@ pub fn spawn_mdns_responder<FAnn, FPeer>(
                             sock_v4 = bind_mdns_v4(info.if_index, v4).ok();
                         }
                         send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, false);
+                    }
+                }
+
+                // Periodically browse for `_carplay-ctrl._tcp.local.` every 1.5 s while idle
+                if last_ctrl_query.elapsed() >= Duration::from_millis(1500) {
+                    last_ctrl_query = Instant::now();
+                    if is_idle() {
+                        if let Some(ref s) = sock_v6 {
+                            let _ = s.send_to(&query_pkt, mcast_v6);
+                        }
+                        if let Some(ref s) = sock_v4 {
+                            let _ = s.send_to(&query_pkt, mcast_v4);
+                        }
                     }
                 }
 

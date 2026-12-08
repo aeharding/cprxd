@@ -515,11 +515,12 @@ After `POST /pair-verify` M4 completes, **Control RTSP TCP**, **Reverse Event TC
 | Channel | HKDF Salt | Server Read Key Info (iOS → Acc) | Server Write Key Info (Acc → iOS) |
 |---|---|---|---|
 | **RTSP Control TCP** | `"Control-Salt"` | `"Control-Write-Encryption-Key"` | `"Control-Read-Encryption-Key"` |
-| **Reverse Events TCP** | `"Events-Salt"` | `"Events-Write-Encryption-Key"` | `"Events-Read-Encryption-Key"` |
+| **Reverse Events TCP** | `"Events-Salt"` | `"Events-Read-Encryption-Key"` | `"Events-Write-Encryption-Key"` |
 | **Data Stream (Screen / RTP Audio)** | `"DataStream-Salt<streamConnectionID>"` *(ASCII decimal u64)* | `"DataStream-Output-Encryption-Key"` | `"DataStream-Input-Encryption-Key"` |
 
-> **Directionality Trap (READ CAREFULLY!):** Apple names the HKDF info strings from the **Controller (iPhone)** perspective! Therefore:
-> - On **Control** and **Events**, the **Receiver (Accessory / Server)** decrypts incoming packets from iPhone using `*-Write-Encryption-Key` and encrypts outgoing packets to iPhone using `*-Read-Encryption-Key`.
+> **Directionality Trap (READ CAREFULLY!):**
+> - On **Control** (iPhone = HTTP client, Accessory = HTTP server), Apple names keys from the HTTP client (iPhone) perspective: the Receiver decrypts iPhone → Acc with `Control-Write-Encryption-Key` and encrypts Acc → iPhone with `Control-Read-Encryption-Key`.
+> - On **Reverse Events** (Accessory = HTTP client, iPhone = HTTP server!), Apple again names keys from the HTTP client (**Accessory**) perspective: the Receiver encrypts Acc → iPhone `POST /command` with **`Events-Write-Encryption-Key`** and decrypts iPhone → Acc `200 OK` with **`Events-Read-Encryption-Key`**!
 > - On **DataStream** (`Screen` & `RTP Audio`), the Receiver decrypts incoming media from iPhone (`iPhone -> Accessory`) using `DataStream-Output-Encryption-Key` and encrypts outgoing mic audio (`Accessory -> iPhone`) using `DataStream-Input-Encryption-Key`.
 
 **HAP Encrypted TCP Record Framing (RTSP Control & Reverse Events):**

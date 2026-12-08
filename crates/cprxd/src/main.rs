@@ -395,9 +395,11 @@ fn main() -> ExitCode {
             pi_uuid,
             pk_hex,
         };
+        let sess_for_mdns = session_ctl.clone();
         cprx_rtsp::mdns::spawn_mdns_responder(
             mdns_cfg,
             Arc::clone(&stop),
+            move || !sess_for_mdns.is_active(),
             |info| {
                 log::emit_boot_stage("mdns_announced", Some("_airplay._tcp"));
                 cprx_life!(

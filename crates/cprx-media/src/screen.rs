@@ -381,15 +381,17 @@ fn read_exact_stoppable(stream: &mut TcpStream, buf: &mut [u8], stop: &AtomicBoo
 }
 
 /// Binds the Screen H.264 TCP listener and spawns the zero-alloc NEON decrypt -> VPU worker.
-pub fn spawn_screen_receiver<FAttach, FKf, FErr>(
+pub fn spawn_screen_receiver<FAttach, FIdr, FKf, FErr>(
     cfg: ScreenStreamConfig,
     pll: Arc<VideoFramePll>,
     on_vpu_attached: FAttach,
+    on_first_idr: FIdr,
     on_need_keyframe: FKf,
     on_error: FErr,
 ) -> io::Result<(u16, ScreenStreamHandle)>
 where
     FAttach: Fn(&str) + Send + 'static,
+    FIdr: Fn(usize) + Send + 'static,
     FKf: Fn() + Send + 'static,
     FErr: Fn(String) + Send + 'static,
 {
@@ -440,6 +442,7 @@ where
             let mut vpu_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
             let mut avcc_cfg: Option<AvccConfig> = None;
             let mut frame_counter: u64 = 0;
+            let mut first_idr_seen = false;
 
             let mut vpu_sink = match VpuSink::open(&cfg.vpu_stream_sock, &cfg.fallback_decoder) {
                 Ok(s) => {
@@ -517,14 +520,12 @@ where
                         pll.observe_frame(mono_us());
 
                         let want_sps = force_sps_pps.swap(false, Ordering::Relaxed);
-                        if encode_avcc_to_vpu_frame(
+                        if let Some(is_idr) = encode_avcc_to_vpu_frame(
                             payload,
                             avcc_cfg.as_ref(),
                             want_sps,
                             &mut vpu_buf,
-                        )
-                        .is_some()
-                        {
+                        ) {
                             if vpu_sink.is_none()
                                 && let Ok(s) =
                                     VpuSink::open(&cfg.vpu_stream_sock, &cfg.fallback_decoder)
@@ -532,13 +533,16 @@ where
                                 on_vpu_attached("reconnect");
                                 vpu_sink = Some(s);
                             }
-                            if let Some(ref mut sink) = vpu_sink
-                                && let Err(e) = sink.write_frame(&vpu_buf)
-                            {
-                                on_error(format!("VPU write failed ({e}); reconnecting"));
-                                vpu_sink = None;
-                                force_sps_pps.store(true, Ordering::Relaxed);
-                                on_need_keyframe();
+                            if let Some(ref mut sink) = vpu_sink {
+                                if let Err(e) = sink.write_frame(&vpu_buf) {
+                                    on_error(format!("VPU write failed ({e}); reconnecting"));
+                                    vpu_sink = None;
+                                    force_sps_pps.store(true, Ordering::Relaxed);
+                                    on_need_keyframe();
+                                } else if is_idr && !first_idr_seen {
+                                    first_idr_seen = true;
+                                    on_first_idr(vpu_buf.len() - 4);
+                                }
                             }
                             frames_decoded.fetch_add(1, Ordering::Relaxed);
                         }

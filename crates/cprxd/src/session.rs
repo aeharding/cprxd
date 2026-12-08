@@ -524,6 +524,10 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                 log::emit_boot_stage("vpu_client_attach", Some(mode));
                 cprx_life!("VPU_ATTACHED", "mode={mode}");
             },
+            |idr_bytes| {
+                log::emit_boot_stage("first_idr", Some("screen"));
+                cprx_life!("SCREEN_FIRST_IDR", "bytes={idr_bytes}");
+            },
             move || {
                 state_kf.request_keyframe();
             },

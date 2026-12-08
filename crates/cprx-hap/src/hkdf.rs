@@ -38,17 +38,22 @@ pub fn derive_control_keys(shared_secret: &[u8; 32]) -> ChannelKeys {
 }
 
 /// Derives Reverse Event TCP keys from Pair-Verify `shared_secret`.
+///
+/// On the Reverse Event TCP channel the iPhone is the HTTP server and the accessory is the HTTP
+/// client, so Apple names `Events-*` from the accessory's perspective:
+/// - `server_write_key` (Accessory → iPhone `POST /command`): `"Events-Write-Encryption-Key"`
+/// - `server_read_key`  (iPhone → Accessory `200 OK`):        `"Events-Read-Encryption-Key"`
 pub fn derive_event_keys(shared_secret: &[u8; 32]) -> ChannelKeys {
     ChannelKeys {
         server_read_key: hkdf_sha512_32(
             shared_secret,
             b"Events-Salt",
-            b"Events-Write-Encryption-Key",
+            b"Events-Read-Encryption-Key",
         ),
         server_write_key: hkdf_sha512_32(
             shared_secret,
             b"Events-Salt",
-            b"Events-Read-Encryption-Key",
+            b"Events-Write-Encryption-Key",
         ),
     }
 }
