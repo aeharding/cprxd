@@ -10,3 +10,7 @@ cprx-hid.workspace = true
 cprx-iap2.workspace = true
 cprx-mfi.workspace = true
 libc.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
+x25519-dalek.workspace = true

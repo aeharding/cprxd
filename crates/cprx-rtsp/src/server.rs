@@ -628,15 +628,15 @@ fn handle_rtsp_connection(
                 }
             }
             ("RECORD", _) => {
-                let resp = RtspResponse::ok(&cseq, None, Vec::new());
-                if conn.write_all_rtsp(&resp.encode()).is_err() {
-                    break;
-                }
                 if !session_live {
                     session_live = true;
                     let tx = event_tx.clone().unwrap_or_default();
                     cb.on_session_live(device_name.clone(), tx);
                     cb.on_modes_changed(&modes);
+                }
+                let resp = RtspResponse::ok(&cseq, None, Vec::new());
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
                 }
             }
             ("FLUSH", _) => {

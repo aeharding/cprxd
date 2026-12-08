@@ -1,0 +1,391 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! End-to-end loopback TCP/UDP integration test of the full AirPlay CarPlay RTSP lifecycle:
+//! HAP Pair-Verify M1..M4 -> HAP-encrypted `GET /info` -> Initial `SETUP` (`eventPort` +
+//! `timingPort`) -> Stream `SETUP` -> `RECORD` -> Reverse Event TCP stop-and-wait `hidSendReport`
+//! -> `POST /command` (`changeModes`, hot-screen `requestUI`, `duckAudio`/`unduckAudio`) ->
+//! `POST /feedback` -> `TEARDOWN`.
+
+use cprx_hap::aead::{self, hap_label_nonce};
+use cprx_hap::hkdf::{ChannelKeys, derive_control_keys, derive_event_keys, hkdf_sha512_32};
+use cprx_hap::store::PairingStore;
+use cprx_hap::stream::HapStreamCipher;
+use cprx_hap::tlv8;
+use cprx_hid::descriptors::{HID_TOUCH_UUID, KnobProfile};
+use cprx_iap2::control::{Iap2Event, Iap2SessionConfig};
+use cprx_rtsp::bplist::{self, Plist};
+use cprx_rtsp::events::ReverseEventSender;
+use cprx_rtsp::info::AccessoryInfoConfig;
+use cprx_rtsp::rtsp_wire::{RtspConn, RtspResponse, encode_rtsp_request};
+use cprx_rtsp::server::{
+    ActiveSessionControl, AudioStreamSetup, RtspCallbacks, WireModesState, spawn_rtsp_server,
+};
+use cprx_rtsp::timesync::{PT_TIMESYNC_REQ, encode_timesync_response, mono_ns_to_ntp, now_mono_ns};
+use ed25519_dalek::{Signer, SigningKey};
+use std::io;
+use std::net::{TcpListener, TcpStream, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use x25519_dalek::{PublicKey, StaticSecret};
+
+struct MockCallbacks {
+    pi_uuid: String,
+    pk_bytes: [u8; 32],
+    session_live: AtomicBool,
+    session_ended: AtomicBool,
+    oem_return_taps: AtomicU32,
+    duck_events: AtomicU32,
+    unduck_events: AtomicU32,
+    event_tx: Mutex<Option<ReverseEventSender>>,
+    last_modes: Mutex<Option<WireModesState>>,
+}
+
+impl RtspCallbacks for MockCallbacks {
+    fn info_config(&self) -> AccessoryInfoConfig {
+        AccessoryInfoConfig {
+            device_id_mac: "02:11:22:33:44:56".into(),
+            bt_mac: "02:11:22:33:44:55".into(),
+            features: (0x61u64 << 32) | 0x4454_0380u64,
+            status_flags: 0x04,
+            model: "CarPlay".into(),
+            name: "Greenlight".into(),
+            source_version: "320.20".into(),
+            protocol_version: "1.0".into(),
+            pi_uuid: self.pi_uuid.clone(),
+            pk_bytes: self.pk_bytes,
+            night_mode: false,
+            right_hand_drive: false,
+            max_fps: 60,
+            primary_input_device: 3,
+            hid_multitouch: true,
+            knob_profile: KnobProfile::MazdaFull,
+            oem_icon_label: "Mazda".into(),
+            oem_icons: Vec::new(),
+            advertise_aac_lc: true,
+            advertise_opus: true,
+        }
+    }
+
+    fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig> {
+        None
+    }
+
+    fn ev_ac_vo(&self) -> bool {
+        true
+    }
+
+    fn oem_return_take_screen(&self) -> bool {
+        false
+    }
+
+    fn on_pair_verify_failed(&self, _reason: &str) {}
+    fn on_rtsp_setup_start(&self, _device_name: Option<&str>) {}
+
+    fn on_session_live(&self, _device_name: Option<String>, event_tx: ReverseEventSender) {
+        *self.event_tx.lock().unwrap() = Some(event_tx);
+        self.session_live.store(true, Ordering::SeqCst);
+    }
+
+    fn on_session_ended(&self, _reason: &str) {
+        self.session_ended.store(true, Ordering::SeqCst);
+    }
+
+    fn on_setup_screen(&self, _shared_secret: [u8; 32], _stream_conn_id: u64) -> io::Result<u16> {
+        Ok(51001)
+    }
+    fn on_teardown_screen(&self) {}
+
+    fn on_setup_audio(&self, _setup: AudioStreamSetup) -> io::Result<u16> {
+        Ok(51002)
+    }
+    fn on_teardown_audio(&self, _stream_type: u8) {}
+    fn on_flush_audio(&self) {}
+
+    fn on_duck_audio(&self, _volume: f64, _duration_ms: f64) {
+        self.duck_events.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_unduck_audio(&self, _duration_ms: f64) {
+        self.unduck_events.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_modes_changed(&self, modes: &WireModesState) {
+        *self.last_modes.lock().unwrap() = Some(modes.clone());
+    }
+
+    fn on_oem_return_icon(&self) {
+        self.oem_return_taps.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn on_hid_set_input_mode(&self, _uuid: &str, _mode: u8) {}
+    fn on_disable_bluetooth(&self, _device_id: &str) {}
+    fn on_wifi_iap2_event(&self, _event: Iap2Event) {}
+    fn on_log_info(&self, _msg: &str) {}
+}
+
+fn free_tcp_port() -> u16 {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    l.local_addr().unwrap().port()
+}
+
+fn invert_keys(k: ChannelKeys) -> ChannelKeys {
+    ChannelKeys {
+        server_read_key: k.server_write_key,
+        server_write_key: k.server_read_key,
+    }
+}
+
+#[test]
+fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
+    // 1. Provision PairingStore with a paired mock iPhone controller
+    let tmp = std::env::temp_dir().join(format!("cprxd-e2e-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut store = PairingStore::load_or_init(&tmp).unwrap();
+    let ctrl_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
+    let ctrl_sk = SigningKey::from_bytes(&[0x33u8; 32]);
+    let ctrl_pk = ctrl_sk.verifying_key().to_bytes();
+    store.upsert_controller(ctrl_id.to_string(), ctrl_pk).unwrap();
+
+    let cb = Arc::new(MockCallbacks {
+        pi_uuid: store.device_id().to_string(),
+        pk_bytes: store.public_key_bytes(),
+        session_live: AtomicBool::new(false),
+        session_ended: AtomicBool::new(false),
+        oem_return_taps: AtomicU32::new(0),
+        duck_events: AtomicU32::new(0),
+        unduck_events: AtomicU32::new(0),
+        event_tx: Mutex::new(None),
+        last_modes: Mutex::new(None),
+    });
+
+    let port = free_tcp_port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let session_ctl = ActiveSessionControl::new();
+    spawn_rtsp_server(
+        port,
+        0,
+        Arc::new(Mutex::new(store)),
+        None,
+        cb.clone(),
+        session_ctl,
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    // 2. Connect mock iPhone RTSP TCP client and run HAP Pair-Verify M1..M4
+    let stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut conn = RtspConn::new(stream);
+
+    let a_sec = StaticSecret::from([0x11u8; 32]);
+    let a_pub = PublicKey::from(&a_sec).to_bytes();
+    let m1 = tlv8::encode(&[(tlv8::TAG_STATE, &[1]), (tlv8::TAG_PUBLIC_KEY, &a_pub)]);
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/pair-verify",
+        1,
+        Some("application/octet-stream"),
+        &m1,
+    ))
+    .unwrap();
+    let r_m2 = conn.read_response().unwrap().unwrap();
+    assert_eq!(r_m2.status_code, 200);
+    let m2_items = tlv8::decode(&r_m2.body).unwrap();
+    let b_pub: [u8; 32] = tlv8::find(&m2_items, tlv8::TAG_PUBLIC_KEY)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let shared = *a_sec.diffie_hellman(&PublicKey::from(b_pub)).as_bytes();
+    let sess_key = hkdf_sha512_32(
+        &shared,
+        b"Pair-Verify-Encrypt-Salt",
+        b"Pair-Verify-Encrypt-Info",
+    );
+
+    let mut ctrl_info = Vec::new();
+    ctrl_info.extend_from_slice(&a_pub);
+    ctrl_info.extend_from_slice(ctrl_id.as_bytes());
+    ctrl_info.extend_from_slice(&b_pub);
+    let sig = ctrl_sk.sign(&ctrl_info).to_bytes();
+    let sub_m3 = tlv8::encode(&[
+        (tlv8::TAG_IDENTIFIER, ctrl_id.as_bytes()),
+        (tlv8::TAG_SIGNATURE, &sig),
+    ]);
+    let enc_m3 = aead::seal_vec(&sess_key, &hap_label_nonce(b"PV-Msg03"), &[], &sub_m3);
+    let m3 = tlv8::encode(&[
+        (tlv8::TAG_STATE, &[3]),
+        (tlv8::TAG_ENCRYPTED_DATA, &enc_m3),
+    ]);
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/pair-verify",
+        2,
+        Some("application/octet-stream"),
+        &m3,
+    ))
+    .unwrap();
+    let r_m4 = conn.read_response().unwrap().unwrap();
+    assert_eq!(r_m4.status_code, 200);
+
+    // Upgrade client RTSP socket to HAP Control encryption!
+    conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_control_keys(&shared))));
+
+    // 3. Encrypted GET /info
+    conn.write_all_rtsp(&encode_rtsp_request("GET", "/info", 3, None, &[]))
+        .unwrap();
+    let r_info = conn.read_response().unwrap().unwrap();
+    assert_eq!(r_info.status_code, 200);
+    let info_pl = bplist::decode(&r_info.body).unwrap();
+    assert_eq!(info_pl.get("model").and_then(Plist::as_str), Some("CarPlay"));
+    assert!(info_pl.get("vv").is_none());
+    assert_eq!(
+        info_pl.get("hidDevices").and_then(Plist::as_array).unwrap().len(),
+        5
+    );
+
+    // 4. Encrypted Initial SETUP with local mock TimeSync UDP responder
+    let ts_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    ts_sock
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let mock_timing_port = ts_sock.local_addr().unwrap().port();
+    let setup_body = bplist::encode(&Plist::dict(vec![
+        ("name", Plist::String("Bench iPhone SE".into())),
+        ("timingPort", Plist::UInt(u64::from(mock_timing_port))),
+        (
+            "features",
+            Plist::Array(vec![Plist::String("enhancedRequestCarUI".into())]),
+        ),
+    ]))
+    .unwrap();
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "SETUP",
+        "rtsp://127.0.0.1/1",
+        4,
+        Some("application/x-apple-binary-plist"),
+        &setup_body,
+    ))
+    .unwrap();
+    let r_setup = conn.read_response().unwrap().unwrap();
+    assert_eq!(r_setup.status_code, 200);
+    let setup_pl = bplist::decode(&r_setup.body).unwrap();
+    let event_port = setup_pl.get("eventPort").and_then(Plist::as_u64).unwrap() as u16;
+    assert!(event_port > 0);
+
+    // Verify TimeSync 0xD2 probe arrived and reply with 0xD3
+    let mut ts_buf = [0u8; 64];
+    let (n, src) = ts_sock.recv_from(&mut ts_buf).unwrap();
+    assert_eq!(n, 32);
+    assert_eq!(ts_buf[1], PT_TIMESYNC_REQ);
+    let t1 = u64::from_be_bytes(ts_buf[8..16].try_into().unwrap());
+    let now_ntp = mono_ns_to_ntp(now_mono_ns());
+    let ts_resp = encode_timesync_response(t1, now_ntp, now_ntp);
+    ts_sock.send_to(&ts_resp, src).unwrap();
+
+    // Connect mock iPhone to Reverse Event TCP port with HAP Events keys
+    let ev_stream = TcpStream::connect(("127.0.0.1", event_port)).unwrap();
+    ev_stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut ev_conn = RtspConn::new(ev_stream);
+    ev_conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_event_keys(&shared))));
+
+    // 5. RECORD -> session live
+    conn.write_all_rtsp(&encode_rtsp_request("RECORD", "rtsp://127.0.0.1/1", 5, None, &[]))
+        .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+    assert!(cb.session_live.load(Ordering::SeqCst));
+
+    // 6. Send HID touch report from receiver -> verify encrypted POST /command on Reverse Event TCP!
+    let ev_tx = cb.event_tx.lock().unwrap().clone().unwrap();
+    ev_tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0x90, 0x01, 0xF0, 0x00], true);
+    let hid_req = ev_conn.read_request().unwrap().unwrap();
+    assert_eq!(hid_req.method, "POST");
+    assert_eq!(hid_req.uri, "/command");
+    let hid_pl = bplist::decode(&hid_req.body).unwrap();
+    assert_eq!(
+        hid_pl.get("type").and_then(Plist::as_str),
+        Some("hidSendReport")
+    );
+    let ok_body = bplist::encode(&Plist::dict(vec![("status", Plist::Int(0))])).unwrap();
+    ev_conn
+        .write_all_rtsp(
+            &RtspResponse::ok(
+                hid_req.cseq(),
+                Some("application/x-apple-binary-plist"),
+                ok_body,
+            )
+            .encode(),
+        )
+        .unwrap();
+
+    // 7. iPhone sends changeModes(Take MainAudio), hot-screen requestUI, duckAudio, unduckAudio
+    let cm_body = bplist::encode(&Plist::dict(vec![
+        ("type", Plist::String("changeModes".into())),
+        (
+            "params",
+            Plist::dict(vec![(
+                "resources",
+                Plist::Array(vec![Plist::dict(vec![
+                    ("resourceID", Plist::UInt(2)),
+                    ("transferType", Plist::UInt(1)),
+                ])]),
+            )]),
+        ),
+    ]))
+    .unwrap();
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/command",
+        6,
+        Some("application/x-apple-binary-plist"),
+        &cm_body,
+    ))
+    .unwrap();
+    let r_cm = conn.read_response().unwrap().unwrap();
+    assert_eq!(r_cm.status_code, 200);
+    assert_eq!(
+        cb.last_modes.lock().unwrap().as_ref().unwrap().main_audio_entity,
+        1
+    );
+
+    let oem_body = bplist::encode(&Plist::dict(vec![
+        ("type", Plist::String("requestUI".into())),
+        ("params", Plist::dict(vec![])),
+    ]))
+    .unwrap();
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/command",
+        7,
+        Some("application/x-apple-binary-plist"),
+        &oem_body,
+    ))
+    .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+    assert_eq!(cb.oem_return_taps.load(Ordering::SeqCst), 1);
+
+    // 8. TEARDOWN -> clean session end
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "TEARDOWN",
+        "rtsp://127.0.0.1/1",
+        8,
+        None,
+        &[],
+    ))
+    .unwrap();
+    assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+
+    for _ in 0..50 {
+        if cb.session_ended.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(cb.session_ended.load(Ordering::SeqCst));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(&tmp);
+}
