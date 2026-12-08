@@ -931,3 +931,275 @@ fn ios_18_26_wire_fixture_txt_airplay_pause_flushbuffered_volume_and_duck_db_e2e
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_file(&tmp);
 }
+
+struct SuppressibleCallbacks {
+    inner: Arc<MockCallbacks>,
+    suppress: Arc<AtomicBool>,
+    accepted: AtomicU32,
+    suppressed: AtomicU32,
+}
+
+impl RtspCallbacks for SuppressibleCallbacks {
+    fn info_config(&self) -> AccessoryInfoConfig {
+        self.inner.info_config()
+    }
+    fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig> {
+        self.inner.wifi_iap2_config()
+    }
+    fn ev_ac_vo(&self) -> bool {
+        self.inner.ev_ac_vo()
+    }
+    fn oem_return_take_screen(&self) -> bool {
+        self.inner.oem_return_take_screen()
+    }
+    fn should_suppress_incoming_session(&self) -> bool {
+        self.suppress.load(Ordering::SeqCst)
+    }
+    fn on_rtsp_suppressed(&self, _peer: &str) {
+        self.suppressed.fetch_add(1, Ordering::SeqCst);
+    }
+    fn on_rtsp_accepted(&self, _peer: &str) {
+        self.accepted.fetch_add(1, Ordering::SeqCst);
+    }
+    fn on_pair_verify_failed(&self, reason: &str) {
+        self.inner.on_pair_verify_failed(reason);
+    }
+    fn on_rtsp_setup_start(&self, device_name: Option<&str>) {
+        self.inner.on_rtsp_setup_start(device_name);
+    }
+    fn on_session_live(&self, device_name: Option<String>, event_tx: ReverseEventSender) {
+        self.inner.on_session_live(device_name, event_tx);
+    }
+    fn on_session_ended(&self, reason: &str) {
+        self.inner.on_session_ended(reason);
+    }
+    fn on_setup_screen(&self, shared_secret: [u8; 32], stream_conn_id: u64) -> io::Result<u16> {
+        self.inner.on_setup_screen(shared_secret, stream_conn_id)
+    }
+    fn on_teardown_screen(&self) {
+        self.inner.on_teardown_screen();
+    }
+    fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16> {
+        self.inner.on_setup_audio(setup)
+    }
+    fn on_teardown_audio(&self, stream_type: u8) {
+        self.inner.on_teardown_audio(stream_type);
+    }
+    fn on_flush_audio(&self) {
+        self.inner.on_flush_audio();
+    }
+    fn on_duck_audio(&self, volume_db: f64, duration_ms: f64) {
+        self.inner.on_duck_audio(volume_db, duration_ms);
+    }
+    fn on_unduck_audio(&self, volume_db: f64, duration_ms: f64) {
+        self.inner.on_unduck_audio(volume_db, duration_ms);
+    }
+    fn on_modes_changed(&self, modes: &WireModesState) {
+        self.inner.on_modes_changed(modes);
+    }
+    fn on_oem_return_icon(&self, modes: &WireModesState) {
+        self.inner.on_oem_return_icon(modes);
+    }
+    fn on_hid_set_input_mode(&self, uuid: &str, mode: u8) {
+        self.inner.on_hid_set_input_mode(uuid, mode);
+    }
+    fn on_disable_bluetooth(&self, device_id: &str) {
+        self.inner.on_disable_bluetooth(device_id);
+    }
+    fn on_wifi_iap2_event(&self, event: Iap2Event) {
+        self.inner.on_wifi_iap2_event(event);
+    }
+    fn on_log_info(&self, msg: &str) {
+        self.inner.on_log_info(msg);
+    }
+}
+
+fn pair_verify_and_record(port: u16, ctrl_id: &str, ctrl_sk: &SigningKey, seed: u8) -> io::Result<RtspConn> {
+    let stream = TcpStream::connect(("127.0.0.1", port))?;
+    stream.set_read_timeout(Some(Duration::from_secs(2)))?;
+    let mut conn = RtspConn::new(stream);
+
+    let a_sec = StaticSecret::from([seed; 32]);
+    let a_pub = PublicKey::from(&a_sec).to_bytes();
+    let m1 = tlv8::encode(&[(tlv8::TAG_STATE, &[1]), (tlv8::TAG_PUBLIC_KEY, &a_pub)]);
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/pair-verify",
+        1,
+        Some("application/octet-stream"),
+        &m1,
+    ))
+    .map_err(|e| io::Error::other(format!("{e}")))?;
+    let r_m2 = conn
+        .read_response()
+        .map_err(|e| io::Error::other(format!("{e}")))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "closed during M2"))?;
+    if r_m2.status_code != 200 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("unexpected M2 status {}", r_m2.status_code),
+        ));
+    }
+    let m2_items = tlv8::decode(&r_m2.body).map_err(|e| io::Error::other(format!("{e}")))?;
+    let b_pub: [u8; 32] = tlv8::find(&m2_items, tlv8::TAG_PUBLIC_KEY)
+        .unwrap()
+        .try_into()
+        .unwrap();
+    let shared = *a_sec.diffie_hellman(&PublicKey::from(b_pub)).as_bytes();
+    let sess_key = hkdf_sha512_32(
+        &shared,
+        b"Pair-Verify-Encrypt-Salt",
+        b"Pair-Verify-Encrypt-Info",
+    );
+    let mut ctrl_info = Vec::new();
+    ctrl_info.extend_from_slice(&a_pub);
+    ctrl_info.extend_from_slice(ctrl_id.as_bytes());
+    ctrl_info.extend_from_slice(&b_pub);
+    let sig = ctrl_sk.sign(&ctrl_info).to_bytes();
+    let sub_m3 = tlv8::encode(&[
+        (tlv8::TAG_IDENTIFIER, ctrl_id.as_bytes()),
+        (tlv8::TAG_SIGNATURE, &sig),
+    ]);
+    let enc_m3 = aead::seal_vec(&sess_key, &hap_label_nonce(b"PV-Msg03"), &[], &sub_m3);
+    let m3 = tlv8::encode(&[
+        (tlv8::TAG_STATE, &[3]),
+        (tlv8::TAG_ENCRYPTED_DATA, &enc_m3),
+    ]);
+    conn.write_all_rtsp(&encode_rtsp_request(
+        "POST",
+        "/pair-verify",
+        2,
+        Some("application/octet-stream"),
+        &m3,
+    ))
+    .map_err(|e| io::Error::other(format!("{e}")))?;
+    let r_m4 = conn
+        .read_response()
+        .map_err(|e| io::Error::other(format!("{e}")))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "closed during M4"))?;
+    if r_m4.status_code != 200 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("unexpected M4 status {}", r_m4.status_code),
+        ));
+    }
+    conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_control_keys(&shared))));
+    conn.write_all_rtsp(&encode_rtsp_request("RECORD", "rtsp://127.0.0.1/1", 3, None, &[]))
+        .map_err(|e| io::Error::other(format!("{e}")))?;
+    let r_rec = conn
+        .read_response()
+        .map_err(|e| io::Error::other(format!("{e}")))?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "closed during RECORD"))?;
+    if r_rec.status_code != 200 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            format!("unexpected RECORD status {}", r_rec.status_code),
+        ));
+    }
+    Ok(conn)
+}
+
+#[test]
+fn pairing_mode_disconnects_active_session_and_refuses_tcp_reconnect_until_cleared() {
+    let tmp = std::env::temp_dir().join(format!("cprxd-e2e-pairhold-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut store = PairingStore::load_or_init(&tmp).unwrap();
+    let ctrl_id = "22222222-3333-4444-8555-666666666666";
+    let ctrl_sk = SigningKey::from_bytes(&[0x66u8; 32]);
+    store
+        .upsert_controller(ctrl_id.to_string(), ctrl_sk.verifying_key().to_bytes())
+        .unwrap();
+
+    let inner = Arc::new(MockCallbacks {
+        pi_uuid: store.device_id().to_string(),
+        pk_bytes: store.public_key_bytes(),
+        session_live: AtomicBool::new(false),
+        session_ended: AtomicBool::new(false),
+        screen_teardowns: AtomicU32::new(0),
+        audio_teardowns: AtomicU32::new(0),
+        oem_return_taps: AtomicU32::new(0),
+        duck_events: AtomicU32::new(0),
+        unduck_events: AtomicU32::new(0),
+        flush_events: AtomicU32::new(0),
+        last_duck_db: Mutex::new(None),
+        last_unduck_db: Mutex::new(None),
+        last_oem_modes: Mutex::new(None),
+        event_tx: Mutex::new(None),
+        last_modes: Mutex::new(None),
+    });
+    let suppress = Arc::new(AtomicBool::new(false));
+    let cb = Arc::new(SuppressibleCallbacks {
+        inner: Arc::clone(&inner),
+        suppress: Arc::clone(&suppress),
+        accepted: AtomicU32::new(0),
+        suppressed: AtomicU32::new(0),
+    });
+
+    let port = free_tcp_port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let session_ctl = ActiveSessionControl::new();
+    spawn_rtsp_server(
+        port,
+        0,
+        Arc::new(Mutex::new(store)),
+        None,
+        cb.clone(),
+        session_ctl.clone(),
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    // 1. Phone A connects normally -> session_live == true
+    let _phone_a_conn = pair_verify_and_record(port, ctrl_id, &ctrl_sk, 0x31).unwrap();
+    for _ in 0..40 {
+        if inner.session_live.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(inner.session_live.load(Ordering::SeqCst));
+    assert_eq!(cb.accepted.load(Ordering::SeqCst), 1);
+
+    // 2. Enter SetPairingMode(true): enable suppression + disconnect active session
+    suppress.store(true, Ordering::SeqCst);
+    session_ctl.disconnect_active();
+    for _ in 0..50 {
+        if inner.session_ended.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(inner.session_ended.load(Ordering::SeqCst));
+    inner.session_live.store(false, Ordering::SeqCst);
+
+    // 3. Phone A attempts Wi-Fi/TCP auto-reconnect while pairing_mode=true -> MUST be refused!
+    assert!(
+        pair_verify_and_record(port, ctrl_id, &ctrl_sk, 0x32).is_err(),
+        "Phone A TCP/RTSP auto-reconnect MUST be rejected during pairing_mode=true"
+    );
+    assert!(cb.suppressed.load(Ordering::SeqCst) >= 1);
+    assert_eq!(
+        cb.accepted.load(Ordering::SeqCst),
+        1,
+        "on_rtsp_accepted must NOT fire while pairing_mode=true"
+    );
+    assert!(
+        !inner.session_live.load(Ordering::SeqCst),
+        "session_live must remain false while pairing_mode=true"
+    );
+
+    // 4. Exit SetPairingMode(false) -> reconnect succeeds cleanly again!
+    suppress.store(false, Ordering::SeqCst);
+    let _phone_a_after = pair_verify_and_record(port, ctrl_id, &ctrl_sk, 0x33).unwrap();
+    for _ in 0..40 {
+        if inner.session_live.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(inner.session_live.load(Ordering::SeqCst));
+    assert_eq!(cb.accepted.load(Ordering::SeqCst), 2);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(&tmp);
+}

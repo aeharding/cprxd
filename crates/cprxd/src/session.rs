@@ -68,16 +68,26 @@ impl ContinuityOutbox {
 
 type InfoCacheEntry = ((bool, String, String, String, usize), Vec<u8>);
 
+pub const DEFAULT_PAIRING_MODE_TIMEOUT: Duration = Duration::from_secs(180);
+
 struct BtCoexInner {
     mode: BtCoexMode,
     discovered_path: Option<std::path::PathBuf>,
     wifi_priority: bool,
     gen_id: u32,
-    bt_pairing: bool,
+    adapter_pairing: bool,
+    explicit_pairing_until: Option<Instant>,
     session_live: bool,
 }
 
 impl BtCoexInner {
+    fn is_pairing_active(&self) -> bool {
+        self.adapter_pairing
+            || self
+                .explicit_pairing_until
+                .is_some_and(|until| Instant::now() < until)
+    }
+
     /// Applies hardware sysfs write when configured (`Auto` or `Explicit`), or performs a pure
     /// logical transition when `BtCoexMode::None` (delegating hardware coex to the host supervisor
     /// via `ContinuityEvent::RadioPriority`).
@@ -125,7 +135,8 @@ impl BtCoexController {
                 discovered_path,
                 wifi_priority: false,
                 gen_id: 0,
-                bt_pairing: false,
+                adapter_pairing: false,
+                explicit_pairing_until: None,
                 session_live: false,
             }),
         }
@@ -147,7 +158,7 @@ impl BtCoexController {
         self.inner
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .bt_pairing
+            .is_pairing_active()
     }
 
     fn is_wifi_priority(&self) -> bool {
@@ -157,15 +168,16 @@ impl BtCoexController {
             .wifi_priority
     }
 
-    /// Updates Bluetooth pairing-window state (`SetPairingMode` or BlueZ `Adapter1.Discoverable`):
+    /// Updates BlueZ `Adapter1` pairing-window state (`Discoverable` / post-SSP `Pairable` grace):
     /// - Entering pairing immediately restores balanced coex (`wifi_priority=false`) and cancels
     ///   any pending handoff.
-    /// - Leaving pairing re-applies `wifi_priority=true` ONLY if a CarPlay session is still live.
+    /// - Leaving pairing re-applies `wifi_priority=true` ONLY if no explicit `SetPairingMode` is
+    ///   active and a CarPlay session is still live.
     ///
     /// Returns `Some(new_wifi_priority)` whenever logical radio priority changed.
     fn set_bt_pairing(&self, active: bool, stop: &AtomicBool) -> Option<bool> {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        st.bt_pairing = active;
+        st.adapter_pairing = active;
         if active {
             st.gen_id = st.gen_id.wrapping_add(1);
             if st.wifi_priority {
@@ -177,7 +189,11 @@ impl BtCoexController {
                 );
                 return Some(false);
             }
-        } else if st.session_live && !st.wifi_priority && !stop.load(Ordering::SeqCst) {
+        } else if !st.is_pairing_active()
+            && st.session_live
+            && !st.wifi_priority
+            && !stop.load(Ordering::SeqCst)
+        {
             st.wifi_priority = true;
             let mode_tag = st.apply_sysfs(true);
             cprx_life!(
@@ -189,9 +205,50 @@ impl BtCoexController {
         None
     }
 
+    /// Updates explicit IPC `SetPairingMode` with a bounded safety `timeout` so a crashed client
+    /// can never strand `cprxd` permanently in pairing mode.
+    fn set_explicit_pairing(
+        &self,
+        active: bool,
+        timeout: Duration,
+        stop: &AtomicBool,
+    ) -> Option<bool> {
+        let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if active {
+            st.explicit_pairing_until = Some(Instant::now() + timeout);
+            st.gen_id = st.gen_id.wrapping_add(1);
+            if st.wifi_priority {
+                st.wifi_priority = false;
+                let mode_tag = st.apply_sysfs(false);
+                cprx_life!(
+                    "BT_COEX",
+                    "state=1 wifi_priority=false reason=bt_pairing mode={mode_tag}"
+                );
+                return Some(false);
+            }
+        } else {
+            st.explicit_pairing_until = None;
+            if !st.is_pairing_active()
+                && st.session_live
+                && !st.wifi_priority
+                && !stop.load(Ordering::SeqCst)
+            {
+                st.wifi_priority = true;
+                let mode_tag = st.apply_sysfs(true);
+                cprx_life!(
+                    "BT_COEX",
+                    "state=0 wifi_priority=true reason=bt_pairing_end mode={mode_tag}"
+                );
+                return Some(true);
+            }
+        }
+        None
+    }
+
     fn clear_bt_pairing_for_handoff(&self) {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        st.bt_pairing = false;
+        st.adapter_pairing = false;
+        st.explicit_pairing_until = None;
     }
 
     fn allocate_handoff_gen(&self) -> u32 {
@@ -212,7 +269,10 @@ impl BtCoexController {
         is_active: impl FnOnce() -> bool,
     ) -> (bool, bool) {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if stop.load(Ordering::SeqCst) || st.bt_pairing || st.gen_id != expected_gen || is_active()
+        if stop.load(Ordering::SeqCst)
+            || st.is_pairing_active()
+            || st.gen_id != expected_gen
+            || is_active()
         {
             return (false, false);
         }
@@ -238,7 +298,7 @@ impl BtCoexController {
         is_active: impl FnOnce() -> bool,
     ) -> (Option<u32>, bool) {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if stop.load(Ordering::SeqCst) || st.bt_pairing || st.wifi_priority {
+        if stop.load(Ordering::SeqCst) || st.is_pairing_active() || st.wifi_priority {
             return (None, false);
         }
         st.wifi_priority = true;
@@ -258,7 +318,7 @@ impl BtCoexController {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         st.session_live = true;
         st.gen_id = st.gen_id.wrapping_add(1);
-        if stop.load(Ordering::SeqCst) || st.bt_pairing || st.wifi_priority {
+        if stop.load(Ordering::SeqCst) || st.is_pairing_active() || st.wifi_priority {
             return false;
         }
         st.wifi_priority = true;
@@ -382,6 +442,7 @@ pub struct SharedRuntimeState {
     pub bt_coex: BtCoexController,
     disconnect_cmd_active: AtomicBool,
     auto_connect_suppress_until: Mutex<Option<Instant>>,
+    last_suppress_log: Mutex<Option<Instant>>,
     live_device_name: Mutex<Option<String>>,
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
     pub bt_ctl: Mutex<Option<cprx_iap2::bluez::dbus_impl::BluezControl>>,
@@ -429,6 +490,7 @@ impl SharedRuntimeState {
             bt_coex: BtCoexController::new(coex_mode),
             disconnect_cmd_active: AtomicBool::new(false),
             auto_connect_suppress_until: Mutex::new(None),
+            last_suppress_log: Mutex::new(None),
             live_device_name: Mutex::new(None),
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             bt_ctl: Mutex::new(None),
@@ -543,10 +605,81 @@ impl SharedRuntimeState {
         }
     }
 
-    /// Updates Bluetooth pairing-window state (`SetPairingMode` or BlueZ `Adapter1.Discoverable`).
+    /// Updates BlueZ `Adapter1` pairing-window state (`Discoverable` / post-SSP `Pairable` grace).
+    #[allow(dead_code)]
     pub fn set_bt_pairing_window(&self, active: bool) {
         if let Some(wifi_priority) = self.bt_coex.set_bt_pairing(active, &self.stop) {
             self.emit_radio_priority(wifi_priority);
+        }
+    }
+
+    /// Enters or exits explicit pairing mode (`SetPairingMode`) with a bounded safety `timeout`:
+    /// - On `active == true`: disconnects any live CarPlay session, holds off incoming Wi-Fi RTSP /
+    ///   mDNS / BT reconnects from already-paired phones, and restores balanced radio coex.
+    /// - On `active == false`: releases pairing & disconnect holds and resumes discovery if idle.
+    pub fn set_pairing_mode_for(&self, active: bool, timeout: Duration) {
+        if active {
+            cprx_life!(
+                "SET_PAIRING_MODE",
+                "active=true timeout_s={} pairing_mode=true: suppressing CarPlay auto-reconnect",
+                timeout.as_secs()
+            );
+            if let Some(wifi_priority) =
+                self.bt_coex.set_explicit_pairing(true, timeout, &self.stop)
+            {
+                self.emit_radio_priority(wifi_priority);
+            }
+            if self.session_ctl.is_active() {
+                self.disconnect_cmd_active.store(true, Ordering::SeqCst);
+            }
+            self.session_ctl.disconnect_active();
+            #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+            if let Ok(g) = self.bt_ctl.lock()
+                && let Some(ref ctl) = *g
+            {
+                ctl.enter_pairing_mode(timeout);
+            }
+        } else {
+            cprx_life!("SET_PAIRING_MODE", "active=false");
+            self.clear_mdns_autoconnect_suppression();
+            if let Some(wifi_priority) =
+                self.bt_coex
+                    .set_explicit_pairing(false, Duration::ZERO, &self.stop)
+            {
+                self.emit_radio_priority(wifi_priority);
+            }
+            #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+            if let Ok(g) = self.bt_ctl.lock()
+                && let Some(ref ctl) = *g
+            {
+                ctl.exit_pairing_mode();
+            }
+            #[cfg(target_os = "linux")]
+            if !self.session_ctl.is_active() {
+                self.boost_mdns_discovery();
+            }
+        }
+    }
+
+    /// Emits a rate-limited (`>= 1 s`) `LIFE` telemetry line whenever an incoming RTSP/mDNS
+    /// CarPlay auto-reconnect is refused during pairing mode or post-disconnect hold.
+    pub fn log_reconnect_suppressed(&self, source: &str, peer: &str) {
+        let should_log = self
+            .last_suppress_log
+            .lock()
+            .map(|mut g| {
+                let allow = g.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
+                if allow {
+                    *g = Some(Instant::now());
+                }
+                allow
+            })
+            .unwrap_or(true);
+        if should_log {
+            cprx_life!(
+                "PAIRING_MODE_SUPPRESS",
+                "pairing_mode=true: suppressing CarPlay auto-reconnect source={source} peer={peer}"
+            );
         }
     }
 
@@ -637,7 +770,7 @@ impl SharedRuntimeState {
         if let Ok(g) = self.bt_ctl.lock()
             && let Some(ref ctl) = *g
         {
-            ctl.set_pairing_mode(false);
+            ctl.clear_explicit_pairing_mode();
         }
         self.pause_bt_paging(Duration::from_secs(8));
         #[cfg(target_os = "linux")]
@@ -999,14 +1132,7 @@ impl SharedRuntimeState {
                 self.restore_bt_coex("disconnect_cmd");
             }
             ContinuityCommand::SetPairingMode { active } => {
-                cprx_life!("SET_PAIRING_MODE", "active={active}");
-                self.set_bt_pairing_window(active);
-                #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-                if let Ok(g) = self.bt_ctl.lock()
-                    && let Some(ref ctl) = *g
-                {
-                    ctl.set_pairing_mode(active);
-                }
+                self.set_pairing_mode_for(active, DEFAULT_PAIRING_MODE_TIMEOUT);
             }
             ContinuityCommand::ForgetDevice {
                 bt_mac,
@@ -1270,6 +1396,14 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn oem_return_take_screen(&self) -> bool {
         self.state.cfg.oem_return_take_screen
+    }
+
+    fn should_suppress_incoming_session(&self) -> bool {
+        self.state.is_mdns_autoconnect_suppressed()
+    }
+
+    fn on_rtsp_suppressed(&self, peer: &str) {
+        self.state.log_reconnect_suppressed("rtsp", peer);
     }
 
     fn on_rtsp_accepted(&self, peer: &str) {
@@ -2256,6 +2390,112 @@ mod tests {
         assert!(line.len() <= crate::ipc::MAX_IPC_LINE_BYTES);
         assert!(line.contains("fixture_diag_marker"));
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_pairing_mode_suppresses_rtsp_tcp_reconnect_expires_on_timeout_and_logs() {
+        use std::io::{Read, Write};
+        use std::net::{TcpListener, TcpStream};
+
+        let dir = std::env::temp_dir().join(format!("cprx-pair-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = EnvConfig::from_env();
+        cfg.bt_coex_mode = BtCoexMode::None;
+        cfg.homekit_path = dir.join("homekit.json");
+        let store = Arc::new(Mutex::new(
+            PairingStore::load_or_init(&cfg.homekit_path).unwrap(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let session_ctl = ActiveSessionControl::new();
+
+        let st = SharedRuntimeState::new(
+            cfg,
+            Arc::clone(&stop),
+            "02:11:22:33:44:56".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+            "02:11:22:33:44:55".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+            Arc::clone(&store),
+            session_ctl.clone(),
+        );
+        let rtsp_cb = Arc::new(DaemonRtspCallbacks {
+            state: Arc::clone(&st),
+        });
+        assert!(!rtsp_cb.should_suppress_incoming_session());
+
+        let free_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        cprx_rtsp::server::spawn_rtsp_server(
+            free_port,
+            0,
+            Arc::clone(&store),
+            None,
+            Arc::clone(&rtsp_cb) as Arc<dyn RtspCallbacks>,
+            session_ctl,
+            Arc::clone(&stop),
+        )
+        .unwrap();
+
+        // 1) Simulate live Wi-Fi priority, then enter SetPairingMode(true) with short 120 ms timeout
+        assert!(st.bt_coex.enter_session_live(&stop));
+        st.set_pairing_mode_for(true, Duration::from_millis(120));
+
+        assert!(st.is_mdns_autoconnect_suppressed());
+        assert!(rtsp_cb.should_suppress_incoming_session());
+        let evs = st.continuity_out.drain_all();
+        assert!(evs.contains(&ContinuityEvent::RadioPriority {
+            wifi_priority: false
+        }));
+
+        // 2) Real TCP reconnect to RTSP port MUST be dropped immediately while pairing_mode=true
+        let mut peer = TcpStream::connect(("127.0.0.1", free_port)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(500)))
+            .unwrap();
+        let _ = peer.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+        let mut buf = [0u8; 64];
+        let closed = match peer.read(&mut buf) {
+            Ok(0) => true,
+            Err(_) => true,
+            Ok(_) => false,
+        };
+        assert!(closed, "incoming RTSP TCP MUST be refused during pairing_mode=true");
+
+        let diag = log::snapshot_diag(0);
+        assert!(
+            diag.lines
+                .iter()
+                .any(|l| l.contains("pairing_mode=true: suppressing CarPlay auto-reconnect source=rtsp")),
+            "expected RTSP suppression marker in flight recorder: {:?}",
+            diag.lines
+        );
+
+        // 3) After bounded pairing timeout expires, suppression MUST clear and OPTIONS returns 200 OK
+        thread::sleep(Duration::from_millis(150));
+        assert!(!st.is_mdns_autoconnect_suppressed());
+        assert!(!rtsp_cb.should_suppress_incoming_session());
+
+        let mut peer2 = TcpStream::connect(("127.0.0.1", free_port)).unwrap();
+        peer2
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        peer2
+            .write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+            .unwrap();
+        let n = peer2.read(&mut buf).unwrap();
+        assert!(
+            std::str::from_utf8(&buf[..n])
+                .unwrap_or("")
+                .starts_with("RTSP/1.0 200 OK"),
+            "RTSP server MUST accept connections again after pairing timeout expires"
+        );
+
+        stop.store(true, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

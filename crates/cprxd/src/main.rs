@@ -477,6 +477,7 @@ fn main() -> ExitCode {
             pk_hex,
         };
         let sess_for_mdns = session_ctl.clone();
+        let state_for_mdns = Arc::clone(&state);
         let inviter_for_ann = inviter.clone();
         let state_for_ann = Arc::clone(&state);
         let state_for_ctrl = Arc::clone(&state);
@@ -486,7 +487,7 @@ fn main() -> ExitCode {
         let mdns_ctl = cprx_rtsp::mdns::spawn_mdns_responder(
             mdns_cfg,
             Arc::clone(&stop),
-            move || !sess_for_mdns.is_active(),
+            move || !sess_for_mdns.is_active() && !state_for_mdns.is_mdns_autoconnect_suppressed(),
             move |info| {
                 inviter_for_ann.update_iface(info.mac, info.if_index);
                 state_for_ann.update_wifi_iface(
@@ -505,10 +506,7 @@ fn main() -> ExitCode {
             },
             move |peer| {
                 if state_for_ctrl.is_mdns_autoconnect_suppressed() {
-                    cprx_info!(
-                        "Suppressing _carplay-ctrl auto-invite & coex=0 during DisconnectSession/BT-pairing window (peer={})",
-                        peer.instance
-                    );
+                    state_for_ctrl.log_reconnect_suppressed("mdns_ctrl", &peer.instance);
                     return;
                 }
                 if !ctrl_found_logged.swap(true, Ordering::Relaxed) {

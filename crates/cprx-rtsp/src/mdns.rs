@@ -854,9 +854,11 @@ where
                     while let Ok((n, peer)) = s.recv_from(&mut buf) {
                         let pkt = &buf[..n];
                         if let Some(want_uc) = parse_relevant_query(pkt, &cfg) {
-                            let resp = build_airplay_response(&cfg, cur_ipv4, cur_ipv6, false);
-                            let dst = if want_uc { peer } else { mcast_v6 };
-                            let _ = s.send_to(&resp, dst);
+                            if is_idle() {
+                                let resp = build_airplay_response(&cfg, cur_ipv4, cur_ipv6, false);
+                                let dst = if want_uc { peer } else { mcast_v6 };
+                                let _ = s.send_to(&resp, dst);
+                            }
                         } else if let Some(ctrl) = peer_cache.ingest(pkt, Some(peer.ip())) {
                             // Announce `_airplay._tcp` immediately BEFORE triggering `/ctrl-int/1/connect`
                             // so iOS `pendingAutoconnect` resolves in 0 ms with zero announce gap!
@@ -876,9 +878,11 @@ where
                     while let Ok((n, peer)) = s.recv_from(&mut buf) {
                         let pkt = &buf[..n];
                         if let Some(want_uc) = parse_relevant_query(pkt, &cfg) {
-                            let resp = build_airplay_response(&cfg, cur_ipv4, cur_ipv6, false);
-                            let dst = if want_uc { peer } else { mcast_v4 };
-                            let _ = s.send_to(&resp, dst);
+                            if is_idle() {
+                                let resp = build_airplay_response(&cfg, cur_ipv4, cur_ipv6, false);
+                                let dst = if want_uc { peer } else { mcast_v4 };
+                                let _ = s.send_to(&resp, dst);
+                            }
                         } else if let Some(ctrl) = peer_cache.ingest(pkt, Some(peer.ip())) {
                             // Announce `_airplay._tcp` immediately BEFORE triggering `/ctrl-int/1/connect`
                             // so iOS `pendingAutoconnect` resolves in 0 ms with zero announce gap!
@@ -928,8 +932,8 @@ where
                         {
                             sock_v6 = bind_mdns_v6(cur_if_index).ok();
                         }
-                        send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
                         if is_idle() {
+                            send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
                             send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
                         }
                         on_announced(&fresh);
@@ -966,7 +970,9 @@ where
 
                 if last_reannounce.elapsed() >= Duration::from_secs(30) {
                     last_reannounce = Instant::now();
-                    send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                    if is_idle() {
+                        send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                    }
                 }
             }
 

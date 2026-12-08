@@ -195,6 +195,13 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn ev_ac_vo(&self) -> bool;
     fn oem_return_take_screen(&self) -> bool;
 
+    /// Returns `true` when incoming CarPlay RTSP/AirPlay connections MUST be refused
+    /// (e.g. while `SetPairingMode { active: true }` or a post-`DisconnectSession` hold is active).
+    fn should_suppress_incoming_session(&self) -> bool {
+        false
+    }
+    fn on_rtsp_suppressed(&self, _peer: &str) {}
+
     fn on_rtsp_accepted(&self, _peer: &str) {}
     fn on_pair_verify_ok(&self, _controller_id: &str) {}
     fn on_pair_verify_failed(&self, reason: &str);
@@ -367,6 +374,11 @@ pub fn spawn_rtsp_server(
             while !daemon_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer_addr)) => {
+                        if cb.should_suppress_incoming_session() {
+                            cb.on_rtsp_suppressed(&peer_addr.to_string());
+                            drop(stream);
+                            continue;
+                        }
                         // Defer `session_ctl.install(...)` until AFTER HAP Pair-Verify M4 succeeds
                         // so an unauthenticated TCP connection cannot hijack or kill an active session.
                         let sess_stop = Arc::new(AtomicBool::new(false));
@@ -469,6 +481,11 @@ fn handle_rtsp_connection(
     let mut disconnect_reason = "eof";
 
     while !sess_stop.load(Ordering::Relaxed) && !daemon_stop.load(Ordering::Relaxed) {
+        if !session_installed && cb.should_suppress_incoming_session() {
+            cb.on_rtsp_suppressed(&peer_addr.to_string());
+            disconnect_reason = "pairing_mode_suppressed";
+            break;
+        }
         if !conn.has_buffered_data() {
             let mut pfd = libc::pollfd {
                 fd: conn.raw_fd(),
@@ -562,6 +579,13 @@ fn handle_rtsp_connection(
                 }
             }
             ("POST", "/pair-setup") => {
+                if cb.should_suppress_incoming_session() {
+                    cb.on_rtsp_suppressed(&peer_addr.to_string());
+                    let resp = RtspResponse::status(503, "Service Unavailable", &cseq);
+                    let _ = conn.write_all_rtsp(&resp.encode());
+                    disconnect_reason = "pairing_mode_suppressed";
+                    break;
+                }
                 let mut st = store.lock().unwrap_or_else(|p| p.into_inner());
                 st.sync_from_disk();
                 let body = match pair_setup.handle(&req.body, &mut st) {
@@ -582,6 +606,13 @@ fn handle_rtsp_connection(
                 }
             }
             ("POST", "/pair-verify") => {
+                if cb.should_suppress_incoming_session() {
+                    cb.on_rtsp_suppressed(&peer_addr.to_string());
+                    let resp = RtspResponse::status(503, "Service Unavailable", &cseq);
+                    let _ = conn.write_all_rtsp(&resp.encode());
+                    disconnect_reason = "pairing_mode_suppressed";
+                    break;
+                }
                 let mut st = store.lock().unwrap_or_else(|p| p.into_inner());
                 st.sync_from_disk();
                 let (body, verified) = match pair_verify.handle(&req.body, &st) {

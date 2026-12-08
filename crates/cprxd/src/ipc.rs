@@ -310,7 +310,10 @@ pub enum ContinuityCommand {
         #[serde(default)]
         bt_mac: Option<String>,
     },
-    SetPairingMode { active: bool },
+    SetPairingMode {
+        #[serde(alias = "enabled")]
+        active: bool,
+    },
     ForgetDevice {
         #[serde(default)]
         bt_mac: Option<String>,
@@ -797,10 +800,18 @@ mod tests {
             })
         );
 
-        // New Fork B commands parse cleanly
+        // New Fork B commands parse cleanly (including enabled alias on set_pairing_mode)
         assert_eq!(
             ContinuityEnvelope::from_ndjson_line(
                 r#"{"v":1,"ts_ms":2300,"cmd":{"type":"set_pairing_mode","active":true}}"#
+            )
+            .unwrap()
+            .body,
+            ContinuityMessage::Command(ContinuityCommand::SetPairingMode { active: true })
+        );
+        assert_eq!(
+            ContinuityEnvelope::from_ndjson_line(
+                r#"{"v":1,"ts_ms":2300,"cmd":{"type":"set_pairing_mode","enabled":true}}"#
             )
             .unwrap()
             .body,

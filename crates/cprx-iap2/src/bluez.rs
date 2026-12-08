@@ -113,10 +113,17 @@ impl DisconnectHoldState {
         now: std::time::Instant,
         dur: std::time::Duration,
     ) {
-        self.hold_until = Some(now + dur);
-        self.suppressed_mac = mac
+        let was_active = self.is_paging_suppressed(now);
+        let next_mac = mac
             .map(|m| m.to_ascii_uppercase())
-            .filter(|m| parse_mac(m).is_some());
+            .filter(|m| parse_mac(m).is_some())
+            .or_else(|| if was_active { self.suppressed_mac.clone() } else { None });
+        let next_until = now + dur;
+        self.hold_until = Some(match self.hold_until {
+            Some(prev) if prev > next_until => prev,
+            _ => next_until,
+        });
+        self.suppressed_mac = next_mac;
     }
 
     pub fn clear(&mut self) {
@@ -246,7 +253,7 @@ pub mod dbus_impl {
         hci: String,
         bt_cache_path: PathBuf,
         wifi_carplay_active: Arc<AtomicBool>,
-        explicit_pairing_mode: Arc<AtomicBool>,
+        explicit_pairing_until: Arc<Mutex<Option<Instant>>>,
         pause_paging_until: Arc<Mutex<Option<Instant>>>,
         last_connected_mac: Arc<Mutex<Option<String>>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
@@ -257,18 +264,46 @@ pub mod dbus_impl {
         pub fn set_wifi_carplay_active(&self, active: bool) {
             self.wifi_carplay_active.store(active, Ordering::SeqCst);
             if active {
-                self.explicit_pairing_mode.store(false, Ordering::SeqCst);
+                if let Ok(mut p) = self.explicit_pairing_until.lock() {
+                    *p = None;
+                }
                 if let Ok(mut h) = self.disconnect_hold.lock() {
                     h.clear();
                 }
             }
         }
 
-        /// Explicitly enters or exits Bluetooth pairing mode (`SetPairingMode` IPC command).
-        /// Suppresses unprompted background paging while active (and toggles `Adapter1.Discoverable`
-        /// if `manage_discoverable == true`).
-        pub fn set_pairing_mode(&self, active: bool) {
-            self.explicit_pairing_mode.store(active, Ordering::SeqCst);
+        /// Enters bounded Bluetooth pairing mode (`SetPairingMode { active: true }`):
+        /// suppresses unprompted background paging for `timeout`, disconnects any active BT ACL
+        /// (preserving `bt-last.txt`), and holds off the previous peer while immediately allowing
+        /// any newly paired peer to connect.
+        pub fn enter_pairing_mode(&self, timeout: Duration) {
+            if let Ok(mut p) = self.explicit_pairing_until.lock() {
+                *p = Some(Instant::now() + timeout);
+            }
+            self.request_disconnect_with_hold(None, false, timeout);
+        }
+
+        /// Exits Bluetooth pairing mode (`SetPairingMode { active: false }` or post-creds handoff),
+        /// clearing any pairing hold so normal reconnect can resume cleanly.
+        pub fn exit_pairing_mode(&self) {
+            if let Ok(mut p) = self.explicit_pairing_until.lock() {
+                *p = None;
+            }
+            if let Ok(mut h) = self.disconnect_hold.lock() {
+                h.clear();
+            }
+            if let Ok(mut p) = self.pause_paging_until.lock() {
+                *p = None;
+            }
+        }
+
+        /// Clears only the explicit pairing deadline (used when a newly paired peer sends
+        /// `WifiCredentialsSent` while keeping any short paging pause intact).
+        pub fn clear_explicit_pairing_mode(&self) {
+            if let Ok(mut p) = self.explicit_pairing_until.lock() {
+                *p = None;
+            }
         }
 
         /// Temporarily pauses outbound BT paging (e.g. for 6 s after `WifiCredentialsSent`
@@ -343,7 +378,7 @@ pub mod dbus_impl {
         F: Fn(BtStatusEvent) + Send + Sync + 'static,
     {
         let wifi_carplay_active = Arc::new(AtomicBool::new(false));
-        let explicit_pairing_mode = Arc::new(AtomicBool::new(false));
+        let explicit_pairing_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let pause_paging_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let last_connected_mac: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let disconnect_hold = Arc::new(Mutex::new(super::DisconnectHoldState::default()));
@@ -353,7 +388,7 @@ pub mod dbus_impl {
             hci: cfg.hci.clone(),
             bt_cache_path: cfg.bt_cache_path.clone(),
             wifi_carplay_active: Arc::clone(&wifi_carplay_active),
-            explicit_pairing_mode: Arc::clone(&explicit_pairing_mode),
+            explicit_pairing_until: Arc::clone(&explicit_pairing_until),
             pause_paging_until: Arc::clone(&pause_paging_until),
             last_connected_mac: Arc::clone(&last_connected_mac),
             disconnect_hold: Arc::clone(&disconnect_hold),
@@ -369,7 +404,7 @@ pub mod dbus_impl {
                     mfi,
                     stop,
                     wifi_carplay_active,
-                    explicit_pairing_mode,
+                    explicit_pairing_until,
                     pause_paging_until,
                     last_connected_mac,
                     disconnect_hold,
@@ -388,7 +423,7 @@ pub mod dbus_impl {
         mfi: Arc<dyn MfiProvider>,
         stop: Arc<AtomicBool>,
         wifi_carplay_active: Arc<AtomicBool>,
-        explicit_pairing_mode: Arc<AtomicBool>,
+        explicit_pairing_until: Arc<Mutex<Option<Instant>>>,
         pause_paging_until: Arc<Mutex<Option<Instant>>>,
         last_connected_mac: Arc<Mutex<Option<String>>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
@@ -561,6 +596,7 @@ pub mod dbus_impl {
             let active_rfcomm_c = Arc::clone(&active_rfcomm);
             let last_mac_c = Arc::clone(&last_connected_mac);
             let next_page_c = Arc::clone(&next_page_at);
+            let hold_nc = Arc::clone(&disconnect_hold);
             let bt_cache_c = cfg.bt_cache_path.clone();
 
             conn.start_receive(
@@ -587,14 +623,36 @@ pub mod dbus_impl {
                                 .map(|p| p.to_string())
                                 .unwrap_or_default();
                             let owned_fd = iter.read::<OwnedFd>().ok();
+                            let peer_mac = device_path_to_mac(&dev_path)
+                                .unwrap_or_else(|| "00:00:00:00:00:00".into());
+
+                            let allowed = if parse_mac(&peer_mac).is_some()
+                                && peer_mac != "00:00:00:00:00:00"
+                            {
+                                hold_nc
+                                    .lock()
+                                    .map(|mut h| h.on_device_connected(&peer_mac, Instant::now()))
+                                    .unwrap_or(true)
+                            } else {
+                                !hold_nc
+                                    .lock()
+                                    .map(|h| h.is_paging_suppressed(Instant::now()))
+                                    .unwrap_or(false)
+                            };
+                            if !allowed {
+                                let _ = conn.send(msg.error(
+                                    &dbus::strings::ErrorName::from("org.bluez.Error.Rejected"),
+                                    c"pairing_mode=true: suppressing held peer reconnect",
+                                ));
+                                return true;
+                            }
+
                             let _ = conn.send(msg.method_return());
 
                             if let Some(ofd) = owned_fd {
                                 let dup_fd =
                                     unsafe { libc::fcntl(ofd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
                                 if dup_fd >= 0 {
-                                    let peer_mac = device_path_to_mac(&dev_path)
-                                        .unwrap_or_else(|| "00:00:00:00:00:00".into());
                                     if parse_mac(&peer_mac).is_some()
                                         && peer_mac != "00:00:00:00:00:00"
                                     {
@@ -774,7 +832,12 @@ pub mod dbus_impl {
             // fire with minimal latency and zero busy-spin!
             let _ = conn.process(Duration::from_millis(20));
 
-            let pairing_now = explicit_pairing_mode.load(Ordering::Relaxed);
+            let now_loop = Instant::now();
+            let pairing_now = explicit_pairing_until
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .is_some_and(|until| now_loop < until);
             if pairing_now != prev_explicit_pairing {
                 prev_explicit_pairing = pairing_now;
                 if cfg.manage_discoverable {
@@ -864,7 +927,7 @@ pub mod dbus_impl {
                 .lock()
                 .map(|h| h.is_paging_suppressed(now))
                 .unwrap_or(false);
-            let disc_suppress = explicit_pairing_mode.load(Ordering::Relaxed)
+            let disc_suppress = pairing_now
                 || (!cfg.manage_discoverable
                     && pairing_tracker
                         .lock()
@@ -1084,5 +1147,24 @@ mod tests {
             t0 + std::time::Duration::from_secs(2)
         ));
         assert!(!hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(2)));
+
+        // DisconnectSession(Phone A, 25 s) followed by SetPairingMode(None, 180 s) MUST preserve
+        // Phone A's suppressed_mac and extend the hold to 180 s while still allowing Phone B!
+        hold.arm(Some("AA:BB:CC:DD:EE:01"), t0, dur);
+        hold.arm(
+            None,
+            t0 + std::time::Duration::from_millis(10),
+            std::time::Duration::from_secs(180),
+        );
+        assert!(hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(120)));
+        assert!(!hold.on_device_connected(
+            "AA:BB:CC:DD:EE:01",
+            t0 + std::time::Duration::from_secs(120)
+        ));
+        assert!(hold.on_device_connected(
+            "AA:BB:CC:DD:EE:02",
+            t0 + std::time::Duration::from_secs(121)
+        ));
+        assert!(!hold.is_paging_suppressed(t0 + std::time::Duration::from_secs(121)));
     }
 }
