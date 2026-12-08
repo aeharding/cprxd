@@ -10,8 +10,26 @@ use config::EnvConfig;
 use cprx_hap::aead;
 use cprx_hap::store::PairingStore;
 use cprx_mfi::MfiProvider;
+use cprx_rtsp::mdns::MdnsServiceConfig;
+use cprx_rtsp::netinfo::{parse_mac_str, query_iface};
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Default AirPlay Wireless CarPlay 64-bit features bitmask (L16 PCM + AAC-LC + HAP, no HEVC).
+pub const AIRPLAY_FEATURES_BASE: u64 = (1 << 7)   // SCREEN
+    | (1 << 9)   // AUDIO
+    | (7 << 15)  // AUDIO_METADATA_{ARTWORK,PROGRESS,TEXT}
+    | (1 << 18)  // AUDIO_PCM
+    | (1 << 20)  // AUDIO_AAC_LC
+    | (1 << 27)  // PAIRING
+    | (1 << 29)  // UNIFIED_METADATA
+    | (1 << 30)  // UNIFIED_BONJOUR
+    | (1 << 32)  // CAR
+    | (1 << 37)  // CARPLAY_CONTROL
+    | (1 << 38)  // HK_PAIRING_AND_ENCRYPT
+    | (1 << 46)  // SUPPORTS_HK_PAIRING_AND_ACCESS_CONTROL
+    | (1 << 47); // SUPPORTS_HK_PEER_MANAGEMENT
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 
@@ -31,7 +49,6 @@ fn run_self_test_neon() -> ExitCode {
     let t0 = log::mono_us();
     match aead::self_test() {
         Ok(()) => {
-            // Quick throughput sanity check on 1 MiB in-place encrypt
             let key = [0x42u8; 32];
             let nonce = aead::hap_counter_nonce(0);
             let mut buf = vec![0x5Au8; 256 * 1024];
@@ -111,6 +128,39 @@ fn run_self_test_mfi(_cfg: &EnvConfig) -> ExitCode {
     ExitCode::FAILURE
 }
 
+fn init_mfi_provider(cfg: &EnvConfig) -> Option<Arc<dyn MfiProvider>> {
+    #[cfg(target_os = "linux")]
+    {
+        match cprx_mfi::linux::LinuxMfiI2c::open_cached(
+            &cfg.mfi_bus,
+            Some(cprx_mfi::MFI_RESET_GPIO),
+        ) {
+            Ok(m) => {
+                let info = m.chip_info();
+                cprx_life!(
+                    "MFI_READY",
+                    "bus={} ver=0x{:02x} proto={}.{} cert_len={}",
+                    cfg.mfi_bus,
+                    info.device_version,
+                    info.proto_major,
+                    info.proto_minor,
+                    m.certificate_der().len()
+                );
+                Some(m.into_shared())
+            }
+            Err(e) => {
+                cprx_life!("CARPLAY_MFI_ERROR", "bus={} err={e}", cfg.mfi_bus);
+                None
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cfg;
+        None
+    }
+}
+
 fn main() -> ExitCode {
     install_signal_handlers();
     let cfg = EnvConfig::from_env();
@@ -118,7 +168,11 @@ fn main() -> ExitCode {
 
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("cprxd {} (GPL-3.0-or-later, neon={})", env!("CARGO_PKG_VERSION"), aead::neon_enabled());
+        println!(
+            "cprxd {} (GPL-3.0-or-later, neon={})",
+            env!("CARGO_PKG_VERSION"),
+            aead::neon_enabled()
+        );
         return ExitCode::SUCCESS;
     }
     if args.iter().any(|a| a == "--self-test-neon") {
@@ -136,10 +190,11 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} iface={} primary_input={:?}",
+        "version={} neon={} iface={} rtsp_port={} primary_input={:?}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg.iface,
+        cfg.rtsp_port,
         cfg.primary_input
     );
 
@@ -152,7 +207,8 @@ fn main() -> ExitCode {
         Ok(s) => {
             cprx_life!(
                 "PAIRING_STORE_READY",
-                "device_id={} paired_controllers={}",
+                "format={:?} device_id={} paired_controllers={}",
+                s.format(),
                 s.device_id(),
                 s.paired_count()
             );
@@ -164,12 +220,106 @@ fn main() -> ExitCode {
         }
     };
 
+    let mfi = init_mfi_provider(&cfg);
+    let iface_info = query_iface(&cfg.iface);
+    let wifi_bssid = cfg
+        .bssid
+        .as_deref()
+        .and_then(parse_mac_str)
+        .unwrap_or(iface_info.mac);
+
+    let stop = Arc::new(AtomicBool::new(false));
+
+    // Spawn clean-room mDNS responder (_airplay._tcp + _carplay-ctrl._tcp browser)
+    #[cfg(target_os = "linux")]
+    {
+        let mdns_cfg = MdnsServiceConfig {
+            iface: cfg.iface.clone(),
+            instance_name: cfg.bt_alias.clone(),
+            host_label: "Greenlight".into(),
+            port: cfg.rtsp_port,
+            device_id_mac: iface_info.mac_upper_colon(),
+            features: AIRPLAY_FEATURES_BASE,
+            flags: 0x04,
+            model: "Greenlight,1".into(),
+            srcvers: "366.0".into(),
+            protovers: "1.1".into(),
+            pi_uuid: store.device_id().to_string(),
+            pk_hex: store.public_key_hex(),
+        };
+        cprx_rtsp::mdns::spawn_mdns_responder(
+            mdns_cfg,
+            Arc::clone(&stop),
+            |info| {
+                log::emit_boot_stage("mdns_announced", Some("_airplay._tcp"));
+                cprx_life!(
+                    "MDNS_ANNOUNCED",
+                    "iface={} ipv4={:?} ipv6={:?}",
+                    info.iface,
+                    info.ipv4,
+                    info.ipv6_link_local
+                );
+            },
+            |peer| {
+                cprx_info!(
+                    "mDNS discovered _carplay-ctrl peer={} bt_id={:?} port={} addrs={:?}",
+                    peer.instance,
+                    peer.bt_id,
+                    peer.port,
+                    peer.addrs
+                );
+            },
+        );
+    }
+
+    // Spawn BlueZ D-Bus iAP2 bootstrap manager (when MFi hardware and bluez-dbus feature present)
+    #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+    let _bt_ctl = mfi.as_ref().map(|mfi_arc| {
+        let bt_cfg = cprx_iap2::bluez::dbus_impl::BluezConfig {
+            hci: cfg.hci.clone(),
+            alias: cfg.bt_alias.clone(),
+            bt_cache_path: cfg.bt_cache_path.clone(),
+            explicit_bt_mac: cfg.bt_mac.clone(),
+            wifi_bssid,
+            wifi_ssid: cfg.ssid.clone(),
+            wifi_passphrase: cfg.pass.as_str().to_string(),
+            wifi_channel: cfg.channel,
+            firmware_version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        cprx_iap2::bluez::dbus_impl::spawn_bluez_manager(
+            bt_cfg,
+            Arc::clone(mfi_arc),
+            Arc::clone(&stop),
+            |ev| match ev {
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::HciReady { adapter_mac } => {
+                    log::emit_boot_stage("hci0_ready", Some(&adapter_mac));
+                    cprx_life!("BT_HCI_READY", "adapter_mac={adapter_mac}");
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::PageSent { peer_mac } => {
+                    log::emit_boot_stage("bt_page_sent", Some(&peer_mac));
+                    cprx_info!("BT active page sent to {peer_mac}");
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::AclConnected { peer_mac } => {
+                    log::emit_boot_stage("bt_acl_connected", Some(&peer_mac));
+                    cprx_life!("BT_IAP2_CONNECTED", "peer_mac={peer_mac}");
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::Iap2Event { peer_mac, event } => {
+                    cprx_life!("BT_IAP2_EVENT", "peer_mac={peer_mac} event={event:?}");
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::Error(msg) => {
+                    cprx_err!("BT_ERROR: {msg}");
+                }
+            },
+        )
+    });
+
     let _icons = oem_icons::load_oem_icons_from_dir(&cfg.oem_icon_dir);
-    let _ = store;
-    cprx_info!("M1 foundation initialized; waiting for shutdown signal");
+    let _ = wifi_bssid;
     while !SHUTDOWN.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+    stop.store(true, Ordering::SeqCst);
+    std::thread::sleep(std::time::Duration::from_millis(150));
     cprx_life!("DAEMON_EXIT", "reason=signal");
     ExitCode::SUCCESS
 }

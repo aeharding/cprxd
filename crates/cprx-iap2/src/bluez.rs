@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! BlueZ D-Bus iAP2 RFCOMM profile, CarPlay EIR UUID, SSP Agent, and fast-reconnect manager
+//! (`docs/WIRE_SPEC.md` §5.1).
+
+#[cfg(feature = "bluez-dbus")]
+pub mod dbus_impl {
+    use crate::bt_cache::{clear_bt_last, list_bonded_peers, parse_mac, read_bt_last, write_bt_last};
+    use crate::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode};
+    use crate::rfcomm_runner::run_rfcomm_session;
+    use cprx_mfi::MfiProvider;
+    use dbus::arg::{OwnedFd, PropMap, RefArg, Variant};
+    use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
+    use dbus::blocking::Connection;
+    use dbus::channel::{MatchingReceiver, Sender};
+    use dbus::message::MatchRule;
+    use std::collections::HashMap;
+    use std::os::unix::io::AsRawFd;
+    use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    pub const IAP2_ACCESSORY_UUID: &str = "00000000-deca-fade-deca-deafdecacaff";
+    pub const IAP2_PHONE_UUID: &str = "00000000-deca-fade-deca-deafdecacafe";
+    pub const CARPLAY_ACCESSORY_EIR_UUID: &str = "ec884348-cd41-40a2-9727-575d50bf1fd3";
+    pub const IAP2_RFCOMM_CHANNEL: u16 = 19;
+
+    const IAP2_PROFILE_PATH: &str = "/org/cprxd/iap2";
+    const CARPLAY_EIR_PROFILE_PATH: &str = "/org/cprxd/carplay_eir";
+    const AGENT_PATH: &str = "/org/cprxd/agent";
+
+    const IAP2_SDP_XML: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<record>
+  <attribute id="0x0001">
+    <sequence>
+      <uuid value="00000000-deca-fade-deca-deafdecacaff"/>
+    </sequence>
+  </attribute>
+  <attribute id="0x0004">
+    <sequence>
+      <sequence>
+        <uuid value="0x0100"/>
+      </sequence>
+      <sequence>
+        <uuid value="0x0003"/>
+        <uint8 value="19"/>
+      </sequence>
+    </sequence>
+  </attribute>
+  <attribute id="0x0009">
+    <sequence>
+      <sequence>
+        <uuid value="0x1101"/>
+        <uint16 value="0x0102"/>
+      </sequence>
+    </sequence>
+  </attribute>
+  <attribute id="0x0100">
+    <text value="Wireless iAP"/>
+  </attribute>
+</record>"#;
+
+    #[derive(Debug, Clone)]
+    pub enum BtStatusEvent {
+        HciReady { adapter_mac: String },
+        PageSent { peer_mac: String },
+        AclConnected { peer_mac: String },
+        Iap2Event { peer_mac: String, event: Iap2Event },
+        Error(String),
+    }
+
+    #[derive(Clone)]
+    pub struct BluezConfig {
+        pub hci: String,
+        pub alias: String,
+        pub bt_cache_path: PathBuf,
+        pub explicit_bt_mac: Option<String>,
+        pub wifi_bssid: [u8; 6],
+        pub wifi_ssid: String,
+        pub wifi_passphrase: String,
+        pub wifi_channel: u8,
+        pub firmware_version: String,
+    }
+
+    /// Runtime handle allowing the AirPlay session to pause BT paging or disconnect BT ACL.
+    #[derive(Clone)]
+    pub struct BluezControl {
+        hci: String,
+        bt_cache_path: PathBuf,
+        wifi_carplay_active: Arc<AtomicBool>,
+        disconnect_req: Arc<Mutex<Option<Option<String>>>>,
+    }
+
+    impl BluezControl {
+        pub fn set_wifi_carplay_active(&self, active: bool) {
+            self.wifi_carplay_active.store(active, Ordering::SeqCst);
+        }
+
+        pub fn request_disconnect(&self, mac: Option<String>, clear_cache: bool) {
+            if clear_cache {
+                clear_bt_last(&self.bt_cache_path);
+            }
+            if let Ok(mut guard) = self.disconnect_req.lock() {
+                *guard = Some(mac);
+            }
+        }
+
+        pub fn hci(&self) -> &str {
+            &self.hci
+        }
+    }
+
+    fn device_path_to_mac(dev_path: &str) -> Option<String> {
+        let tail = dev_path.rsplit('/').next()?;
+        let raw = tail.strip_prefix("dev_")?;
+        let mac = raw.replace('_', ":");
+        parse_mac(&mac)?;
+        Some(mac.to_ascii_uppercase())
+    }
+
+    fn mac_to_device_path(hci: &str, mac: &str) -> String {
+        format!(
+            "/org/bluez/{}/dev_{}",
+            hci,
+            mac.to_ascii_uppercase().replace(':', "_")
+        )
+    }
+
+    /// Starts the BlueZ D-Bus thread (profile + EIR + SSP agent + active reconnect pager).
+    pub fn spawn_bluez_manager<F>(
+        cfg: BluezConfig,
+        mfi: Arc<dyn MfiProvider>,
+        stop: Arc<AtomicBool>,
+        on_status: F,
+    ) -> BluezControl
+    where
+        F: Fn(BtStatusEvent) + Send + Sync + 'static,
+    {
+        let wifi_carplay_active = Arc::new(AtomicBool::new(false));
+        let disconnect_req: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+
+        let control = BluezControl {
+            hci: cfg.hci.clone(),
+            bt_cache_path: cfg.bt_cache_path.clone(),
+            wifi_carplay_active: Arc::clone(&wifi_carplay_active),
+            disconnect_req: Arc::clone(&disconnect_req),
+        };
+
+        let on_status = Arc::new(on_status);
+        thread::Builder::new()
+            .name("cprx-bluez".into())
+            .spawn(move || {
+                run_bluez_loop(cfg, mfi, stop, wifi_carplay_active, disconnect_req, on_status);
+            })
+            .expect("spawn cprx-bluez thread");
+
+        control
+    }
+
+    fn run_bluez_loop(
+        cfg: BluezConfig,
+        mfi: Arc<dyn MfiProvider>,
+        stop: Arc<AtomicBool>,
+        wifi_carplay_active: Arc<AtomicBool>,
+        disconnect_req: Arc<Mutex<Option<Option<String>>>>,
+        on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
+    ) {
+        // Wait up to 15 s for dbus-daemon + bluetoothd to appear during early boot.
+        let conn = loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            match Connection::new_system() {
+                Ok(c) => break c,
+                Err(_) => thread::sleep(Duration::from_millis(250)),
+            }
+        };
+
+        let adapter_path = format!("/org/bluez/{}", cfg.hci);
+        let adapter_mac = loop {
+            if stop.load(Ordering::Relaxed) {
+                return;
+            }
+            let proxy = conn.with_proxy("org.bluez", &adapter_path, Duration::from_secs(2));
+            if let Ok(addr) = proxy.get::<String>("org.bluez.Adapter1", "Address")
+                && parse_mac(&addr).is_some()
+            {
+                let _ = proxy.set("org.bluez.Adapter1", "Powered", true);
+                let _ = proxy.set("org.bluez.Adapter1", "Alias", cfg.alias.clone());
+                let _ = proxy.set("org.bluez.Adapter1", "Pairable", true);
+                let _ = proxy.set("org.bluez.Adapter1", "Discoverable", true);
+                break addr.to_ascii_uppercase();
+            }
+            thread::sleep(Duration::from_millis(250));
+        };
+
+        let adapter_mac_bytes = parse_mac(&adapter_mac).unwrap_or([0u8; 6]);
+        let active_rfcomm = Arc::new(AtomicBool::new(false));
+        let last_connected_mac: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+
+        // Register incoming method call handler for Profile1 and Agent1 BEFORE calling RegisterProfile.
+        {
+            let cfg_c = cfg.clone();
+            let mfi_c = Arc::clone(&mfi);
+            let stop_c = Arc::clone(&stop);
+            let on_status_c = Arc::clone(&on_status);
+            let active_rfcomm_c = Arc::clone(&active_rfcomm);
+            let last_mac_c = Arc::clone(&last_connected_mac);
+            let bt_cache_c = cfg.bt_cache_path.clone();
+
+            conn.start_receive(
+                MatchRule::new_method_call(),
+                Box::new(move |msg, conn| {
+                    let iface = msg.interface().map(|i| i.to_string()).unwrap_or_default();
+                    let member = msg.member().map(|m| m.to_string()).unwrap_or_default();
+
+                    if iface == "org.bluez.Agent1" {
+                        let reply = match member.as_str() {
+                            "RequestPinCode" => msg.method_return().append1("0000"),
+                            "RequestPasskey" => msg.method_return().append1(0u32),
+                            _ => msg.method_return(),
+                        };
+                        let _ = conn.send(reply);
+                        return true;
+                    }
+
+                    if iface == "org.bluez.Profile1" {
+                        if member == "NewConnection" {
+                            let mut iter = msg.iter_init();
+                            let dev_path = iter
+                                .read::<dbus::Path<'_>>()
+                                .map(|p| p.to_string())
+                                .unwrap_or_default();
+                            let owned_fd = iter.read::<OwnedFd>().ok();
+                            let _ = conn.send(msg.method_return());
+
+                            if let Some(ofd) = owned_fd {
+                                let dup_fd = unsafe { libc::dup(ofd.as_raw_fd()) };
+                                if dup_fd >= 0 {
+                                    let peer_mac = device_path_to_mac(&dev_path)
+                                        .unwrap_or_else(|| "00:00:00:00:00:00".into());
+                                    if parse_mac(&peer_mac).is_some()
+                                        && peer_mac != "00:00:00:00:00:00"
+                                    {
+                                        let _ = write_bt_last(&bt_cache_c, &peer_mac);
+                                        if let Ok(mut g) = last_mac_c.lock() {
+                                            *g = Some(peer_mac.clone());
+                                        }
+                                    }
+                                    on_status_c(BtStatusEvent::AclConnected {
+                                        peer_mac: peer_mac.clone(),
+                                    });
+
+                                    let serial = format!(
+                                        "GL{:02X}{:02X}{:02X}{:02X}",
+                                        cfg_c.wifi_bssid[2],
+                                        cfg_c.wifi_bssid[3],
+                                        cfg_c.wifi_bssid[4],
+                                        cfg_c.wifi_bssid[5]
+                                    );
+                                    let sess_cfg = Iap2SessionConfig {
+                                        mode: Iap2TransportMode::BluetoothBootstrap,
+                                        name: cfg_c.alias.clone(),
+                                        model: "Greenlight-Gen1".into(),
+                                        manufacturer: "Greenlight".into(),
+                                        serial,
+                                        firmware_version: cfg_c.firmware_version.clone(),
+                                        hardware_version: "1.0".into(),
+                                        bt_mac: adapter_mac_bytes,
+                                        wifi_bssid: cfg_c.wifi_bssid,
+                                        wifi_ssid: cfg_c.wifi_ssid.clone(),
+                                        wifi_passphrase: cfg_c.wifi_passphrase.clone(),
+                                        wifi_channel: cfg_c.wifi_channel,
+                                        enable_location: false,
+                                        enable_route_guidance: false,
+                                        enable_call_state: false,
+                                    };
+
+                                    let mfi_t = Arc::clone(&mfi_c);
+                                    let stop_t = Arc::clone(&stop_c);
+                                    let on_status_t = Arc::clone(&on_status_c);
+                                    let active_flag = Arc::clone(&active_rfcomm_c);
+                                    active_flag.store(true, Ordering::SeqCst);
+
+                                    let _ = thread::Builder::new()
+                                        .name("cprx-iap2-bt".into())
+                                        .spawn(move || {
+                                            let res = run_rfcomm_session(
+                                                dup_fd,
+                                                sess_cfg,
+                                                mfi_t,
+                                                stop_t,
+                                                |ev| {
+                                                    on_status_t(BtStatusEvent::Iap2Event {
+                                                        peer_mac: peer_mac.clone(),
+                                                        event: ev,
+                                                    });
+                                                },
+                                            );
+                                            if let Err(e) = res {
+                                                on_status_t(BtStatusEvent::Error(format!(
+                                                    "BT iAP2 session error: {e}"
+                                                )));
+                                            }
+                                            active_flag.store(false, Ordering::SeqCst);
+                                        });
+                                }
+                            }
+                        } else {
+                            let _ = conn.send(msg.method_return());
+                        }
+                        return true;
+                    }
+                    true
+                }),
+            );
+        }
+
+        // Register SSP Agent1
+        let bluez_root = conn.with_proxy("org.bluez", "/org/bluez", Duration::from_secs(3));
+        if let Ok(agent_path) = dbus::Path::new(AGENT_PATH) {
+            let _: Result<(), _> = bluez_root.method_call(
+                "org.bluez.AgentManager1",
+                "RegisterAgent",
+                (agent_path.clone(), "NoInputNoOutput"),
+            );
+            let _: Result<(), _> = bluez_root.method_call(
+                "org.bluez.AgentManager1",
+                "RequestDefaultAgent",
+                (agent_path,),
+            );
+        }
+
+        // Register iAP2 Accessory Server Profile (channel 19 + SDP XML)
+        if let Ok(prof_path) = dbus::Path::new(IAP2_PROFILE_PATH) {
+            let mut opts: PropMap = HashMap::new();
+            opts.insert("Role".into(), Variant(Box::new("server".to_string()) as Box<dyn RefArg>));
+            opts.insert("Channel".into(), Variant(Box::new(IAP2_RFCOMM_CHANNEL) as Box<dyn RefArg>));
+            opts.insert("RequireAuthentication".into(), Variant(Box::new(true) as Box<dyn RefArg>));
+            opts.insert("RequireAuthorization".into(), Variant(Box::new(false) as Box<dyn RefArg>));
+            opts.insert("AutoConnect".into(), Variant(Box::new(true) as Box<dyn RefArg>));
+            opts.insert(
+                "ServiceRecord".into(),
+                Variant(Box::new(IAP2_SDP_XML.to_string()) as Box<dyn RefArg>),
+            );
+            if let Err(e) = bluez_root.method_call::<(), _, _, _>(
+                "org.bluez.ProfileManager1",
+                "RegisterProfile",
+                (prof_path, IAP2_ACCESSORY_UUID, opts),
+            ) {
+                on_status(BtStatusEvent::Error(format!("RegisterProfile iAP2 failed: {e}")));
+            }
+        }
+
+        // Register CarPlay EIR UUID so iOS Settings -> General -> CarPlay discovers the head unit
+        if let Ok(eir_path) = dbus::Path::new(CARPLAY_EIR_PROFILE_PATH) {
+            let mut eir_opts: PropMap = HashMap::new();
+            eir_opts.insert("Role".into(), Variant(Box::new("server".to_string()) as Box<dyn RefArg>));
+            eir_opts.insert("Name".into(), Variant(Box::new("CarPlay".to_string()) as Box<dyn RefArg>));
+            let _: Result<(), _> = bluez_root.method_call(
+                "org.bluez.ProfileManager1",
+                "RegisterProfile",
+                (eir_path, CARPLAY_ACCESSORY_EIR_UUID, eir_opts),
+            );
+        }
+
+        on_status(BtStatusEvent::HciReady {
+            adapter_mac: adapter_mac.clone(),
+        });
+
+        // Main D-Bus dispatch + stepped active BT pager loop
+        let backoff_ms: [u64; 5] = [0, 650, 1300, 2200, 3200];
+        let mut backoff_idx: usize = 0;
+        let mut next_page_at = Instant::now();
+        let mut prev_wifi_active = false;
+
+        while !stop.load(Ordering::Relaxed) {
+            let _ = conn.process(Duration::from_millis(100));
+
+            let wifi_now = wifi_carplay_active.load(Ordering::Relaxed);
+            if wifi_now != prev_wifi_active {
+                prev_wifi_active = wifi_now;
+                let adapter_proxy =
+                    conn.with_proxy("org.bluez", &adapter_path, Duration::from_secs(1));
+                // Disable BT discoverability while Wi-Fi CarPlay is live to preserve 2.4 GHz airtime
+                let _ = adapter_proxy.set("org.bluez.Adapter1", "Discoverable", !wifi_now);
+                if !wifi_now {
+                    backoff_idx = 0;
+                    next_page_at = Instant::now() + Duration::from_millis(500);
+                }
+            }
+
+            // Honor explicit Bluetooth disconnect requests (disableBluetooth / DisconnectSession)
+            let pending_disc = disconnect_req
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            if let Some(target_mac_opt) = pending_disc {
+                let target_mac = target_mac_opt
+                    .or_else(|| last_connected_mac.lock().ok().and_then(|g| g.clone()))
+                    .or_else(|| read_bt_last(&cfg.bt_cache_path));
+                if let Some(mac) = target_mac {
+                    let dev_path = mac_to_device_path(&cfg.hci, &mac);
+                    let dev_proxy = conn.with_proxy("org.bluez", &dev_path, Duration::from_secs(2));
+                    let _: Result<(), _> = dev_proxy.method_call("org.bluez.Device1", "Disconnect", ());
+                }
+            }
+
+            // Race-free active BT paging toward cached/bonded iPhone when Wi-Fi CarPlay is idle
+            if !wifi_now
+                && !active_rfcomm.load(Ordering::Relaxed)
+                && Instant::now() >= next_page_at
+            {
+                let target = read_bt_last(&cfg.bt_cache_path)
+                    .or_else(|| cfg.explicit_bt_mac.clone())
+                    .or_else(|| {
+                        list_bonded_peers(Path::new("/var/lib/bluetooth"), &adapter_mac)
+                            .into_iter()
+                            .next()
+                    });
+
+                if let Some(peer_mac) = target {
+                    let dev_path = mac_to_device_path(&cfg.hci, &peer_mac);
+                    let dev_proxy = conn.with_proxy("org.bluez", &dev_path, Duration::from_millis(4500));
+                    on_status(BtStatusEvent::PageSent {
+                        peer_mac: peer_mac.clone(),
+                    });
+                    let res: Result<(), dbus::Error> =
+                        dev_proxy.method_call("org.bluez.Device1", "Connect", ());
+                    let err_msg = res.err().map(|e| e.to_string()).unwrap_or_default();
+                    if err_msg.contains("InProgress") || err_msg.contains("busy") {
+                        // Yield 900 ms so inbound iPhone ACL connection wins cleanly
+                        next_page_at = Instant::now() + Duration::from_millis(900);
+                    } else if err_msg.contains("Authentication") || err_msg.contains("UnknownObject") {
+                        next_page_at = Instant::now() + Duration::from_secs(5);
+                    } else {
+                        let wait = backoff_ms
+                            .get(backoff_idx)
+                            .copied()
+                            .unwrap_or(5000);
+                        backoff_idx = (backoff_idx + 1).min(backoff_ms.len());
+                        next_page_at = Instant::now() + Duration::from_millis(wait.max(650));
+                    }
+                } else {
+                    next_page_at = Instant::now() + Duration::from_secs(2);
+                }
+            }
+        }
+    }
+}
