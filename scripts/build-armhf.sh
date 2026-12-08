@@ -4,7 +4,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 IMAGE="${CPRXD_DOCKER_IMAGE:-greenlight-rust-armhf:latest}"
 OUT_BIN="${1:-$ROOT_DIR/target-armhf/cprxd}"
-FEATURES="${CPRXD_FEATURES:-bluez-dbus}"
+FEATURES="${CPRXD_FEATURES:-bluez-dbus,arm-neon}"
 
 mkdir -p "$(dirname "$OUT_BIN")"
 
@@ -14,7 +14,7 @@ docker run --rm \
   -v greenlight-cargo-reg:/root/.cargo/registry \
   -w /work \
   -e CARGO_TARGET_DIR=/target \
-  -e RUSTFLAGS="-C target-cpu=cortex-a9 -C target-feature=+neon" \
+  -e RUSTFLAGS="-C target-cpu=cortex-a9" \
   "$IMAGE" \
   sh -eu -c "
     cargo build --release --target armv7-unknown-linux-gnueabihf -p cprxd --features '$FEATURES'

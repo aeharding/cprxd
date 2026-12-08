@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+arm-neon = []
+
 [dependencies]
 cprx-hap.workspace = true
 cprx-hid.workspace = true

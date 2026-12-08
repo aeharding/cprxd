@@ -200,85 +200,26 @@ pub fn chacha20_xor_scalar(
     block.zeroize();
 }
 
-#[cfg(all(target_arch = "arm", target_feature = "neon"))]
+#[cfg(all(target_arch = "arm", feature = "arm-neon"))]
 mod neon {
     use super::*;
-    use core::arch::arm::*;
+    use core::arch::asm;
+    use std::sync::atomic::{AtomicU8, Ordering};
 
-    #[inline(always)]
-    unsafe fn rotl16(x: uint32x4_t) -> uint32x4_t {
-        unsafe { vreinterpretq_u32_u16(vrev32q_u16(vreinterpretq_u16_u32(x))) }
-    }
+    const HWCAP_NEON: libc::c_ulong = 1 << 12;
+    static NEON_HWCAP_CACHE: AtomicU8 = AtomicU8::new(0);
 
-    #[inline(always)]
-    unsafe fn rotl12(x: uint32x4_t) -> uint32x4_t {
-        unsafe { vsriq_n_u32::<20>(vshlq_n_u32::<12>(x), x) }
-    }
-
-    #[inline(always)]
-    unsafe fn rotl8(x: uint32x4_t) -> uint32x4_t {
-        unsafe { vsriq_n_u32::<24>(vshlq_n_u32::<8>(x), x) }
-    }
-
-    #[inline(always)]
-    unsafe fn rotl7(x: uint32x4_t) -> uint32x4_t {
-        unsafe { vsriq_n_u32::<25>(vshlq_n_u32::<7>(x), x) }
-    }
-
-    #[inline(always)]
-    unsafe fn half_round(
-        r0: &mut uint32x4_t,
-        r1: &mut uint32x4_t,
-        r2: &mut uint32x4_t,
-        r3: &mut uint32x4_t,
-    ) {
-        unsafe {
-            *r0 = vaddq_u32(*r0, *r1);
-            *r3 = rotl16(veorq_u32(*r3, *r0));
-            *r2 = vaddq_u32(*r2, *r3);
-            *r1 = rotl12(veorq_u32(*r1, *r2));
-            *r0 = vaddq_u32(*r0, *r1);
-            *r3 = rotl8(veorq_u32(*r3, *r0));
-            *r2 = vaddq_u32(*r2, *r3);
-            *r1 = rotl7(veorq_u32(*r1, *r2));
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn diag_shift(r1: &mut uint32x4_t, r2: &mut uint32x4_t, r3: &mut uint32x4_t) {
-        unsafe {
-            *r1 = vextq_u32::<1>(*r1, *r1);
-            *r2 = vextq_u32::<2>(*r2, *r2);
-            *r3 = vextq_u32::<3>(*r3, *r3);
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn undiag_shift(r1: &mut uint32x4_t, r2: &mut uint32x4_t, r3: &mut uint32x4_t) {
-        unsafe {
-            *r1 = vextq_u32::<3>(*r1, *r1);
-            *r2 = vextq_u32::<2>(*r2, *r2);
-            *r3 = vextq_u32::<1>(*r3, *r3);
-        }
-    }
-
-    #[inline(always)]
-    unsafe fn xor_store_64(
-        ptr: *mut u8,
-        r0: uint32x4_t,
-        r1: uint32x4_t,
-        r2: uint32x4_t,
-        r3: uint32x4_t,
-    ) {
-        unsafe {
-            let p0 = vld1q_u8(ptr);
-            let p1 = vld1q_u8(ptr.add(16));
-            let p2 = vld1q_u8(ptr.add(32));
-            let p3 = vld1q_u8(ptr.add(48));
-            vst1q_u8(ptr, veorq_u8(p0, vreinterpretq_u8_u32(r0)));
-            vst1q_u8(ptr.add(16), veorq_u8(p1, vreinterpretq_u8_u32(r1)));
-            vst1q_u8(ptr.add(32), veorq_u8(p2, vreinterpretq_u8_u32(r2)));
-            vst1q_u8(ptr.add(48), veorq_u8(p3, vreinterpretq_u8_u32(r3)));
+    #[inline]
+    pub fn runtime_neon_available() -> bool {
+        match NEON_HWCAP_CACHE.load(Ordering::Relaxed) {
+            2 => true,
+            1 => false,
+            _ => {
+                let hwcap = unsafe { libc::getauxval(libc::AT_HWCAP) };
+                let ok = (hwcap & HWCAP_NEON) != 0;
+                NEON_HWCAP_CACHE.store(if ok { 2 } else { 1 }, Ordering::Relaxed);
+                ok
+            }
         }
     }
 
@@ -290,150 +231,263 @@ mod neon {
     ) {
         let init = load_state(key, counter, nonce);
         unsafe {
-            let s0 = vld1q_u32(init.as_ptr());
-            let s1 = vld1q_u32(init.as_ptr().add(4));
-            let s2 = vld1q_u32(init.as_ptr().add(8));
-            let s3 = vld1q_u32(init.as_ptr().add(12));
-
-            let (mut r0, mut r1, mut r2, mut r3) = (s0, s1, s2, s3);
-            for _ in 0..10 {
-                half_round(&mut r0, &mut r1, &mut r2, &mut r3);
-                diag_shift(&mut r1, &mut r2, &mut r3);
-                half_round(&mut r0, &mut r1, &mut r2, &mut r3);
-                undiag_shift(&mut r1, &mut r2, &mut r3);
-            }
-            r0 = vaddq_u32(r0, s0);
-            r1 = vaddq_u32(r1, s1);
-            r2 = vaddq_u32(r2, s2);
-            r3 = vaddq_u32(r3, s3);
-
-            vst1q_u8(out.as_mut_ptr(), vreinterpretq_u8_u32(r0));
-            vst1q_u8(out.as_mut_ptr().add(16), vreinterpretq_u8_u32(r1));
-            vst1q_u8(out.as_mut_ptr().add(32), vreinterpretq_u8_u32(r2));
-            vst1q_u8(out.as_mut_ptr().add(48), vreinterpretq_u8_u32(r3));
+            asm!(
+                ".fpu neon",
+                "vld1.32 {{q4, q5}}, [{init}]!",
+                "vld1.32 {{q6, q7}}, [{init}]",
+                "vmov q0, q4",
+                "vmov q1, q5",
+                "vmov q2, q6",
+                "vmov q3, q7",
+                "2:",
+                // Column round
+                "vadd.i32 q0, q0, q1",
+                "veor q3, q3, q0",
+                "vrev32.16 q3, q3",
+                "vadd.i32 q2, q2, q3",
+                "veor q1, q1, q2",
+                "vshl.u32 q12, q1, #12",
+                "vshr.u32 q1, q1, #20",
+                "vorr q1, q1, q12",
+                "vadd.i32 q0, q0, q1",
+                "veor q3, q3, q0",
+                "vshl.u32 q12, q3, #8",
+                "vshr.u32 q3, q3, #24",
+                "vorr q3, q3, q12",
+                "vadd.i32 q2, q2, q3",
+                "veor q1, q1, q2",
+                "vshl.u32 q12, q1, #7",
+                "vshr.u32 q1, q1, #25",
+                "vorr q1, q1, q12",
+                // Diagonal shift
+                "vext.8 q1, q1, q1, #4",
+                "vext.8 q2, q2, q2, #8",
+                "vext.8 q3, q3, q3, #12",
+                // Diagonal round
+                "vadd.i32 q0, q0, q1",
+                "veor q3, q3, q0",
+                "vrev32.16 q3, q3",
+                "vadd.i32 q2, q2, q3",
+                "veor q1, q1, q2",
+                "vshl.u32 q12, q1, #12",
+                "vshr.u32 q1, q1, #20",
+                "vorr q1, q1, q12",
+                "vadd.i32 q0, q0, q1",
+                "veor q3, q3, q0",
+                "vshl.u32 q12, q3, #8",
+                "vshr.u32 q3, q3, #24",
+                "vorr q3, q3, q12",
+                "vadd.i32 q2, q2, q3",
+                "veor q1, q1, q2",
+                "vshl.u32 q12, q1, #7",
+                "vshr.u32 q1, q1, #25",
+                "vorr q1, q1, q12",
+                // Undiagonal shift
+                "vext.8 q1, q1, q1, #12",
+                "vext.8 q2, q2, q2, #8",
+                "vext.8 q3, q3, q3, #4",
+                "subs {cnt}, {cnt}, #1",
+                "bne 2b",
+                // Feed-forward add & store
+                "vadd.i32 q0, q0, q4",
+                "vadd.i32 q1, q1, q5",
+                "vadd.i32 q2, q2, q6",
+                "vadd.i32 q3, q3, q7",
+                "vst1.8 {{q0, q1}}, [{out}]!",
+                "vst1.8 {{q2, q3}}, [{out}]",
+                init = inout(reg) init.as_ptr() => _,
+                out = inout(reg) out.as_mut_ptr() => _,
+                cnt = inout(reg) 10u32 => _,
+                out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+                out("q4") _, out("q5") _, out("q6") _, out("q7") _,
+                out("q12") _,
+                options(nostack),
+            );
         }
     }
 
-    /// 2-block-interleaved ARMv7 NEON ChaCha20 XOR (hides Cortex-A9 NEON latency with 0 spills).
+    /// 2-block-interleaved ARMv7 NEON ChaCha20 XOR (all 16 Q-registers, 0 stack spills).
+    #[inline(never)]
+    unsafe fn chacha20_xor_128_loop(init: &[u32; 16], data_ptr: *mut u8, n128: usize) {
+        let one: [u32; 4] = [1, 0, 0, 0];
+        unsafe {
+            asm!(
+                ".fpu neon",
+                "vld1.32 {{q4, q5}}, [{init}]!",
+                "vld1.32 {{q6, q7}}, [{init}]",
+                "vld1.32 {{q14}}, [{one}]",
+                "3:",
+                "vadd.i32 q15, q7, q14",
+                "vmov q0, q4",
+                "vmov q8, q4",
+                "vmov q1, q5",
+                "vmov q9, q5",
+                "vmov q2, q6",
+                "vmov q10, q6",
+                "vmov q3, q7",
+                "vmov q11, q15",
+                "mov {rcnt}, #10",
+                "4:",
+                // Interleaved column round (Block A: q0..q3, Block B: q8..q11)
+                "vadd.i32 q0, q0, q1",
+                "vadd.i32 q8, q8, q9",
+                "veor q3, q3, q0",
+                "veor q11, q11, q8",
+                "vrev32.16 q3, q3",
+                "vrev32.16 q11, q11",
+                "vadd.i32 q2, q2, q3",
+                "vadd.i32 q10, q10, q11",
+                "veor q1, q1, q2",
+                "veor q9, q9, q10",
+                "vshl.u32 q12, q1, #12",
+                "vshl.u32 q13, q9, #12",
+                "vshr.u32 q1, q1, #20",
+                "vshr.u32 q9, q9, #20",
+                "vorr q1, q1, q12",
+                "vorr q9, q9, q13",
+                "vadd.i32 q0, q0, q1",
+                "vadd.i32 q8, q8, q9",
+                "veor q3, q3, q0",
+                "veor q11, q11, q8",
+                "vshl.u32 q12, q3, #8",
+                "vshl.u32 q13, q11, #8",
+                "vshr.u32 q3, q3, #24",
+                "vshr.u32 q11, q11, #24",
+                "vorr q3, q3, q12",
+                "vorr q11, q11, q13",
+                "vadd.i32 q2, q2, q3",
+                "vadd.i32 q10, q10, q11",
+                "veor q1, q1, q2",
+                "veor q9, q9, q10",
+                "vshl.u32 q12, q1, #7",
+                "vshl.u32 q13, q9, #7",
+                "vshr.u32 q1, q1, #25",
+                "vshr.u32 q9, q9, #25",
+                "vorr q1, q1, q12",
+                "vorr q9, q9, q13",
+                // Diagonal shift
+                "vext.8 q1, q1, q1, #4",
+                "vext.8 q9, q9, q9, #4",
+                "vext.8 q2, q2, q2, #8",
+                "vext.8 q10, q10, q10, #8",
+                "vext.8 q3, q3, q3, #12",
+                "vext.8 q11, q11, q11, #12",
+                // Interleaved diagonal round
+                "vadd.i32 q0, q0, q1",
+                "vadd.i32 q8, q8, q9",
+                "veor q3, q3, q0",
+                "veor q11, q11, q8",
+                "vrev32.16 q3, q3",
+                "vrev32.16 q11, q11",
+                "vadd.i32 q2, q2, q3",
+                "vadd.i32 q10, q10, q11",
+                "veor q1, q1, q2",
+                "veor q9, q9, q10",
+                "vshl.u32 q12, q1, #12",
+                "vshl.u32 q13, q9, #12",
+                "vshr.u32 q1, q1, #20",
+                "vshr.u32 q9, q9, #20",
+                "vorr q1, q1, q12",
+                "vorr q9, q9, q13",
+                "vadd.i32 q0, q0, q1",
+                "vadd.i32 q8, q8, q9",
+                "veor q3, q3, q0",
+                "veor q11, q11, q8",
+                "vshl.u32 q12, q3, #8",
+                "vshl.u32 q13, q11, #8",
+                "vshr.u32 q3, q3, #24",
+                "vshr.u32 q11, q11, #24",
+                "vorr q3, q3, q12",
+                "vorr q11, q11, q13",
+                "vadd.i32 q2, q2, q3",
+                "vadd.i32 q10, q10, q11",
+                "veor q1, q1, q2",
+                "veor q9, q9, q10",
+                "vshl.u32 q12, q1, #7",
+                "vshl.u32 q13, q9, #7",
+                "vshr.u32 q1, q1, #25",
+                "vshr.u32 q9, q9, #25",
+                "vorr q1, q1, q12",
+                "vorr q9, q9, q13",
+                // Undiagonal shift
+                "vext.8 q1, q1, q1, #12",
+                "vext.8 q9, q9, q9, #12",
+                "vext.8 q2, q2, q2, #8",
+                "vext.8 q10, q10, q10, #8",
+                "vext.8 q3, q3, q3, #4",
+                "vext.8 q11, q11, q11, #4",
+                "subs {rcnt}, {rcnt}, #1",
+                "bne 4b",
+                // Feed-forward add
+                "vadd.i32 q0, q0, q4",
+                "vadd.i32 q8, q8, q4",
+                "vadd.i32 q1, q1, q5",
+                "vadd.i32 q9, q9, q5",
+                "vadd.i32 q2, q2, q6",
+                "vadd.i32 q10, q10, q6",
+                "vadd.i32 q3, q3, q7",
+                "vadd.i32 q11, q11, q15",
+                // XOR and store 128 bytes
+                "vld1.8 {{q12, q13}}, [{ptr}]",
+                "veor q0, q0, q12",
+                "veor q1, q1, q13",
+                "vst1.8 {{q0, q1}}, [{ptr}]!",
+                "vld1.8 {{q12, q13}}, [{ptr}]",
+                "veor q2, q2, q12",
+                "veor q3, q3, q13",
+                "vst1.8 {{q2, q3}}, [{ptr}]!",
+                "vld1.8 {{q12, q13}}, [{ptr}]",
+                "veor q8, q8, q12",
+                "veor q9, q9, q13",
+                "vst1.8 {{q8, q9}}, [{ptr}]!",
+                "vld1.8 {{q12, q13}}, [{ptr}]",
+                "veor q10, q10, q12",
+                "veor q11, q11, q13",
+                "vst1.8 {{q10, q11}}, [{ptr}]!",
+                // Advance block counter by 2 (s3_a = s3_b + 1)
+                "vadd.i32 q7, q15, q14",
+                "subs {n128}, {n128}, #1",
+                "bne 3b",
+                init = inout(reg) init.as_ptr() => _,
+                one = in(reg) one.as_ptr(),
+                ptr = inout(reg) data_ptr => _,
+                n128 = inout(reg) n128 => _,
+                rcnt = out(reg) _,
+                out("q0") _, out("q1") _, out("q2") _, out("q3") _,
+                out("q4") _, out("q5") _, out("q6") _, out("q7") _,
+                out("q8") _, out("q9") _, out("q10") _, out("q11") _,
+                out("q12") _, out("q13") _, out("q14") _, out("q15") _,
+                options(nostack),
+            );
+        }
+    }
+
     pub fn chacha20_xor_neon(
         key: &[u8; KEY_LEN],
         mut counter: u32,
         nonce: &[u8; NONCE_LEN],
         data: &mut [u8],
     ) {
-        let init = load_state(key, counter, nonce);
-        unsafe {
-            let s0 = vld1q_u32(init.as_ptr());
-            let s1 = vld1q_u32(init.as_ptr().add(4));
-            let s2 = vld1q_u32(init.as_ptr().add(8));
-            let mut s3_a = vld1q_u32(init.as_ptr().add(12));
-            let one_arr: [u32; 4] = [1, 0, 0, 0];
-            let two_arr: [u32; 4] = [2, 0, 0, 0];
-            let one = vld1q_u32(one_arr.as_ptr());
-            let two = vld1q_u32(two_arr.as_ptr());
-
-            let mut off = 0usize;
-            while off + 128 <= data.len() {
-                let s3_b = vaddq_u32(s3_a, one);
-
-                let (mut a0, mut a1, mut a2, mut a3) = (s0, s1, s2, s3_a);
-                let (mut b0, mut b1, mut b2, mut b3) = (s0, s1, s2, s3_b);
-
-                for _ in 0..10 {
-                    // Column round interleaved across block A and block B
-                    a0 = vaddq_u32(a0, a1);
-                    b0 = vaddq_u32(b0, b1);
-                    a3 = rotl16(veorq_u32(a3, a0));
-                    b3 = rotl16(veorq_u32(b3, b0));
-
-                    a2 = vaddq_u32(a2, a3);
-                    b2 = vaddq_u32(b2, b3);
-                    a1 = rotl12(veorq_u32(a1, a2));
-                    b1 = rotl12(veorq_u32(b1, b2));
-
-                    a0 = vaddq_u32(a0, a1);
-                    b0 = vaddq_u32(b0, b1);
-                    a3 = rotl8(veorq_u32(a3, a0));
-                    b3 = rotl8(veorq_u32(b3, b0));
-
-                    a2 = vaddq_u32(a2, a3);
-                    b2 = vaddq_u32(b2, b3);
-                    a1 = rotl7(veorq_u32(a1, a2));
-                    b1 = rotl7(veorq_u32(b1, b2));
-
-                    diag_shift(&mut a1, &mut a2, &mut a3);
-                    diag_shift(&mut b1, &mut b2, &mut b3);
-
-                    // Diagonal round interleaved across block A and block B
-                    a0 = vaddq_u32(a0, a1);
-                    b0 = vaddq_u32(b0, b1);
-                    a3 = rotl16(veorq_u32(a3, a0));
-                    b3 = rotl16(veorq_u32(b3, b0));
-
-                    a2 = vaddq_u32(a2, a3);
-                    b2 = vaddq_u32(b2, b3);
-                    a1 = rotl12(veorq_u32(a1, a2));
-                    b1 = rotl12(veorq_u32(b1, b2));
-
-                    a0 = vaddq_u32(a0, a1);
-                    b0 = vaddq_u32(b0, b1);
-                    a3 = rotl8(veorq_u32(a3, a0));
-                    b3 = rotl8(veorq_u32(b3, b0));
-
-                    a2 = vaddq_u32(a2, a3);
-                    b2 = vaddq_u32(b2, b3);
-                    a1 = rotl7(veorq_u32(a1, a2));
-                    b1 = rotl7(veorq_u32(b1, b2));
-
-                    undiag_shift(&mut a1, &mut a2, &mut a3);
-                    undiag_shift(&mut b1, &mut b2, &mut b3);
-                }
-
-                a0 = vaddq_u32(a0, s0);
-                a1 = vaddq_u32(a1, s1);
-                a2 = vaddq_u32(a2, s2);
-                a3 = vaddq_u32(a3, s3_a);
-
-                b0 = vaddq_u32(b0, s0);
-                b1 = vaddq_u32(b1, s1);
-                b2 = vaddq_u32(b2, s2);
-                b3 = vaddq_u32(b3, s3_b);
-
-                let ptr = data.as_mut_ptr().add(off);
-                xor_store_64(ptr, a0, a1, a2, a3);
-                xor_store_64(ptr.add(64), b0, b1, b2, b3);
-
-                s3_a = vaddq_u32(s3_a, two);
-                counter = counter.wrapping_add(2);
-                off += 128;
+        let mut off = 0usize;
+        let n128 = data.len() / 128;
+        if n128 > 0 {
+            let init = load_state(key, counter, nonce);
+            unsafe {
+                chacha20_xor_128_loop(&init, data.as_mut_ptr(), n128);
             }
-
-            if off + 64 <= data.len() {
-                let (mut r0, mut r1, mut r2, mut r3) = (s0, s1, s2, s3_a);
-                for _ in 0..10 {
-                    half_round(&mut r0, &mut r1, &mut r2, &mut r3);
-                    diag_shift(&mut r1, &mut r2, &mut r3);
-                    half_round(&mut r0, &mut r1, &mut r2, &mut r3);
-                    undiag_shift(&mut r1, &mut r2, &mut r3);
-                }
-                r0 = vaddq_u32(r0, s0);
-                r1 = vaddq_u32(r1, s1);
-                r2 = vaddq_u32(r2, s2);
-                r3 = vaddq_u32(r3, s3_a);
-
-                xor_store_64(data.as_mut_ptr().add(off), r0, r1, r2, r3);
-                counter = counter.wrapping_add(1);
-                off += 64;
+            off = n128 * 128;
+            counter = counter.wrapping_add((n128 * 2) as u32);
+        }
+        while off < data.len() {
+            let mut tail_block = [0u8; 64];
+            chacha20_block_neon(key, counter, nonce, &mut tail_block);
+            counter = counter.wrapping_add(1);
+            let take = (data.len() - off).min(64);
+            for (b, &k) in data[off..off + take].iter_mut().zip(tail_block.iter()) {
+                *b ^= k;
             }
-
-            if off < data.len() {
-                let mut tail_block = [0u8; 64];
-                chacha20_block_neon(key, counter, nonce, &mut tail_block);
-                for (b, &k) in data[off..].iter_mut().zip(tail_block.iter()) {
-                    *b ^= k;
-                }
-                tail_block.zeroize();
-            }
+            tail_block.zeroize();
+            off += take;
         }
     }
 }
@@ -445,31 +499,38 @@ pub fn chacha20_block_bytes(
     nonce: &[u8; NONCE_LEN],
     out: &mut [u8; 64],
 ) {
-    #[cfg(all(target_arch = "arm", target_feature = "neon"))]
+    #[cfg(all(target_arch = "arm", feature = "arm-neon"))]
     {
-        neon::chacha20_block_neon(key, counter, nonce, out);
+        if neon::runtime_neon_available() {
+            neon::chacha20_block_neon(key, counter, nonce, out);
+            return;
+        }
     }
-    #[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
-    {
-        chacha20_block_scalar(key, counter, nonce, out);
-    }
+    chacha20_block_scalar(key, counter, nonce, out);
 }
 
 #[inline]
 pub fn chacha20_xor(key: &[u8; KEY_LEN], counter: u32, nonce: &[u8; NONCE_LEN], data: &mut [u8]) {
-    #[cfg(all(target_arch = "arm", target_feature = "neon"))]
+    #[cfg(all(target_arch = "arm", feature = "arm-neon"))]
     {
-        neon::chacha20_xor_neon(key, counter, nonce, data);
+        if neon::runtime_neon_available() {
+            neon::chacha20_xor_neon(key, counter, nonce, data);
+            return;
+        }
     }
-    #[cfg(not(all(target_arch = "arm", target_feature = "neon")))]
-    {
-        chacha20_xor_scalar(key, counter, nonce, data);
-    }
+    chacha20_xor_scalar(key, counter, nonce, data);
 }
 
-/// Returns `true` when compiled with the ARMv7 NEON ChaCha20 backend active.
-pub const fn neon_enabled() -> bool {
-    cfg!(all(target_arch = "arm", target_feature = "neon"))
+/// Returns `true` when compiled with `arm-neon` and the CPU advertises `HWCAP_NEON`.
+pub fn neon_enabled() -> bool {
+    #[cfg(all(target_arch = "arm", feature = "arm-neon"))]
+    {
+        neon::runtime_neon_available()
+    }
+    #[cfg(not(all(target_arch = "arm", feature = "arm-neon")))]
+    {
+        false
+    }
 }
 
 /// Runs runtime self-tests verifying RFC 8439 ChaCha20-Poly1305 vectors and exact

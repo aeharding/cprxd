@@ -201,10 +201,10 @@ fn sign_challenge_on_bus<B: MfiBus>(bus: &mut B, challenge: &[u8]) -> Result<Vec
     bus.write_reg(REG_AUTH_CTRL_STATUS, &[0x01])?;
 
     // CP 2.0C typically computes RSA-1024 PKCS#1 v1.5 in 15-35 ms.
-    bus.sign_wait(Duration::from_millis(20));
+    bus.sign_wait(Duration::from_millis(15));
 
     let mut last_status = 0u8;
-    for _ in 0..40 {
+    for _ in 0..100 {
         let mut status = [0u8; 1];
         bus.read_reg(REG_AUTH_CTRL_STATUS, &mut status)?;
         last_status = status[0];
@@ -228,7 +228,7 @@ fn sign_challenge_on_bus<B: MfiBus>(bus: &mut B, challenge: &[u8]) -> Result<Vec
             bus.read_reg(REG_CHALLENGE_RESP_DATA, &mut sig)?;
             return Ok(sig);
         }
-        bus.sign_wait(Duration::from_millis(5));
+        bus.sign_wait(Duration::from_millis(2));
     }
 
     Err(MfiError::SignTimeout { last_status })
@@ -242,8 +242,9 @@ pub mod linux {
 
     const I2C_RDWR: libc::c_ulong = 0x0707;
     const I2C_M_RD: u16 = 0x0001;
-    const MAX_NACK_RETRIES: usize = 80;
-    const NACK_RETRY_SLEEP: Duration = Duration::from_millis(5);
+    const MAX_NACK_RETRIES: usize = 150;
+    const NACK_RETRY_SLEEP: Duration = Duration::from_millis(1);
+    const SELECT_TO_READ_DELAY: Duration = Duration::from_micros(500);
 
     #[repr(C)]
     struct I2cMsg {
@@ -348,6 +349,8 @@ pub mod linux {
                     std::io::Error::last_os_error()
                 )));
             }
+            // MFi 2.0C needs ~500 us turnaround after register select to ACK on try #1
+            thread::sleep(SELECT_TO_READ_DELAY);
             for _ in 0..MAX_NACK_RETRIES {
                 if self.xfer_one(I2C_M_RD, buf).is_ok() {
                     return Ok(());

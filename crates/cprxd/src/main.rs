@@ -173,6 +173,23 @@ fn main() -> ExitCode {
     log::set_verbose(cfg.verbose);
 
     let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!(
+            "cprxd {} (GPL-3.0-or-later)\n\
+             Clean-room Wireless CarPlay Receiver Daemon\n\n\
+             USAGE:\n\
+               cprxd [OPTIONS]\n\n\
+             OPTIONS:\n\
+               -h, --help            Print this usage message and exit\n\
+               -V, --version         Print version and NEON status\n\
+               --self-test           Run NEON ChaCha20-Poly1305 + MFi 2.0C self-tests\n\
+               --self-test-neon      Run ChaCha20-Poly1305 vector & throughput self-test\n\
+               --self-test-mfi       Run MFi 2.0C I2C certificate & signing self-test\n\n\
+             Configured via GL_* / GREENLIGHT_* environment variables.",
+            env!("CARGO_PKG_VERSION")
+        );
+        return ExitCode::SUCCESS;
+    }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!(
             "cprxd {} (GPL-3.0-or-later, neon={})",

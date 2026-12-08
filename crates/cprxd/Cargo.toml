@@ -7,6 +7,7 @@ license.workspace = true
 [features]
 default = []
 bluez-dbus = ["cprx-iap2/bluez-dbus"]
+arm-neon = ["cprx-hap/arm-neon", "cprx-media/arm-neon"]
 
 [dependencies]
 cprx-hap.workspace = true

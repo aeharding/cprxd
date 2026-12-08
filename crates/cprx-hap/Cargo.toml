@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+arm-neon = []
+
 [dependencies]
 aes.workspace = true
 cprx-mfi.workspace = true
@@ -12,6 +16,7 @@ ed25519-dalek.workspace = true
 getrandom.workspace = true
 hkdf.workspace = true
 hmac.workspace = true
+libc.workspace = true
 num-bigint.workspace = true
 poly1305.workspace = true
 serde.workspace = true
