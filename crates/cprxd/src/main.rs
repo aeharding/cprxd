@@ -10,12 +10,14 @@ mod session;
 use config::EnvConfig;
 use cprx_hap::aead;
 use cprx_hap::store::PairingStore;
+use cprx_hid::resampler::TouchResamplerConfig;
+use cprx_hid::udp_bridge::{DEFAULT_HID_UDP_ADDR, spawn_hid_udp_bridge};
 use cprx_iap2::bt_cache::parse_mac;
 use cprx_mfi::MfiProvider;
 use cprx_rtsp::mdns::MdnsServiceConfig;
 use cprx_rtsp::netinfo::{parse_mac_str, query_iface};
 use cprx_rtsp::server::{ActiveSessionControl, spawn_rtsp_server};
-use session::{DaemonRtspCallbacks, SharedRuntimeState, spawn_continuity_loop};
+use session::{DaemonRtspCallbacks, HidBridgeSink, SharedRuntimeState, spawn_continuity_loop};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -253,6 +255,34 @@ fn main() -> ExitCode {
 
     // 1. Start Continuity NDJSON IPC client loop (/run/greenlight/carplay-continuity.sock)
     spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop));
+
+    // 1b. Start 127.0.0.1:49876 UDP HID bridge + 50->60 Hz PLL-locked PWL-EMA touch resampler
+    let rs_cfg = TouchResamplerConfig {
+        enabled: cfg.touch_resample,
+        multitouch: cfg.hid_mt,
+        latency_us: cfg.touch_rs_latency_us,
+        max_pred_us: cfg.touch_rs_max_pred_us,
+    };
+    if let Err(e) = spawn_hid_udp_bridge(
+        DEFAULT_HID_UDP_ADDR,
+        rs_cfg,
+        cfg.touch_rs_phase_us,
+        Arc::clone(&state.pll),
+        HidBridgeSink {
+            state: Arc::clone(&state),
+        },
+        Arc::clone(&stop),
+    ) {
+        cprx_err!("HID UDP bridge bind failed on {DEFAULT_HID_UDP_ADDR}: {e}");
+    } else {
+        cprx_life!(
+            "HID_UDP_LISTENING",
+            "addr={DEFAULT_HID_UDP_ADDR} resample={} mt={} coalesce={}",
+            cfg.touch_resample,
+            cfg.hid_mt,
+            cfg.touch_coalesce
+        );
+    }
 
     // 2. Start AirPlay CarPlay RTSP/1.0 TCP server on [::]:7000
     let rtsp_cb = Arc::new(DaemonRtspCallbacks {

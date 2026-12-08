@@ -15,9 +15,10 @@ use crate::{AIRPLAY_FEATURES_BASE, cprx_err, cprx_info, cprx_life};
 use cprx_hap::store::PairingStore;
 use cprx_hid::descriptors::{
     DISPLAY_MAIN_UUID, HID_AC_HOME_UUID, HID_KNOB_UUID, HID_MEDIA_UUID, HID_TELEPHONY_UUID,
-    KnobProfile,
+    HID_TOUCH_UUID, KnobProfile,
 };
 use cprx_hid::pll::VideoFramePll;
+use cprx_hid::udp_bridge::HidOutputSink;
 use cprx_iap2::bt_cache::clear_bt_last;
 use cprx_iap2::control::{
     Iap2ControlSession, Iap2Event, Iap2SessionConfig, Iap2TransportMode, LocationMask,
@@ -75,6 +76,7 @@ pub struct SharedRuntimeState {
     pub location_active: AtomicBool,
     pub location_mask: Mutex<LocationMask>,
     pub pll: Arc<VideoFramePll>,
+    pub hid_session_reset: AtomicBool,
     pub screen_handle: Mutex<Option<ScreenStreamHandle>>,
     pub stub_audio_sockets: Mutex<Vec<(u8, UdpSocket)>>,
     pub session_ctl: ActiveSessionControl,
@@ -109,6 +111,7 @@ impl SharedRuntimeState {
             location_active: AtomicBool::new(false),
             location_mask: Mutex::new(LocationMask::default()),
             pll: Arc::new(VideoFramePll::new()),
+            hid_session_reset: AtomicBool::new(false),
             screen_handle: Mutex::new(None),
             stub_audio_sockets: Mutex::new(Vec::new()),
             session_ctl,
@@ -154,10 +157,11 @@ impl SharedRuntimeState {
                     return;
                 };
                 let map_tr = |tr: crate::ipc::ResourceTransfer| -> (u8, u16, u16) {
-                    let tt = match tr.transfer {
-                        ModeTransferType::Take => 1,
-                        ModeTransferType::Borrow => 3,
-                        ModeTransferType::Unborrow => 4,
+                    let tt = match (tr.transfer, tr.entity) {
+                        (ModeTransferType::Take, Entity::Controller) => 2, // Untake
+                        (ModeTransferType::Take, Entity::Accessory) => 1,  // Take
+                        (ModeTransferType::Borrow, _) => 3,
+                        (ModeTransferType::Unborrow, _) => 4,
                     };
                     let map_c = |c: Option<ResourceConstraint>| match c {
                         Some(ResourceConstraint::Never) => 1000,
@@ -433,6 +437,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             "SESSION_CONNECTED",
             "device={device_name:?} wireless=true"
         );
+        self.state.hid_session_reset.store(true, Ordering::Release);
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
             && let Some(ref ctl) = *g
@@ -453,6 +458,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         cprx_life!("SESSION_DISCONNECTED", "reason={reason}");
         self.state.location_active.store(false, Ordering::SeqCst);
         self.state.pll.reset();
+        self.state.hid_session_reset.store(true, Ordering::Release);
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
             && let Some(ref ctl) = *g
@@ -843,4 +849,54 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                 thread::sleep(Duration::from_millis(if client.is_some() { 15 } else { 250 }));
             }
         });
+}
+
+/// Bridges `cprx-hid` 50->60 Hz PWL-EMA touch & knob outputs into the active AirPlay session.
+pub struct HidBridgeSink {
+    pub state: Arc<SharedRuntimeState>,
+}
+
+impl HidOutputSink for HidBridgeSink {
+    fn send_touch_report(&self, report: &[u8]) {
+        if let Some(tx) = self.state.session_ctl.event_sender() {
+            tx.send_touch_hid_report(HID_TOUCH_UUID, report, self.state.cfg.touch_coalesce);
+        }
+    }
+
+    fn send_knob_report(&self, report: &[u8; 4]) {
+        if let Some(tx) = self.state.session_ctl.event_sender() {
+            tx.send_hid_report(HID_KNOB_UUID, report);
+        }
+    }
+
+    fn on_keyframe_request(&self) {
+        self.state.request_keyframe();
+    }
+
+    fn on_mode_take(&self) {
+        if let Some(tx) = self.state.session_ctl.event_sender() {
+            let pl = build_change_modes_plist(Some((1, 500, 500)), None, None, None, None);
+            tx.send_command("changeModes", pl, EventPriority::Control);
+        }
+    }
+
+    fn on_mode_untake(&self) {
+        if let Some(tx) = self.state.session_ctl.event_sender() {
+            let pl = build_change_modes_plist(Some((2, 100, 100)), None, None, None, None);
+            tx.send_command("changeModes", pl, EventPriority::Control);
+            tx.send_request_ui("");
+        }
+    }
+
+    fn hid_ack_counter(&self) -> u32 {
+        self.state
+            .session_ctl
+            .event_sender()
+            .map(|tx| tx.hid_ack_count())
+            .unwrap_or(0)
+    }
+
+    fn take_session_reset(&self) -> bool {
+        self.state.hid_session_reset.swap(false, Ordering::AcqRel)
+    }
 }

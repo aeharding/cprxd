@@ -12,7 +12,7 @@ use cprx_hap::stream::HapStreamCipher;
 use std::collections::VecDeque;
 use std::io;
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -29,6 +29,8 @@ pub struct OutboundCommand {
     pub cmd_type: String,
     pub params: Plist,
     pub priority: EventPriority,
+    /// Optional touch tip-switch bitmask for in-place coalescing of identical-tip drag frames.
+    pub touch_tip_mask: Option<u8>,
 }
 
 struct EventQueueState {
@@ -43,6 +45,7 @@ struct EventQueueState {
 #[derive(Clone)]
 pub struct ReverseEventSender {
     inner: Arc<(Mutex<EventQueueState>, Condvar)>,
+    hid_acks: Arc<AtomicU32>,
 }
 
 impl ReverseEventSender {
@@ -58,6 +61,7 @@ impl ReverseEventSender {
                 }),
                 Condvar::new(),
             )),
+            hid_acks: Arc::new(AtomicU32::new(0)),
         }
     }
 
@@ -65,7 +69,21 @@ impl ReverseEventSender {
         self.inner.0.lock().map(|g| g.connected).unwrap_or(false)
     }
 
+    pub fn hid_ack_count(&self) -> u32 {
+        self.hid_acks.load(Ordering::Acquire)
+    }
+
     pub fn send_command(&self, cmd_type: &str, params: Plist, priority: EventPriority) {
+        self.send_command_inner(cmd_type, params, priority, None);
+    }
+
+    fn send_command_inner(
+        &self,
+        cmd_type: &str,
+        params: Plist,
+        priority: EventPriority,
+        touch_tip_mask: Option<u8>,
+    ) {
         let Ok(mut st) = self.inner.0.lock() else {
             return;
         };
@@ -76,9 +94,19 @@ impl ReverseEventSender {
             cmd_type: cmd_type.to_string(),
             params,
             priority,
+            touch_tip_mask,
         };
         match priority {
             EventPriority::Hid => {
+                if let Some(mask) = touch_tip_mask
+                    && let Some(back) = st.hid.back_mut()
+                    && back.touch_tip_mask == Some(mask)
+                {
+                    // Coalesce stale mid-drag touch frame in-place without dropping press/release edges
+                    *back = item;
+                    self.inner.1.notify_one();
+                    return;
+                }
                 if st.hid.len() >= 64 {
                     st.hid.pop_front();
                 }
@@ -101,13 +129,33 @@ impl ReverseEventSender {
     }
 
     pub fn send_hid_report(&self, uuid: &str, report: &[u8]) {
-        self.send_command(
+        self.send_command_inner(
             "hidSendReport",
             Plist::dict(vec![
                 ("uuid", Plist::String(uuid.to_string())),
                 ("hidReport", Plist::Data(report.to_vec())),
             ]),
             EventPriority::Hid,
+            None,
+        );
+    }
+
+    /// Sends a touch HID report (5B single-touch or 24B 4-slot multi-touch), optionally coalescing
+    /// back-to-back moves that preserve the exact same tip-switch contact bitmask.
+    pub fn send_touch_hid_report(&self, uuid: &str, report: &[u8], coalesce: bool) {
+        let tip_mask = if coalesce {
+            touch_tip_bitmask(report)
+        } else {
+            None
+        };
+        self.send_command_inner(
+            "hidSendReport",
+            Plist::dict(vec![
+                ("uuid", Plist::String(uuid.to_string())),
+                ("hidReport", Plist::Data(report.to_vec())),
+            ]),
+            EventPriority::Hid,
+            tip_mask,
         );
     }
 
@@ -268,8 +316,13 @@ where
                     break;
                 }
                 // Strict stop-and-wait: wait for iPhone's 200 OK before dispatching next command!
+                let is_hid = cmd.priority == EventPriority::Hid;
                 match conn.read_response() {
-                    Ok(Some(_resp)) => {}
+                    Ok(Some(_resp)) => {
+                        if is_hid {
+                            sender_t.hid_acks.fetch_add(1, Ordering::Release);
+                        }
+                    }
                     _ => break,
                 }
             }
@@ -279,4 +332,48 @@ where
         })?;
 
     Ok((port, sender))
+}
+
+fn touch_tip_bitmask(report: &[u8]) -> Option<u8> {
+    match report.len() {
+        5 => Some(report[0] & 0x01),
+        24 => {
+            let mut m = 0u8;
+            for i in 0..4 {
+                if (report[i * 6] & 0x01) != 0 {
+                    m |= 1 << i;
+                }
+            }
+            Some(m)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn touch_coalesce_collapses_same_tip_drags_but_preserves_edges() {
+        let tx = ReverseEventSender::new();
+        let stop = AtomicBool::new(false);
+
+        // Down (tip=1), drag1 (tip=1), drag2 (tip=1), lift (tip=0)
+        tx.send_touch_hid_report("u", &[1, 10, 0, 20, 0], true);
+        tx.send_touch_hid_report("u", &[1, 30, 0, 20, 0], true);
+        tx.send_touch_hid_report("u", &[1, 50, 0, 20, 0], true);
+        tx.send_touch_hid_report("u", &[0, 50, 0, 20, 0], true);
+
+        let first = tx.pop_next(&stop).unwrap();
+        let second = tx.pop_next(&stop).unwrap();
+        assert_eq!(
+            first.params.get("hidReport").and_then(Plist::as_data),
+            Some(&[1, 50, 0, 20, 0][..])
+        );
+        assert_eq!(
+            second.params.get("hidReport").and_then(Plist::as_data),
+            Some(&[0, 50, 0, 20, 0][..])
+        );
+    }
 }
