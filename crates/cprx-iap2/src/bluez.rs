@@ -2,6 +2,44 @@
 //! BlueZ D-Bus iAP2 RFCOMM profile, CarPlay EIR UUID, SSP Agent, and fast-reconnect manager
 //! (`docs/WIRE_SPEC.md` §5.1).
 
+use crate::bt_cache::parse_mac;
+
+/// Builds the ordered, deduplicated Bluetooth peer paging candidate list while strictly rejecting
+/// malformed MACs and our own local `hci0` adapter MAC (e.g., when `/init` exports `GL_BT_MAC`
+/// with the local adapter address for `GET /info` `bluetoothIDs`).
+pub fn collect_paging_candidates(
+    adapter_mac: &str,
+    last_connected: Option<&str>,
+    bt_last: Option<&str>,
+    explicit_bt_mac: Option<&str>,
+    bonded_peers: &[String],
+) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let adapter_upper = adapter_mac.to_ascii_uppercase();
+    let mut push_unique = |mac: &str| {
+        let up = mac.to_ascii_uppercase();
+        if parse_mac(&up).is_some()
+            && up != adapter_upper
+            && !candidates.iter().any(|m| m == &up)
+        {
+            candidates.push(up);
+        }
+    };
+    if let Some(m) = last_connected {
+        push_unique(m);
+    }
+    if let Some(m) = bt_last {
+        push_unique(m);
+    }
+    if let Some(m) = explicit_bt_mac {
+        push_unique(m);
+    }
+    for m in bonded_peers {
+        push_unique(m);
+    }
+    candidates
+}
+
 #[cfg(feature = "bluez-dbus")]
 pub mod dbus_impl {
     use crate::bt_cache::{clear_bt_last, list_bonded_peers, parse_mac, read_bt_last, write_bt_last};
@@ -592,31 +630,16 @@ pub mod dbus_impl {
                 // Multi-phone priority + round-robin candidate list:
                 // 1) Try primary (last_connected_mac / bt-last.txt / explicit_bt_mac) for 2 fast bursts
                 // 2) Then round-robin across ALL bonded peers so a 2nd paired phone connects cleanly!
-                let mut candidates: Vec<String> = Vec::new();
-                let adapter_upper = adapter_mac.to_ascii_uppercase();
-                let mut push_unique = |mac: String| {
-                    let up = mac.to_ascii_uppercase();
-                    if parse_mac(&up).is_some()
-                        && up != adapter_upper
-                        && !candidates.iter().any(|m| m == &up)
-                    {
-                        candidates.push(up);
-                    }
-                };
-                if let Ok(g) = last_connected_mac.lock()
-                    && let Some(ref m) = *g
-                {
-                    push_unique(m.clone());
-                }
-                if let Some(m) = read_bt_last(&cfg.bt_cache_path) {
-                    push_unique(m);
-                }
-                if let Some(ref m) = cfg.explicit_bt_mac {
-                    push_unique(m.clone());
-                }
-                for m in list_bonded_peers(Path::new("/var/lib/bluetooth"), &adapter_mac) {
-                    push_unique(m);
-                }
+                let last_conn_opt = last_connected_mac.lock().ok().and_then(|g| g.clone());
+                let bt_last_opt = read_bt_last(&cfg.bt_cache_path);
+                let bonded = list_bonded_peers(Path::new("/var/lib/bluetooth"), &adapter_mac);
+                let candidates = super::collect_paging_candidates(
+                    &adapter_mac,
+                    last_conn_opt.as_deref(),
+                    bt_last_opt.as_deref(),
+                    cfg.explicit_bt_mac.as_deref(),
+                    &bonded,
+                );
 
                 let target = if candidates.is_empty() {
                     None
@@ -709,5 +732,34 @@ pub mod dbus_impl {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collect_paging_candidates_excludes_local_adapter_and_deduplicates() {
+        let adapter = "0C:D9:C1:8D:89:37";
+        let bonded = vec![
+            "0c:d9:c1:8d:89:37".to_string(), // local adapter lowercase -> must be filtered
+            "AA:BB:CC:DD:EE:02".to_string(),
+            "aa:bb:cc:dd:ee:01".to_string(), // duplicate of bt_last -> must be deduplicated
+            "not-a-mac".to_string(),         // invalid -> must be filtered
+        ];
+        // explicit_bt_mac matches local adapter (as exported by /init GL_BT_MAC) -> must be filtered!
+        let got = collect_paging_candidates(
+            adapter,
+            None,
+            Some("AA:BB:CC:DD:EE:01"),
+            Some("0c:d9:c1:8d:89:37"),
+            &bonded,
+        );
+        assert_eq!(got, vec!["AA:BB:CC:DD:EE:01", "AA:BB:CC:DD:EE:02"]);
+
+        // When ONLY local adapter MAC is present, candidate list must be empty (never self-page!)
+        let empty = collect_paging_candidates(adapter, Some(adapter), None, Some(adapter), &[]);
+        assert!(empty.is_empty());
     }
 }
