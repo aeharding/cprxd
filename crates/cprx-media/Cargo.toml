@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 cprx-hap.workspace = true
+cprx-hid.workspace = true
 libc.workspace = true
 symphonia-codec-aac.workspace = true
 symphonia-core.workspace = true

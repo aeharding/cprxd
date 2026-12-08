@@ -1,0 +1,1033 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Clean-room AirPlay CarPlay RTSP/1.0 Control Server (`docs/WIRE_SPEC.md` §§7–8).
+
+use crate::bplist::{self, Plist};
+use crate::events::{EventPriority, ReverseEventSender, spawn_reverse_event_channel};
+use crate::info::{AccessoryInfoConfig, build_info_plist};
+use crate::rtsp_wire::{RtspConn, RtspRequest, RtspResponse, bind_dual_stack_tcp};
+use crate::timesync::spawn_timesync;
+use cprx_hap::auth_setup::handle_auth_setup;
+use cprx_hap::hkdf::derive_control_keys;
+use cprx_hap::pair_setup::PairSetupSession;
+use cprx_hap::pair_verify::PairVerifySession;
+use cprx_hap::store::PairingStore;
+use cprx_hap::stream::HapStreamCipher;
+use cprx_hap::tlv8;
+use cprx_iap2::control::{Iap2ControlSession, Iap2Event, Iap2SessionConfig};
+use cprx_iap2::link::{IAP2_DETECT, Iap2Link, LinkStreamParser};
+use cprx_mfi::MfiProvider;
+use std::io;
+use std::net::{IpAddr, SocketAddr, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, Clone)]
+pub struct AudioStreamSetup {
+    pub stream_type: u8, // 100, 101, 102
+    pub stream_connection_id: u64,
+    pub audio_format: u64,
+    pub audio_type: String,
+    pub audio_latency_ms: u64,
+    pub input: bool,
+    pub spf: u32,
+    pub peer_ip: IpAddr,
+    pub peer_scope_id: u32,
+    pub peer_data_port: Option<u16>,
+    pub peer_control_port: Option<u16>,
+    pub shared_secret: [u8; 32],
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct WireModesState {
+    pub screen_entity: u8,
+    pub screen_permanent: u8,
+    pub main_audio_entity: u8,
+    pub main_audio_permanent: u8,
+    pub speech_entity: u8,
+    pub speech_mode: i8,
+    pub phone_call_entity: u8,
+    pub turn_by_turn_entity: u8,
+}
+
+impl WireModesState {
+    pub fn initial() -> Self {
+        Self {
+            screen_entity: 1,
+            screen_permanent: 1,
+            main_audio_entity: 2,
+            main_audio_permanent: 2,
+            speech_entity: 0,
+            speech_mode: -1,
+            phone_call_entity: 0,
+            turn_by_turn_entity: 0,
+        }
+    }
+
+    pub fn update_from_plist(&mut self, params: &Plist) {
+        if let Some(resources) = params.get("resources").and_then(Plist::as_array) {
+            for r in resources {
+                let rid = r.get("resourceID").and_then(Plist::as_u64).unwrap_or(0);
+                let ent = r.get("entity").and_then(Plist::as_u64).map(|v| v as u8);
+                let perm = r
+                    .get("permanentEntity")
+                    .and_then(Plist::as_u64)
+                    .map(|v| v as u8);
+                match rid {
+                    1 => {
+                        if let Some(e) = ent {
+                            self.screen_entity = e;
+                        }
+                        if let Some(p) = perm {
+                            self.screen_permanent = p;
+                        }
+                    }
+                    2 => {
+                        if let Some(e) = ent {
+                            self.main_audio_entity = e;
+                        }
+                        if let Some(p) = perm {
+                            self.main_audio_permanent = p;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(states) = params.get("appStates").and_then(Plist::as_array) {
+            for s in states {
+                let sid = s.get("appStateID").and_then(Plist::as_u64).unwrap_or(0);
+                let ent = s.get("entity").and_then(Plist::as_u64).map(|v| v as u8);
+                match sid {
+                    1 => {
+                        if let Some(e) = ent {
+                            self.speech_entity = e;
+                        }
+                        if let Some(sm) = s.get("speechMode").and_then(Plist::as_i64) {
+                            self.speech_mode = sm as i8;
+                        }
+                    }
+                    2 => {
+                        if let Some(e) = ent {
+                            self.phone_call_entity = e;
+                        }
+                    }
+                    3 => {
+                        if let Some(e) = ent {
+                            self.turn_by_turn_entity = e;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    pub fn to_plist(&self) -> Plist {
+        Plist::dict(vec![
+            (
+                "resources",
+                Plist::Array(vec![
+                    Plist::dict(vec![
+                        ("resourceID", Plist::UInt(1)),
+                        ("entity", Plist::UInt(u64::from(self.screen_entity))),
+                        ("permanentEntity", Plist::UInt(u64::from(self.screen_permanent))),
+                    ]),
+                    Plist::dict(vec![
+                        ("resourceID", Plist::UInt(2)),
+                        ("entity", Plist::UInt(u64::from(self.main_audio_entity))),
+                        (
+                            "permanentEntity",
+                            Plist::UInt(u64::from(self.main_audio_permanent)),
+                        ),
+                    ]),
+                ]),
+            ),
+            (
+                "appStates",
+                Plist::Array(vec![
+                    Plist::dict(vec![
+                        ("appStateID", Plist::UInt(1)),
+                        ("entity", Plist::UInt(u64::from(self.speech_entity))),
+                        ("speechMode", Plist::Int(i64::from(self.speech_mode))),
+                    ]),
+                    Plist::dict(vec![
+                        ("appStateID", Plist::UInt(2)),
+                        ("entity", Plist::UInt(u64::from(self.phone_call_entity))),
+                    ]),
+                    Plist::dict(vec![
+                        ("appStateID", Plist::UInt(3)),
+                        ("entity", Plist::UInt(u64::from(self.turn_by_turn_entity))),
+                    ]),
+                ]),
+            ),
+        ])
+    }
+}
+
+/// Callbacks wired by `cprxd` to connect RTSP session events to Media, HID, BlueZ, and Continuity IPC.
+pub trait RtspCallbacks: Send + Sync + 'static {
+    fn info_config(&self) -> AccessoryInfoConfig;
+    fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig>;
+    fn ev_ac_vo(&self) -> bool;
+    fn oem_return_take_screen(&self) -> bool;
+
+    fn on_pair_verify_failed(&self, reason: &str);
+    fn on_rtsp_setup_start(&self, device_name: Option<&str>);
+    fn on_session_live(&self, device_name: Option<String>, event_tx: ReverseEventSender);
+    fn on_session_ended(&self, reason: &str);
+
+    fn on_setup_screen(&self, shared_secret: [u8; 32], stream_conn_id: u64) -> io::Result<u16>;
+    fn on_teardown_screen(&self);
+
+    fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16>;
+    fn on_teardown_audio(&self, stream_type: u8);
+    fn on_flush_audio(&self);
+    fn on_duck_audio(&self, volume: f64, duration_ms: f64);
+    fn on_unduck_audio(&self, duration_ms: f64);
+
+    fn on_modes_changed(&self, modes: &WireModesState);
+    fn on_oem_return_icon(&self);
+    fn on_hid_set_input_mode(&self, uuid: &str, mode: u8);
+    fn on_disable_bluetooth(&self, device_id: &str);
+    fn on_wifi_iap2_event(&self, event: Iap2Event);
+    fn on_log_info(&self, msg: &str);
+}
+
+/// Active session handle for external commands (Continuity `DisconnectSession`, `SendLocation`, etc.).
+#[derive(Clone, Default)]
+pub struct ActiveSessionControl {
+    inner: Arc<Mutex<Option<ActiveSessionInner>>>,
+}
+
+struct ActiveSessionInner {
+    stop: Arc<AtomicBool>,
+    event_tx: Option<ReverseEventSender>,
+    wifi_iap2_link: Arc<Mutex<Option<Iap2Link>>>,
+}
+
+impl ActiveSessionControl {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn disconnect_active(&self) {
+        if let Ok(mut guard) = self.inner.lock()
+            && let Some(active) = guard.take()
+        {
+            active.stop.store(true, Ordering::SeqCst);
+            if let Some(tx) = active.event_tx {
+                tx.close();
+            }
+        }
+    }
+
+    pub fn event_sender(&self) -> Option<ReverseEventSender> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().and_then(|a| a.event_tx.clone()))
+    }
+
+    /// Starts in-session Wi-Fi iAP2 by initializing the link state and sending `IAP2_DETECT`.
+    pub fn start_wifi_iap2(&self) {
+        let Ok(guard) = self.inner.lock() else {
+            return;
+        };
+        let Some(ref active) = *guard else {
+            return;
+        };
+        let Some(ref tx) = active.event_tx else {
+            return;
+        };
+        if let Ok(mut link_g) = active.wifi_iap2_link.lock()
+            && link_g.is_none()
+        {
+            let mut link = Iap2Link::new(0x01);
+            let det = link.start_detect();
+            *link_g = Some(link);
+            tx.send_iap2_message(&det);
+        }
+    }
+
+    /// Sends an iAP2 Control Session payload (e.g. `LocationInformation 0xFFFB`) over Wi-Fi `iAPSendMessage`.
+    pub fn send_wifi_iap2_csm(&self, csm_bytes: &[u8]) -> bool {
+        let Ok(guard) = self.inner.lock() else {
+            return false;
+        };
+        let Some(ref active) = *guard else {
+            return false;
+        };
+        let Some(ref tx) = active.event_tx else {
+            return false;
+        };
+        let Ok(mut link_g) = active.wifi_iap2_link.lock() else {
+            return false;
+        };
+        let Some(ref mut link) = *link_g else {
+            return false;
+        };
+        if link.phase() != cprx_iap2::link::LinkPhase::Open {
+            return false;
+        }
+        let framed = link.send_control_payload(csm_bytes);
+        tx.send_iap2_message(&framed);
+        true
+    }
+
+    fn install(&self, stop: Arc<AtomicBool>, wifi_iap2_link: Arc<Mutex<Option<Iap2Link>>>) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if let Some(prev) = guard.take() {
+                prev.stop.store(true, Ordering::SeqCst);
+                if let Some(tx) = prev.event_tx {
+                    tx.close();
+                }
+            }
+            *guard = Some(ActiveSessionInner {
+                stop,
+                event_tx: None,
+                wifi_iap2_link,
+            });
+        }
+    }
+
+    fn set_event_tx(&self, tx: ReverseEventSender) {
+        if let Ok(mut guard) = self.inner.lock()
+            && let Some(ref mut active) = *guard
+        {
+            active.event_tx = Some(tx);
+        }
+    }
+
+    fn clear_if_same(&self, stop: &Arc<AtomicBool>) {
+        if let Ok(mut guard) = self.inner.lock()
+            && guard
+                .as_ref()
+                .is_some_and(|a| Arc::ptr_eq(&a.stop, stop))
+        {
+            *guard = None;
+        }
+    }
+}
+
+/// Spawns the AirPlay CarPlay RTSP/1.0 TCP server on `[::]:port` (dual-stack IPv6+IPv4).
+pub fn spawn_rtsp_server(
+    port: u16,
+    iface_index: u32,
+    store: Arc<Mutex<PairingStore>>,
+    mfi: Option<Arc<dyn MfiProvider>>,
+    cb: Arc<dyn RtspCallbacks>,
+    session_ctl: ActiveSessionControl,
+    daemon_stop: Arc<AtomicBool>,
+) -> io::Result<()> {
+    let listener = bind_dual_stack_tcp(port)?;
+    listener.set_nonblocking(true)?;
+
+    thread::Builder::new()
+        .name("cprx-rtsp-accept".into())
+        .spawn(move || {
+            while !daemon_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, peer_addr)) => {
+                        let sess_stop = Arc::new(AtomicBool::new(false));
+                        let wifi_link = Arc::new(Mutex::new(None));
+                        session_ctl.install(Arc::clone(&sess_stop), Arc::clone(&wifi_link));
+
+                        let store_c = Arc::clone(&store);
+                        let mfi_c = mfi.clone();
+                        let cb_c = Arc::clone(&cb);
+                        let ctl_c = session_ctl.clone();
+                        let dstop_c = Arc::clone(&daemon_stop);
+
+                        let _ = thread::Builder::new()
+                            .name("cprx-rtsp-sess".into())
+                            .spawn(move || {
+                                handle_rtsp_connection(
+                                    stream,
+                                    peer_addr,
+                                    iface_index,
+                                    store_c,
+                                    mfi_c,
+                                    cb_c,
+                                    ctl_c,
+                                    wifi_link,
+                                    sess_stop,
+                                    dstop_c,
+                                );
+                            });
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                    Err(_) => {
+                        thread::sleep(Duration::from_millis(100));
+                    }
+                }
+            }
+        })?;
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_rtsp_connection(
+    stream: TcpStream,
+    peer_addr: SocketAddr,
+    iface_index: u32,
+    store: Arc<Mutex<PairingStore>>,
+    mfi: Option<Arc<dyn MfiProvider>>,
+    cb: Arc<dyn RtspCallbacks>,
+    session_ctl: ActiveSessionControl,
+    wifi_iap2_link: Arc<Mutex<Option<Iap2Link>>>,
+    sess_stop: Arc<AtomicBool>,
+    daemon_stop: Arc<AtomicBool>,
+) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+    let peer_ip = peer_addr.ip();
+    let peer_scope = match peer_addr {
+        SocketAddr::V6(v6) => {
+            if v6.scope_id() != 0 {
+                v6.scope_id()
+            } else {
+                iface_index
+            }
+        }
+        SocketAddr::V4(_) => 0,
+    };
+
+    cb.on_log_info(&format!("RTSP TCP client connected from {peer_addr}"));
+
+    let mut conn = RtspConn::new(stream);
+    let mut pair_setup = PairSetupSession::new();
+    let mut pair_verify = PairVerifySession::new();
+    let mut shared_secret: Option<[u8; 32]> = None;
+    let mut event_tx: Option<ReverseEventSender> = None;
+    let mut device_name: Option<String> = None;
+    let mut modes = WireModesState::initial();
+    let mut session_live = false;
+    let mut last_activity = Instant::now();
+    let mut wifi_iap2_parser = LinkStreamParser::default();
+    let mut wifi_iap2_ctrl: Option<Iap2ControlSession> = cb
+        .wifi_iap2_config()
+        .map(Iap2ControlSession::new);
+
+    let mut disconnect_reason = "eof";
+
+    while !sess_stop.load(Ordering::Relaxed) && !daemon_stop.load(Ordering::Relaxed) {
+        let req = match conn.read_request() {
+            Ok(Some(r)) => {
+                last_activity = Instant::now();
+                r
+            }
+            Ok(None) => {
+                disconnect_reason = "eof";
+                break;
+            }
+            Err(cprx_hap::HapError::Io(ref e))
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                // Keepalive watchdog once session is live (feedback arrives every ~2 s; 15 s grace)
+                if session_live && last_activity.elapsed() >= Duration::from_secs(15) {
+                    disconnect_reason = "keepalive_timeout";
+                    break;
+                }
+                continue;
+            }
+            Err(e) => {
+                cb.on_log_info(&format!("RTSP read error: {e}"));
+                disconnect_reason = "read_error";
+                break;
+            }
+        };
+
+        let cseq = req.cseq().to_string();
+        let path = extract_uri_path(&req.uri);
+        cb.on_log_info(&format!(
+            "RTSP RX {} {} (CSeq={}, body={}B, enc={})",
+            req.method,
+            path,
+            cseq,
+            req.body.len(),
+            conn.is_encrypted()
+        ));
+
+        match (req.method.as_str(), path) {
+            ("OPTIONS", _) => {
+                let mut resp = RtspResponse::ok(&cseq, None, Vec::new());
+                resp.headers.push((
+                    "Public".into(),
+                    "ANNOUNCE, SETUP, RECORD, PAUSE, FLUSH, TEARDOWN, OPTIONS, POST, GET, PUT, GET_PARAMETER, SET_PARAMETER".into(),
+                ));
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+            }
+            ("POST", "/pair-setup") => {
+                let mut st = store.lock().unwrap_or_else(|p| p.into_inner());
+                let body = match pair_setup.handle(&req.body, &mut st) {
+                    Ok((resp_tlv, completed)) => {
+                        if completed {
+                            cb.on_log_info("HAP Pair-Setup M6 completed & persisted");
+                        }
+                        resp_tlv
+                    }
+                    Err(e) => {
+                        cb.on_log_info(&format!("Pair-Setup error: {e}"));
+                        tlv8::encode_error(2, tlv8::ERR_UNKNOWN)
+                    }
+                };
+                let resp = RtspResponse::ok(&cseq, Some("application/octet-stream"), body);
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+            }
+            ("POST", "/pair-verify") => {
+                let st = store.lock().unwrap_or_else(|p| p.into_inner());
+                let (body, verified) = match pair_verify.handle(&req.body, &st) {
+                    Ok((resp_tlv, res)) => {
+                        if res.is_none()
+                            && let Ok(items) = tlv8::decode(&resp_tlv)
+                            && tlv8::find(&items, tlv8::TAG_ERROR).is_some()
+                        {
+                            cb.on_pair_verify_failed("controller auth rejected");
+                        }
+                        (resp_tlv, res)
+                    }
+                    Err(e) => {
+                        cb.on_pair_verify_failed(&format!("{e}"));
+                        (tlv8::encode_error(4, tlv8::ERR_AUTHENTICATION), None)
+                    }
+                };
+                drop(st);
+
+                // M4 MUST be sent in plaintext, THEN immediately upgrade socket to HAP Control keys!
+                let resp = RtspResponse::ok(&cseq, Some("application/octet-stream"), body);
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+                if let Some(res) = verified {
+                    cb.on_log_info(&format!(
+                        "HAP Pair-Verify succeeded for controller {}",
+                        res.controller_id
+                    ));
+                    shared_secret = Some(res.shared_secret);
+                    conn.upgrade_hap(HapStreamCipher::new(derive_control_keys(
+                        &res.shared_secret,
+                    )));
+                }
+            }
+            ("POST", "/auth-setup") => {
+                let resp = if let Some(ref m) = mfi {
+                    match handle_auth_setup(&req.body, m.as_ref()) {
+                        Ok(out) => RtspResponse::ok(&cseq, Some("application/octet-stream"), out),
+                        Err(e) => {
+                            cb.on_log_info(&format!("auth-setup error: {e}"));
+                            RtspResponse::status(470, "Connection Authorization Required", &cseq)
+                        }
+                    }
+                } else {
+                    RtspResponse::status(503, "Service Unavailable", &cseq)
+                };
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+            }
+            ("GET" | "POST", "/info") => {
+                let info = build_info_plist(&cb.info_config());
+                let body = bplist::encode(&info).unwrap_or_default();
+                let resp = RtspResponse::ok(
+                    &cseq,
+                    Some("application/x-apple-binary-plist"),
+                    body,
+                );
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+            }
+            ("SETUP", _) => {
+                let Ok(req_pl) = bplist::decode(&req.body) else {
+                    let _ = conn.write_all_rtsp(
+                        &RtspResponse::status(400, "Bad Request", &cseq).encode(),
+                    );
+                    continue;
+                };
+                let resp_pl = handle_setup(
+                    &req_pl,
+                    peer_ip,
+                    peer_scope,
+                    shared_secret,
+                    &mut device_name,
+                    &mut event_tx,
+                    &session_ctl,
+                    &sess_stop,
+                    cb.as_ref(),
+                );
+                let body = bplist::encode(&resp_pl).unwrap_or_default();
+                let resp = RtspResponse::ok(
+                    &cseq,
+                    Some("application/x-apple-binary-plist"),
+                    body,
+                );
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+            }
+            ("RECORD", _) => {
+                let resp = RtspResponse::ok(&cseq, None, Vec::new());
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+                if !session_live {
+                    session_live = true;
+                    let tx = event_tx.clone().unwrap_or_default();
+                    cb.on_session_live(device_name.clone(), tx);
+                    cb.on_modes_changed(&modes);
+                }
+            }
+            ("FLUSH", _) => {
+                cb.on_flush_audio();
+                let resp = RtspResponse::ok(&cseq, None, Vec::new());
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+            }
+            ("POST", "/feedback") => {
+                let empty = bplist::encode(&Plist::dict(vec![])).unwrap_or_default();
+                let resp = RtspResponse::ok(
+                    &cseq,
+                    Some("application/x-apple-binary-plist"),
+                    empty,
+                );
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+            }
+            ("POST", "/command") => {
+                let resp_pl = handle_command(
+                    &req,
+                    &mut modes,
+                    &event_tx,
+                    &wifi_iap2_link,
+                    &mut wifi_iap2_parser,
+                    &mut wifi_iap2_ctrl,
+                    mfi.as_deref(),
+                    cb.as_ref(),
+                );
+                let body = bplist::encode(&resp_pl).unwrap_or_default();
+                let resp = RtspResponse::ok(
+                    &cseq,
+                    Some("application/x-apple-binary-plist"),
+                    body,
+                );
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+            }
+            ("TEARDOWN", _) => {
+                let mut full_teardown = true;
+                if !req.body.is_empty()
+                    && let Ok(pl) = bplist::decode(&req.body)
+                    && let Some(streams) = pl.get("streams").and_then(Plist::as_array)
+                    && !streams.is_empty()
+                {
+                    full_teardown = false;
+                    for s in streams {
+                        let stype = s.get("type").and_then(Plist::as_u64).unwrap_or(0) as u8;
+                        match stype {
+                            110 => cb.on_teardown_screen(),
+                            100..=102 => cb.on_teardown_audio(stype),
+                            _ => {}
+                        }
+                    }
+                }
+                let resp = RtspResponse::ok(&cseq, None, Vec::new());
+                let _ = conn.write_all_rtsp(&resp.encode());
+                if full_teardown {
+                    disconnect_reason = "teardown";
+                    break;
+                }
+            }
+            ("GET_PARAMETER" | "SET_PARAMETER" | "POST", _) => {
+                let resp = RtspResponse::ok(&cseq, None, Vec::new());
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+            }
+            _ => {
+                let resp = RtspResponse::status(501, "Not Implemented", &cseq);
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+
+    // Clean teardown of all session resources
+    sess_stop.store(true, Ordering::SeqCst);
+    if let Some(tx) = event_tx {
+        tx.close();
+    }
+    cb.on_teardown_screen();
+    cb.on_teardown_audio(100);
+    cb.on_teardown_audio(101);
+    cb.on_teardown_audio(102);
+    session_ctl.clear_if_same(&sess_stop);
+    if session_live || shared_secret.is_some() {
+        cb.on_session_ended(disconnect_reason);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_setup(
+    req_pl: &Plist,
+    peer_ip: IpAddr,
+    peer_scope: u32,
+    shared_secret: Option<[u8; 32]>,
+    device_name: &mut Option<String>,
+    event_tx: &mut Option<ReverseEventSender>,
+    session_ctl: &ActiveSessionControl,
+    sess_stop: &Arc<AtomicBool>,
+    cb: &dyn RtspCallbacks,
+) -> Plist {
+    // Case 1: Stream SETUP (contains "streams" array)
+    if let Some(streams) = req_pl.get("streams").and_then(Plist::as_array) {
+        let secret = shared_secret.unwrap_or([0u8; 32]);
+        let mut resp_streams = Vec::with_capacity(streams.len());
+
+        for s in streams {
+            let stype = s.get("type").and_then(Plist::as_u64).unwrap_or(0) as u8;
+            let conn_id_i64 = s
+                .get("streamConnectionID")
+                .and_then(Plist::as_i64)
+                .unwrap_or(0);
+            let conn_id_u64 = s
+                .get("streamConnectionID")
+                .and_then(Plist::as_u64)
+                .unwrap_or(conn_id_i64 as u64);
+
+            match stype {
+                110 => {
+                    if let Ok(data_port) = cb.on_setup_screen(secret, conn_id_u64) {
+                        resp_streams.push(Plist::dict(vec![
+                            ("type", Plist::UInt(110)),
+                            ("dataPort", Plist::UInt(u64::from(data_port))),
+                            ("streamConnectionID", Plist::Int(conn_id_i64)),
+                        ]));
+                    }
+                }
+                100..=102 => {
+                    let setup = AudioStreamSetup {
+                        stream_type: stype,
+                        stream_connection_id: conn_id_u64,
+                        audio_format: s.get("audioFormat").and_then(Plist::as_u64).unwrap_or(0),
+                        audio_type: s
+                            .get("audioType")
+                            .and_then(Plist::as_str)
+                            .unwrap_or("default")
+                            .to_string(),
+                        audio_latency_ms: s
+                            .get("audioLatencyMs")
+                            .and_then(Plist::as_u64)
+                            .unwrap_or(50),
+                        input: s.get("input").and_then(Plist::as_bool).unwrap_or(false),
+                        spf: s.get("spf").and_then(Plist::as_u64).unwrap_or(480) as u32,
+                        peer_ip,
+                        peer_scope_id: peer_scope,
+                        peer_data_port: s
+                            .get("dataPort")
+                            .and_then(Plist::as_u64)
+                            .map(|p| p as u16),
+                        peer_control_port: s
+                            .get("controlPort")
+                            .and_then(Plist::as_u64)
+                            .map(|p| p as u16),
+                        shared_secret: secret,
+                    };
+                    if let Ok(data_port) = cb.on_setup_audio(setup) {
+                        resp_streams.push(Plist::dict(vec![
+                            ("type", Plist::UInt(u64::from(stype))),
+                            ("dataPort", Plist::UInt(u64::from(data_port))),
+                            ("streamConnectionID", Plist::Int(conn_id_i64)),
+                        ]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        return Plist::dict(vec![("streams", Plist::Array(resp_streams))]);
+    }
+
+    // Case 2: Initial Session SETUP
+    if let Some(name) = req_pl.get("name").and_then(Plist::as_str) {
+        *device_name = Some(name.to_string());
+    }
+    cb.on_rtsp_setup_start(device_name.as_deref());
+
+    let peer_timing_port = req_pl
+        .get("timingPort")
+        .and_then(Plist::as_u64)
+        .unwrap_or(0) as u16;
+    let secret = shared_secret.unwrap_or([0u8; 32]);
+
+    let stop_for_ev = Arc::clone(sess_stop);
+    let event_port = match spawn_reverse_event_channel(
+        secret,
+        cb.ev_ac_vo(),
+        Arc::clone(sess_stop),
+        move || {
+            stop_for_ev.store(true, Ordering::SeqCst);
+        },
+    ) {
+        Ok((p, tx)) => {
+            session_ctl.set_event_tx(tx.clone());
+            *event_tx = Some(tx);
+            p
+        }
+        Err(_) => 0,
+    };
+
+    let stop_for_ts = Arc::clone(sess_stop);
+    let timing_port = spawn_timesync(
+        peer_ip,
+        peer_scope,
+        peer_timing_port,
+        Arc::clone(sess_stop),
+        move || {
+            stop_for_ts.store(true, Ordering::SeqCst);
+        },
+    )
+    .unwrap_or(0);
+
+    let mut resp = vec![
+        ("eventPort", Plist::UInt(u64::from(event_port))),
+        ("timingPort", Plist::UInt(u64::from(timing_port))),
+    ];
+    if let Some(req_feats) = req_pl.get("features").and_then(Plist::as_array) {
+        let supported: Vec<Plist> = req_feats
+            .iter()
+            .filter_map(|f| f.as_str())
+            .filter(|s| matches!(*s, "vocoderInfo" | "enhancedRequestCarUI"))
+            .map(|s| Plist::String(s.to_string()))
+            .collect();
+        if !supported.is_empty() {
+            resp.push(("enabledFeatures", Plist::Array(supported)));
+        }
+    }
+    Plist::dict(resp)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_command(
+    req: &RtspRequest,
+    modes: &mut WireModesState,
+    event_tx: &Option<ReverseEventSender>,
+    wifi_iap2_link: &Arc<Mutex<Option<Iap2Link>>>,
+    wifi_iap2_parser: &mut LinkStreamParser,
+    wifi_iap2_ctrl: &mut Option<Iap2ControlSession>,
+    mfi: Option<&dyn MfiProvider>,
+    cb: &dyn RtspCallbacks,
+) -> Plist {
+    let Ok(pl) = bplist::decode(&req.body) else {
+        return Plist::dict(vec![("status", Plist::Int(0))]);
+    };
+    let cmd_type = pl.get("type").and_then(Plist::as_str).unwrap_or("");
+    let params = pl.get("params");
+
+    match cmd_type {
+        "modesChanged" => {
+            if let Some(p) = params {
+                modes.update_from_plist(p);
+                cb.on_modes_changed(modes);
+            }
+            Plist::dict(vec![("status", Plist::Int(0))])
+        }
+        "changeModes" => {
+            if let Some(p) = params {
+                modes.update_from_plist(p);
+                cb.on_modes_changed(modes);
+            }
+            Plist::dict(vec![
+                ("status", Plist::Int(0)),
+                ("params", modes.to_plist()),
+            ])
+        }
+        "requestUI" => {
+            // iPhone -> Accessory: user tapped the OEM Return Icon inside CarPlay!
+            if cb.oem_return_take_screen()
+                && let Some(tx) = event_tx
+            {
+                let take_screen = Plist::dict(vec![(
+                    "resources",
+                    Plist::Array(vec![Plist::dict(vec![
+                        ("resourceID", Plist::UInt(1)),
+                        ("transferType", Plist::UInt(1)), // Take
+                        ("transferPriority", Plist::UInt(500)), // UserInitiated
+                        ("takeConstraint", Plist::UInt(100)), // Anytime
+                        ("borrowConstraint", Plist::UInt(100)),
+                    ])]),
+                )]);
+                tx.send_command("changeModes", take_screen, EventPriority::Control);
+            }
+            cb.on_oem_return_icon();
+            Plist::dict(vec![("status", Plist::Int(0))])
+        }
+        "hidSetInputMode" => {
+            if let Some(p) = params {
+                let uuid = p.get("uuid").and_then(Plist::as_str).unwrap_or("");
+                let mode = p
+                    .get("hidInputMode")
+                    .and_then(Plist::as_u64)
+                    .unwrap_or(0) as u8;
+                cb.on_hid_set_input_mode(uuid, mode);
+            }
+            Plist::dict(vec![("status", Plist::Int(0))])
+        }
+        "duckAudio" => {
+            let vol = params
+                .and_then(|p| p.get("volume"))
+                .and_then(Plist::as_f64)
+                .unwrap_or(0.2);
+            let dur = params
+                .and_then(|p| p.get("durationMs"))
+                .and_then(Plist::as_f64)
+                .unwrap_or(500.0);
+            cb.on_duck_audio(vol, dur);
+            Plist::dict(vec![("status", Plist::Int(0))])
+        }
+        "unduckAudio" => {
+            let dur = params
+                .and_then(|p| p.get("durationMs"))
+                .and_then(Plist::as_f64)
+                .unwrap_or(500.0);
+            cb.on_unduck_audio(dur);
+            Plist::dict(vec![("status", Plist::Int(0))])
+        }
+        "flushAudio" => {
+            cb.on_flush_audio();
+            Plist::dict(vec![("status", Plist::Int(0))])
+        }
+        "disableBluetooth" => {
+            let dev_id = params
+                .and_then(|p| p.get("deviceID"))
+                .and_then(Plist::as_str)
+                .unwrap_or("");
+            cb.on_disable_bluetooth(dev_id);
+            Plist::dict(vec![("status", Plist::Int(0))])
+        }
+        "iAPSendMessage" => {
+            if let (Some(data), Some(tx), Some(ctrl), Some(mfi_prov)) = (
+                params.and_then(|p| p.get("data")).and_then(Plist::as_data),
+                event_tx.as_ref(),
+                wifi_iap2_ctrl.as_mut(),
+                mfi,
+            ) {
+                let mut link_guard = wifi_iap2_link.lock().unwrap_or_else(|p| p.into_inner());
+                let link = link_guard.get_or_insert_with(|| Iap2Link::new(0x01));
+
+                // If iPhone sent detect first, echo detect back before SYN
+                if data == IAP2_DETECT {
+                    tx.send_iap2_message(&IAP2_DETECT);
+                }
+                wifi_iap2_parser.push(data);
+                while let Some(item) = wifi_iap2_parser.next_item() {
+                    let (link_tx, csm_opt) = link.on_item(item);
+                    for raw in link_tx {
+                        tx.send_iap2_message(&raw);
+                    }
+                    if let Some(csm_bytes) = csm_opt
+                        && let Ok((replies, events)) = ctrl.handle_message(&csm_bytes, mfi_prov)
+                    {
+                        for r in replies {
+                            let framed = link.send_control_payload(&r);
+                            tx.send_iap2_message(&framed);
+                        }
+                        for ev in events {
+                            cb.on_wifi_iap2_event(ev);
+                        }
+                    }
+                }
+            }
+            Plist::dict(vec![("status", Plist::Int(0))])
+        }
+        _ => Plist::dict(vec![("status", Plist::Int(0))]),
+    }
+}
+
+fn extract_uri_path(uri: &str) -> &str {
+    if uri == "*" {
+        return "*";
+    }
+    if let Some(rest) = uri.strip_prefix("rtsp://") {
+        if let Some(pos) = rest.find('/') {
+            return &rest[pos..];
+        }
+        return "/";
+    }
+    uri
+}
+
+/// Converts a high-level mode transfer request into an AirPlay `/command changeModes` plist.
+/// Constraint values are exact AirPlay wire constants (`100` Anytime, `500` UserInitiated, `1000` Never).
+pub fn build_change_modes_plist(
+    screen_transfer: Option<(u8, u16, u16)>,
+    audio_transfer: Option<(u8, u16, u16)>,
+    turn_by_turn: Option<u8>,
+    phone_call: Option<u8>,
+    speech: Option<(u8, i8)>,
+) -> Plist {
+    let mut resources = Vec::new();
+    if let Some((tt, tc, bc)) = screen_transfer {
+        resources.push(Plist::dict(vec![
+            ("resourceID", Plist::UInt(1)),
+            ("transferType", Plist::UInt(u64::from(tt))),
+            ("transferPriority", Plist::UInt(500)),
+            ("takeConstraint", Plist::UInt(u64::from(tc))),
+            ("borrowConstraint", Plist::UInt(u64::from(bc))),
+        ]));
+    }
+    if let Some((tt, tc, bc)) = audio_transfer {
+        resources.push(Plist::dict(vec![
+            ("resourceID", Plist::UInt(2)),
+            ("transferType", Plist::UInt(u64::from(tt))),
+            ("transferPriority", Plist::UInt(500)),
+            ("takeConstraint", Plist::UInt(u64::from(tc))),
+            ("borrowConstraint", Plist::UInt(u64::from(bc))),
+        ]));
+    }
+    let mut app_states = Vec::new();
+    if let Some((ent, sm)) = speech {
+        app_states.push(Plist::dict(vec![
+            ("appStateID", Plist::UInt(1)),
+            ("entity", Plist::UInt(u64::from(ent))),
+            ("speechMode", Plist::Int(i64::from(sm))),
+        ]));
+    }
+    if let Some(ent) = phone_call {
+        app_states.push(Plist::dict(vec![
+            ("appStateID", Plist::UInt(2)),
+            ("entity", Plist::UInt(u64::from(ent))),
+        ]));
+    }
+    if let Some(ent) = turn_by_turn {
+        app_states.push(Plist::dict(vec![
+            ("appStateID", Plist::UInt(3)),
+            ("entity", Plist::UInt(u64::from(ent))),
+        ]));
+    }
+    let mut entries = Vec::new();
+    if !resources.is_empty() {
+        entries.push(("resources", Plist::Array(resources)));
+    }
+    if !app_states.is_empty() {
+        entries.push(("appStates", Plist::Array(app_states)));
+    }
+    Plist::dict(entries)
+}

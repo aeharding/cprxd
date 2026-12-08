@@ -1,0 +1,846 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Session coordinator bridging RTSP, Screen H.264 -> VPU, Wi-Fi iAP2, BlueZ, and Continuity IPC.
+
+use crate::config::{EnvConfig, KnobMode};
+use crate::ipc::{
+    CallDirection, CallStatus, CarPlayCallState, CarPlayHidAction, CarPlayManeuverType,
+    CarPlayRouteGuidance, CarPlayRouteState, ContinuityClient, ContinuityCommand,
+    ContinuityEnvelope, ContinuityEvent, ContinuityMessage, DistanceUnits, Entity, HidInputMode,
+    ModeStateSnapshot, ModeTransferType, NmeaSentenceMask, ResourceConstraint, SpeechMode,
+    SpeechState,
+};
+use crate::log;
+use crate::oem_icons::{ValidatedOemIcon, load_oem_icon_file, load_oem_icons_from_dir};
+use crate::{AIRPLAY_FEATURES_BASE, cprx_err, cprx_info, cprx_life};
+use cprx_hap::store::PairingStore;
+use cprx_hid::descriptors::{
+    DISPLAY_MAIN_UUID, HID_AC_HOME_UUID, HID_KNOB_UUID, HID_MEDIA_UUID, HID_TELEPHONY_UUID,
+    KnobProfile,
+};
+use cprx_hid::pll::VideoFramePll;
+use cprx_iap2::bt_cache::clear_bt_last;
+use cprx_iap2::control::{
+    Iap2ControlSession, Iap2Event, Iap2SessionConfig, Iap2TransportMode, LocationMask,
+};
+use cprx_media::screen::{ScreenStreamConfig, ScreenStreamHandle, spawn_screen_receiver};
+use cprx_rtsp::events::{EventPriority, ReverseEventSender};
+use cprx_rtsp::info::{AccessoryInfoConfig, OemIconInfo};
+use cprx_rtsp::server::{
+    ActiveSessionControl, AudioStreamSetup, RtspCallbacks, WireModesState,
+    build_change_modes_plist,
+};
+use std::collections::VecDeque;
+use std::io;
+use std::net::{SocketAddr, UdpSocket};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+/// Thread-safe outbound Continuity event queue flushed by the Continuity IPC worker thread.
+#[derive(Clone, Default)]
+pub struct ContinuityOutbox {
+    queue: Arc<Mutex<VecDeque<ContinuityEvent>>>,
+}
+
+impl ContinuityOutbox {
+    pub fn push(&self, evt: ContinuityEvent) {
+        if let Ok(mut q) = self.queue.lock() {
+            if q.len() >= 128 {
+                q.pop_front();
+            }
+            q.push_back(evt);
+        }
+    }
+
+    pub fn drain_all(&self) -> Vec<ContinuityEvent> {
+        self.queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+}
+
+pub struct SharedRuntimeState {
+    pub cfg: EnvConfig,
+    pub wifi_mac_upper: String,
+    pub wifi_bssid: [u8; 6],
+    pub bt_mac_upper: Mutex<String>,
+    pub bt_mac_bytes: Mutex<[u8; 6]>,
+    pub night_mode: AtomicBool,
+    pub nav_gain_db: Mutex<f32>,
+    pub oem_label: Mutex<String>,
+    pub oem_icons: Mutex<Vec<ValidatedOemIcon>>,
+    pub location_active: AtomicBool,
+    pub location_mask: Mutex<LocationMask>,
+    pub pll: Arc<VideoFramePll>,
+    pub screen_handle: Mutex<Option<ScreenStreamHandle>>,
+    pub stub_audio_sockets: Mutex<Vec<(u8, UdpSocket)>>,
+    pub session_ctl: ActiveSessionControl,
+    pub continuity_out: ContinuityOutbox,
+    pub store: Arc<Mutex<PairingStore>>,
+    #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+    pub bt_ctl: Mutex<Option<cprx_iap2::bluez::dbus_impl::BluezControl>>,
+}
+
+impl SharedRuntimeState {
+    pub fn new(
+        cfg: EnvConfig,
+        wifi_mac_upper: String,
+        wifi_bssid: [u8; 6],
+        bt_mac_upper: String,
+        bt_mac_bytes: [u8; 6],
+        store: Arc<Mutex<PairingStore>>,
+        session_ctl: ActiveSessionControl,
+    ) -> Arc<Self> {
+        let icons = load_oem_icons_from_dir(&cfg.oem_icon_dir);
+        let oem_label = cfg.oem_icon_label.clone();
+        Arc::new(Self {
+            cfg,
+            wifi_mac_upper,
+            wifi_bssid,
+            bt_mac_upper: Mutex::new(bt_mac_upper),
+            bt_mac_bytes: Mutex::new(bt_mac_bytes),
+            night_mode: AtomicBool::new(false),
+            nav_gain_db: Mutex::new(0.0),
+            oem_label: Mutex::new(oem_label),
+            oem_icons: Mutex::new(icons),
+            location_active: AtomicBool::new(false),
+            location_mask: Mutex::new(LocationMask::default()),
+            pll: Arc::new(VideoFramePll::new()),
+            screen_handle: Mutex::new(None),
+            stub_audio_sockets: Mutex::new(Vec::new()),
+            session_ctl,
+            continuity_out: ContinuityOutbox::default(),
+            store,
+            #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+            bt_ctl: Mutex::new(None),
+        })
+    }
+
+    pub fn update_bt_adapter_mac(&self, mac_upper: String, bytes: [u8; 6]) {
+        if let Ok(mut g) = self.bt_mac_upper.lock() {
+            *g = mac_upper;
+        }
+        if let Ok(mut g) = self.bt_mac_bytes.lock() {
+            *g = bytes;
+        }
+    }
+
+    pub fn request_keyframe(&self) {
+        if let Ok(g) = self.screen_handle.lock()
+            && let Some(ref h) = *g
+        {
+            h.request_sps_pps_prepend();
+        }
+        if let Some(tx) = self.session_ctl.event_sender() {
+            tx.send_force_keyframe(DISPLAY_MAIN_UUID);
+        }
+    }
+
+    pub fn handle_continuity_command(self: &Arc<Self>, cmd: ContinuityCommand) {
+        match cmd {
+            ContinuityCommand::SetNightMode { enabled } => {
+                self.night_mode.store(enabled, Ordering::SeqCst);
+                if let Some(tx) = self.session_ctl.event_sender() {
+                    tx.send_night_mode(enabled);
+                }
+                self.continuity_out
+                    .push(ContinuityEvent::NightModeAck { enabled });
+            }
+            ContinuityCommand::ChangeModes { request } => {
+                let Some(tx) = self.session_ctl.event_sender() else {
+                    return;
+                };
+                let map_tr = |tr: crate::ipc::ResourceTransfer| -> (u8, u16, u16) {
+                    let tt = match tr.transfer {
+                        ModeTransferType::Take => 1,
+                        ModeTransferType::Borrow => 3,
+                        ModeTransferType::Unborrow => 4,
+                    };
+                    let map_c = |c: Option<ResourceConstraint>| match c {
+                        Some(ResourceConstraint::Never) => 1000,
+                        Some(ResourceConstraint::UserInitiated) => 500,
+                        _ => 100,
+                    };
+                    (tt, map_c(tr.take_constraint), map_c(tr.borrow_constraint))
+                };
+                let map_ent = |e: Option<Entity>| match e {
+                    None => 0,
+                    Some(Entity::Controller) => 1,
+                    Some(Entity::Accessory) => 2,
+                };
+                let screen = request.screen.map(map_tr);
+                let audio = request.main_audio.map(map_tr);
+                let tbt = request.turn_by_turn.map(map_ent);
+                let call = request.phone_call.map(map_ent);
+                let speech = request.speech.map(|opt| match opt {
+                    None => (0u8, -1i8),
+                    Some(s) => (
+                        map_ent(Some(s.entity)),
+                        match s.mode {
+                            SpeechMode::Speaking => 1,
+                            SpeechMode::Recognizing => 2,
+                        },
+                    ),
+                });
+                let pl = build_change_modes_plist(screen, audio, tbt, call, speech);
+                tx.send_command("changeModes", pl, EventPriority::Control);
+            }
+            ContinuityCommand::RequestUi { url } => {
+                if let Some(tx) = self.session_ctl.event_sender() {
+                    tx.send_request_ui(&url);
+                }
+            }
+            ContinuityCommand::RequestKeyframe => {
+                self.request_keyframe();
+            }
+            ContinuityCommand::SendHid { action } => {
+                let Some(tx) = self.session_ctl.event_sender() else {
+                    return;
+                };
+                dispatch_continuity_hid(tx, action);
+            }
+            ContinuityCommand::SetOemIcons { label, icons } => {
+                if let Ok(mut g) = self.oem_label.lock() {
+                    *g = label;
+                }
+                let mut loaded = Vec::new();
+                for desc in icons {
+                    if let Some(p) = desc.path.as_deref()
+                        && let Ok(ic) = load_oem_icon_file(Path::new(p), desc.prerendered)
+                    {
+                        loaded.push(ic);
+                    }
+                }
+                if !loaded.is_empty()
+                    && let Ok(mut g) = self.oem_icons.lock()
+                {
+                    *g = loaded;
+                }
+            }
+            ContinuityCommand::SendLocation { nmea_sentences, .. } => {
+                if !self.location_active.load(Ordering::Relaxed) {
+                    return;
+                }
+                let mask = self
+                    .location_mask
+                    .lock()
+                    .map(|g| *g)
+                    .unwrap_or_default();
+                let filtered: Vec<String> = nmea_sentences
+                    .into_iter()
+                    .filter(|s| {
+                        (mask.gpgga && s.starts_with("$GPGGA"))
+                            || (mask.gprmc && s.starts_with("$GPRMC"))
+                            || (mask.gphdt && s.starts_with("$GPHDT"))
+                    })
+                    .collect();
+                if !filtered.is_empty() {
+                    let csm = Iap2ControlSession::encode_location_information(&filtered);
+                    let _ = self.session_ctl.send_wifi_iap2_csm(&csm);
+                }
+            }
+            ContinuityCommand::SetNavGain { gain_db } => {
+                if let Ok(mut g) = self.nav_gain_db.lock() {
+                    *g = gain_db;
+                }
+            }
+            ContinuityCommand::DisconnectSession {
+                clear_bt_last: clear_flag,
+                bt_mac,
+            } => {
+                cprx_life!(
+                    "DISCONNECT_SESSION",
+                    "reason=ipc_command clear_bt_last={clear_flag} bt_mac={bt_mac:?}"
+                );
+                if clear_flag {
+                    clear_bt_last(&self.cfg.bt_cache_path);
+                }
+                #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+                if let Ok(g) = self.bt_ctl.lock()
+                    && let Some(ref ctl) = *g
+                {
+                    ctl.request_disconnect(bt_mac, clear_flag);
+                }
+                self.session_ctl.disconnect_active();
+            }
+        }
+    }
+}
+
+fn dispatch_continuity_hid(tx: ReverseEventSender, action: CarPlayHidAction) {
+    match action {
+        CarPlayHidAction::AcHomePulse => {
+            // Mandatory >= 100 ms pulse so wireless RTT never squashes short-Home on backboardd
+            let _ = thread::Builder::new().name("cprx-hid-pulse".into()).spawn(move || {
+                tx.send_hid_report(HID_AC_HOME_UUID, &[0x01]);
+                thread::sleep(Duration::from_millis(110));
+                tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]);
+            });
+        }
+        CarPlayHidAction::AcBack { pressed } => {
+            let b0 = if pressed { 0x04 } else { 0x00 };
+            tx.send_hid_report(HID_KNOB_UUID, &[b0, 0, 0, 0]);
+        }
+        CarPlayHidAction::SiriVoicePulse => {
+            let _ = thread::Builder::new().name("cprx-siri-pulse".into()).spawn(move || {
+                tx.send_request_siri(2); // ButtonDown
+                thread::sleep(Duration::from_millis(110));
+                tx.send_request_siri(3); // ButtonUp
+            });
+        }
+        CarPlayHidAction::PlayPausePulse => pulse_1b_hid(tx, HID_MEDIA_UUID, 0x03),
+        CarPlayHidAction::NextTrackPulse => pulse_1b_hid(tx, HID_MEDIA_UUID, 0x04),
+        CarPlayHidAction::PrevTrackPulse => pulse_1b_hid(tx, HID_MEDIA_UUID, 0x05),
+        CarPlayHidAction::CallAnswerPulse => pulse_1b_hid(tx, HID_TELEPHONY_UUID, 0x01),
+        CarPlayHidAction::CallHangupPulse => pulse_1b_hid(tx, HID_TELEPHONY_UUID, 0x03),
+    }
+}
+
+fn pulse_1b_hid(tx: ReverseEventSender, uuid: &'static str, code: u8) {
+    let _ = thread::Builder::new().name("cprx-hid-1b".into()).spawn(move || {
+        tx.send_hid_report(uuid, &[code]);
+        thread::sleep(Duration::from_millis(75));
+        tx.send_hid_report(uuid, &[0x00]);
+    });
+}
+
+/// Bridges `cprx-rtsp` server callbacks into `SharedRuntimeState`.
+pub struct DaemonRtspCallbacks {
+    pub state: Arc<SharedRuntimeState>,
+}
+
+impl RtspCallbacks for DaemonRtspCallbacks {
+    fn info_config(&self) -> AccessoryInfoConfig {
+        let st = self.state.store.lock().unwrap_or_else(|p| p.into_inner());
+        let pi_uuid = st.device_id().to_string();
+        let pk_bytes = st.public_key_bytes();
+        drop(st);
+
+        let bt_mac = self
+            .state
+            .bt_mac_upper
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.state.wifi_mac_upper.clone());
+        let oem_label = self
+            .state
+            .oem_label
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.state.cfg.oem_icon_label.clone());
+        let oem_icons = self
+            .state
+            .oem_icons
+            .lock()
+            .map(|g| {
+                g.iter()
+                    .map(|ic| OemIconInfo {
+                        width_px: ic.width_px,
+                        height_px: ic.height_px,
+                        prerendered: ic.prerendered,
+                        png_bytes: ic.png_bytes.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        AccessoryInfoConfig {
+            device_id_mac: self.state.wifi_mac_upper.clone(),
+            bt_mac,
+            features: AIRPLAY_FEATURES_BASE,
+            status_flags: 0x04,
+            model: "Greenlight,1".into(),
+            name: self.state.cfg.bt_alias.clone(),
+            source_version: "366.0".into(),
+            protocol_version: "1.1".into(),
+            pi_uuid,
+            pk_bytes,
+            night_mode: self.state.night_mode.load(Ordering::Relaxed),
+            right_hand_drive: self.state.cfg.right_hand_drive,
+            max_fps: self.state.cfg.max_fps,
+            primary_input_device: self.state.cfg.primary_input as u8,
+            hid_multitouch: self.state.cfg.hid_mt,
+            knob_profile: match self.state.cfg.knob_mode {
+                KnobMode::Full => KnobProfile::MazdaFull,
+                KnobMode::AppleDial => KnobProfile::AppleSpecDial,
+            },
+            oem_icon_label: oem_label,
+            oem_icons,
+            // Phase 1 bring-up advertises L16 PCM + AAC-LC; Opus enabled in M5
+            advertise_aac_lc: true,
+            advertise_opus: false,
+        }
+    }
+
+    fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig> {
+        if !self.state.cfg.wifi_iap2 {
+            return None;
+        }
+        let bt_mac = self
+            .state
+            .bt_mac_bytes
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(self.state.wifi_bssid);
+        let serial = format!(
+            "GL{:02X}{:02X}{:02X}{:02X}",
+            self.state.wifi_bssid[2],
+            self.state.wifi_bssid[3],
+            self.state.wifi_bssid[4],
+            self.state.wifi_bssid[5]
+        );
+        Some(Iap2SessionConfig {
+            mode: Iap2TransportMode::WifiInSession,
+            name: self.state.cfg.bt_alias.clone(),
+            model: "Greenlight-Gen1".into(),
+            manufacturer: "Greenlight".into(),
+            serial,
+            firmware_version: env!("CARGO_PKG_VERSION").to_string(),
+            hardware_version: "1.0".into(),
+            bt_mac,
+            wifi_bssid: self.state.wifi_bssid,
+            wifi_ssid: self.state.cfg.ssid.clone(),
+            wifi_passphrase: self.state.cfg.pass.as_str().to_string(),
+            wifi_channel: self.state.cfg.channel,
+            enable_location: true,
+            enable_route_guidance: self.state.cfg.iap2_route_guidance,
+            enable_call_state: self.state.cfg.iap2_call_state,
+        })
+    }
+
+    fn ev_ac_vo(&self) -> bool {
+        self.state.cfg.ev_ac_vo
+    }
+
+    fn oem_return_take_screen(&self) -> bool {
+        self.state.cfg.oem_return_take_screen
+    }
+
+    fn on_pair_verify_failed(&self, reason: &str) {
+        cprx_life!("CARPLAY_PAIR_VERIFY_FAIL", "reason={reason}");
+    }
+
+    fn on_rtsp_setup_start(&self, device_name: Option<&str>) {
+        log::emit_boot_stage("rtsp_setup", device_name);
+        cprx_life!("RTSP_SETUP", "device={device_name:?}");
+    }
+
+    fn on_session_live(&self, device_name: Option<String>, _event_tx: ReverseEventSender) {
+        cprx_life!(
+            "SESSION_CONNECTED",
+            "device={device_name:?} wireless=true"
+        );
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Ok(g) = self.state.bt_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.set_wifi_carplay_active(true);
+        }
+        self.state.continuity_out.push(ContinuityEvent::SessionState {
+            connected: true,
+            device_name,
+            wireless: true,
+        });
+        if self.state.cfg.wifi_iap2 {
+            self.state.session_ctl.start_wifi_iap2();
+        }
+    }
+
+    fn on_session_ended(&self, reason: &str) {
+        cprx_life!("SESSION_DISCONNECTED", "reason={reason}");
+        self.state.location_active.store(false, Ordering::SeqCst);
+        self.state.pll.reset();
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Ok(g) = self.state.bt_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.set_wifi_carplay_active(false);
+        }
+        self.state.continuity_out.push(ContinuityEvent::SessionState {
+            connected: false,
+            device_name: None,
+            wireless: true,
+        });
+    }
+
+    fn on_setup_screen(&self, shared_secret: [u8; 32], stream_conn_id: u64) -> io::Result<u16> {
+        self.on_teardown_screen();
+        let scfg = ScreenStreamConfig {
+            shared_secret,
+            stream_connection_id: stream_conn_id,
+            vpu_stream_sock: self.state.cfg.vpu_stream_sock.clone(),
+            fallback_decoder: self.state.cfg.decoder.clone(),
+            screen_rcvbuf: self.state.cfg.screen_rcvbuf,
+        };
+        let state_kf = Arc::clone(&self.state);
+        let (port, handle) = spawn_screen_receiver(
+            scfg,
+            Arc::clone(&self.state.pll),
+            |mode| {
+                log::emit_boot_stage("vpu_client_attach", Some(mode));
+                cprx_life!("VPU_ATTACHED", "mode={mode}");
+            },
+            move || {
+                state_kf.request_keyframe();
+            },
+            |err| {
+                cprx_err!("SCREEN_ERROR: {err}");
+            },
+        )?;
+        if let Ok(mut g) = self.state.screen_handle.lock() {
+            *g = Some(handle);
+        }
+        cprx_life!("SCREEN_SETUP", "data_port={port} conn_id={stream_conn_id}");
+        Ok(port)
+    }
+
+    fn on_teardown_screen(&self) {
+        if let Ok(mut g) = self.state.screen_handle.lock()
+            && let Some(h) = g.take()
+        {
+            h.stop();
+        }
+    }
+
+    fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16> {
+        // M3 placeholder UDP sink (replaced by full RTP decoder + ALSA mixer in M5)
+        let sock = UdpSocket::bind("[::]:0")?;
+        let port = sock.local_addr()?.port();
+        cprx_life!(
+            "CARPLAY_OPEN_AUDIO",
+            "stream_type={} audio_type={} duplex={} format=0x{:x} spf={} data_port={}",
+            setup.stream_type,
+            setup.audio_type,
+            setup.input,
+            setup.audio_format,
+            setup.spf,
+            port
+        );
+        if let Ok(mut g) = self.state.stub_audio_sockets.lock() {
+            g.retain(|(t, _)| *t != setup.stream_type);
+            g.push((setup.stream_type, sock));
+        }
+        Ok(port)
+    }
+
+    fn on_teardown_audio(&self, stream_type: u8) {
+        if let Ok(mut g) = self.state.stub_audio_sockets.lock() {
+            let before = g.len();
+            g.retain(|(t, _)| *t != stream_type);
+            if g.len() != before {
+                cprx_life!("CARPLAY_CLOSE_AUDIO", "stream_type={stream_type}");
+            }
+        }
+    }
+
+    fn on_flush_audio(&self) {
+        cprx_info!("RTSP FLUSH audio");
+    }
+
+    fn on_duck_audio(&self, volume: f64, duration_ms: f64) {
+        cprx_life!(
+            "CARPLAY_AUDIO_DUCK",
+            "volume={volume:.2} duration_ms={duration_ms:.0}"
+        );
+    }
+
+    fn on_unduck_audio(&self, duration_ms: f64) {
+        cprx_life!("CARPLAY_AUDIO_UNDUCK", "duration_ms={duration_ms:.0}");
+    }
+
+    fn on_modes_changed(&self, m: &WireModesState) {
+        let map_e = |v: u8| {
+            if v == 1 {
+                Entity::Controller
+            } else {
+                Entity::Accessory
+            }
+        };
+        let map_opt_e = |v: u8| match v {
+            1 => Some(Entity::Controller),
+            2 => Some(Entity::Accessory),
+            _ => None,
+        };
+        let speech = match (map_opt_e(m.speech_entity), m.speech_mode) {
+            (Some(entity), 1) => Some(SpeechState {
+                entity,
+                mode: SpeechMode::Speaking,
+            }),
+            (Some(entity), 2) => Some(SpeechState {
+                entity,
+                mode: SpeechMode::Recognizing,
+            }),
+            _ => None,
+        };
+        let snapshot = ModeStateSnapshot {
+            carplay_connected: true,
+            screen_owner: map_e(m.screen_entity),
+            screen_permanent_owner: map_e(m.screen_permanent),
+            screen_borrowed: m.screen_entity != m.screen_permanent,
+            main_audio_owner: map_e(m.main_audio_entity),
+            main_audio_permanent_owner: map_e(m.main_audio_permanent),
+            main_audio_borrowed: m.main_audio_entity != m.main_audio_permanent,
+            turn_by_turn: map_opt_e(m.turn_by_turn_entity),
+            phone_call: map_opt_e(m.phone_call_entity),
+            speech,
+            reverse_active: false,
+        };
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::ModesChanged { snapshot });
+    }
+
+    fn on_oem_return_icon(&self) {
+        // Hot-screen OEM Return Icon tap: emit Accessory screen ownership without tearing down Screen TCP!
+        let snapshot = ModeStateSnapshot {
+            carplay_connected: true,
+            screen_owner: Entity::Accessory,
+            screen_permanent_owner: Entity::Accessory,
+            screen_borrowed: false,
+            main_audio_owner: Entity::Controller,
+            main_audio_permanent_owner: Entity::Controller,
+            main_audio_borrowed: false,
+            turn_by_turn: None,
+            phone_call: None,
+            speech: None,
+            reverse_active: false,
+        };
+        cprx_life!("OEM_RETURN_ICON_TAP", "hot_screen={}", !self.state.cfg.oem_return_take_screen);
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::ModesChanged { snapshot });
+    }
+
+    fn on_hid_set_input_mode(&self, uuid: &str, mode: u8) {
+        let m = match mode {
+            1 => HidInputMode::Character,
+            2 => HidInputMode::Scrolling,
+            3 => HidInputMode::ScrollingWithCharacters,
+            4 => HidInputMode::DialPad,
+            _ => HidInputMode::Default,
+        };
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::HidSetInputMode {
+                uuid: uuid.to_string(),
+                mode: m,
+            });
+    }
+
+    fn on_disable_bluetooth(&self, device_id: &str) {
+        cprx_life!("DISABLE_BLUETOOTH", "device_id={device_id}");
+        if self.state.cfg.bt_disable_on_iap2 {
+            #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+            if let Ok(g) = self.state.bt_ctl.lock()
+                && let Some(ref ctl) = *g
+            {
+                let mac = if device_id.is_empty() {
+                    None
+                } else {
+                    Some(device_id.to_string())
+                };
+                ctl.request_disconnect(mac, false);
+            }
+        }
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::DisableBluetooth {
+                device_id: device_id.to_string(),
+            });
+    }
+
+    fn on_wifi_iap2_event(&self, event: Iap2Event) {
+        match event {
+            Iap2Event::LocationControl { active, mask } => {
+                self.state.location_active.store(active, Ordering::SeqCst);
+                if let Ok(mut g) = self.state.location_mask.lock() {
+                    *g = mask;
+                }
+                self.state
+                    .continuity_out
+                    .push(ContinuityEvent::LocationControl {
+                        active,
+                        mask: NmeaSentenceMask {
+                            gpgga: mask.gpgga,
+                            gprmc: mask.gprmc,
+                            gpvtg: false,
+                            gphdt: mask.gphdt,
+                        },
+                    });
+            }
+            Iap2Event::RouteGuidance(rg) => {
+                let route_state = match rg.route_state {
+                    1 => CarPlayRouteState::Active,
+                    2 => CarPlayRouteState::Rerouting,
+                    3 => CarPlayRouteState::Arrived,
+                    4 => CarPlayRouteState::Paused,
+                    5 => CarPlayRouteState::Cancelled,
+                    _ => CarPlayRouteState::NotSet,
+                };
+                let distance_units = rg.distance_units.map(|u| match u {
+                    0 => DistanceUnits::Kilometers,
+                    1 => DistanceUnits::Miles,
+                    2 => DistanceUnits::Meters,
+                    3 => DistanceUnits::Yards,
+                    _ => DistanceUnits::Feet,
+                });
+                let maneuver = map_iap2_maneuver(rg.maneuver_type.unwrap_or(0), rg.exit_number);
+                self.state
+                    .continuity_out
+                    .push(ContinuityEvent::RouteGuidance {
+                        guidance: CarPlayRouteGuidance {
+                            route_state,
+                            maneuver,
+                            distance_to_maneuver_m: rg.distance_m,
+                            distance_units,
+                            road_name: rg.road_name,
+                            current_road_name: rg.current_road,
+                            destination_name: rg.destination,
+                            speed_limit_kph: None,
+                            eta_seconds: rg.eta_seconds,
+                        },
+                    });
+            }
+            Iap2Event::CallState(cs) => {
+                let status = match cs.status {
+                    1 | 3 => CallStatus::Dialing,
+                    2 => CallStatus::Incoming,
+                    4 => CallStatus::Active,
+                    5 => CallStatus::Holding,
+                    6 => CallStatus::Disconnecting,
+                    _ => CallStatus::Idle,
+                };
+                let direction = cs.direction.map(|d| {
+                    if d == 0 {
+                        CallDirection::Incoming
+                    } else {
+                        CallDirection::Outgoing
+                    }
+                });
+                self.state.continuity_out.push(ContinuityEvent::CallState {
+                    call: CarPlayCallState {
+                        status,
+                        call_uuid: cs.call_uuid,
+                        display_name: cs.display_name,
+                        started_mono_ms: (status == CallStatus::Active).then(log::mono_ms),
+                        direction,
+                        muted: false,
+                    },
+                });
+            }
+            other => {
+                cprx_info!("Wi-Fi iAP2 event: {other:?}");
+            }
+        }
+    }
+
+    fn on_log_info(&self, msg: &str) {
+        cprx_info!("{msg}");
+    }
+}
+
+fn map_iap2_maneuver(code: u16, exit_number: Option<u8>) -> CarPlayManeuverType {
+    match code {
+        0 => CarPlayManeuverType::NoTurn,
+        1 | 20 => CarPlayManeuverType::Left,
+        2 | 21 => CarPlayManeuverType::Right,
+        4 | 18 | 19 | 26 => CarPlayManeuverType::UTurnLeft,
+        6 | 7 => CarPlayManeuverType::RoundaboutExit {
+            exit_number: exit_number.unwrap_or(1).max(1),
+        },
+        8 | 22 => CarPlayManeuverType::OffRampLeft,
+        9 | 53 => CarPlayManeuverType::MergeRight,
+        10 | 12 | 27 => CarPlayManeuverType::Arrive,
+        13 => CarPlayManeuverType::KeepLeft,
+        14 => CarPlayManeuverType::KeepRight,
+        23 => CarPlayManeuverType::OffRampRight,
+        24 => CarPlayManeuverType::ArriveLeft,
+        25 => CarPlayManeuverType::ArriveRight,
+        28..=46 => CarPlayManeuverType::RoundaboutExit {
+            exit_number: exit_number.unwrap_or((code - 27) as u8).max(1),
+        },
+        47 => CarPlayManeuverType::SharpLeft,
+        48 => CarPlayManeuverType::SharpRight,
+        49 => CarPlayManeuverType::SlightLeft,
+        50 => CarPlayManeuverType::SlightRight,
+        52 => CarPlayManeuverType::MergeLeft,
+        _ => CarPlayManeuverType::Straight,
+    }
+}
+
+/// Spawns the Continuity IPC thread (primary Unix stream + localhost UDP fallback).
+pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBool>) {
+    let _ = thread::Builder::new()
+        .name("cprx-continuity".into())
+        .spawn(move || {
+            let udp_rx = UdpSocket::bind(&state.cfg.continuity_cmd_udp).ok();
+            if let Some(ref s) = udp_rx {
+                let _ = s.set_nonblocking(true);
+            }
+            let udp_tx = UdpSocket::bind("127.0.0.1:0").ok();
+            let udp_evt_target: Option<SocketAddr> = state.cfg.continuity_evt_udp.parse().ok();
+
+            let mut client: Option<ContinuityClient> = None;
+            let mut udp_buf = [0u8; 8192];
+
+            while !stop.load(Ordering::Relaxed) {
+                if client.is_none() {
+                    if let Ok(mut c) = ContinuityClient::connect(&state.cfg.continuity_sock) {
+                        let _ = c.set_nonblocking(true);
+                        if c.send_hello(log::mono_ms()).is_ok() {
+                            cprx_info!("Continuity Unix IPC connected");
+                            client = Some(c);
+                        }
+                    }
+                }
+
+                // Flush outbound Continuity events
+                let events = state.continuity_out.drain_all();
+                for ev in events {
+                    if let Some(ref mut c) = client {
+                        if c.send_event(log::mono_ms(), ev.clone()).is_err() {
+                            client = None;
+                        }
+                    } else if let (Some(s), Some(dst)) = (&udp_tx, udp_evt_target)
+                        && let Ok(line) = ContinuityEnvelope::event(log::mono_ms(), ev).to_ndjson_line()
+                    {
+                        let _ = s.send_to(line.as_bytes(), dst);
+                    }
+                }
+
+                // Poll inbound Continuity commands (single-authoritative-transport invariant!)
+                if let Some(ref mut c) = client {
+                    loop {
+                        match c.recv_command() {
+                            Ok(Some(cmd)) => state.handle_continuity_command(cmd),
+                            Ok(None) => {
+                                cprx_info!("Continuity Unix IPC EOF; will reconnect");
+                                client = None;
+                                break;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) => {
+                                cprx_info!("Continuity Unix IPC error ({e}); reconnecting");
+                                client = None;
+                                break;
+                            }
+                        }
+                    }
+                } else if let Some(ref s) = udp_rx {
+                    while let Ok((n, _)) = s.recv_from(&mut udp_buf) {
+                        if let Ok(line) = std::str::from_utf8(&udp_buf[..n])
+                            && let Ok(env) = ContinuityEnvelope::from_ndjson_line(line)
+                            && let ContinuityMessage::Command(cmd) = env.body
+                        {
+                            state.handle_continuity_command(cmd);
+                        }
+                    }
+                }
+
+                thread::sleep(Duration::from_millis(if client.is_some() { 15 } else { 250 }));
+            }
+        });
+}

@@ -1,2 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Zero-alloc H.264 Screen pipeline, RTP audio, spoken-nav mixer, and direct ALSA PCM (implemented in M3/M5).
+//! Zero-alloc ARMv7 NEON Screen H.264 pipeline, RTP audio streams, spoken-nav mixer, and direct
+//! Linux kernel ALSA PCM driver (`docs/WIRE_SPEC.md` §§10–11).
+
+pub mod screen;

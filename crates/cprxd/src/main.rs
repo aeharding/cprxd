@@ -5,16 +5,20 @@ mod config;
 mod ipc;
 mod log;
 mod oem_icons;
+mod session;
 
 use config::EnvConfig;
 use cprx_hap::aead;
 use cprx_hap::store::PairingStore;
+use cprx_iap2::bt_cache::parse_mac;
 use cprx_mfi::MfiProvider;
 use cprx_rtsp::mdns::MdnsServiceConfig;
 use cprx_rtsp::netinfo::{parse_mac_str, query_iface};
+use cprx_rtsp::server::{ActiveSessionControl, spawn_rtsp_server};
+use session::{DaemonRtspCallbacks, SharedRuntimeState, spawn_continuity_loop};
 use std::process::ExitCode;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Default AirPlay Wireless CarPlay 64-bit features bitmask (L16 PCM + AAC-LC + HAP, no HEVC).
 pub const AIRPLAY_FEATURES_BASE: u64 = (1 << 7)   // SCREEN
@@ -212,7 +216,7 @@ fn main() -> ExitCode {
                 s.device_id(),
                 s.paired_count()
             );
-            s
+            Arc::new(Mutex::new(s))
         }
         Err(e) => {
             cprx_err!("PairingStore failed: {e}");
@@ -227,25 +231,67 @@ fn main() -> ExitCode {
         .as_deref()
         .and_then(parse_mac_str)
         .unwrap_or(iface_info.mac);
+    let wifi_mac_upper = iface_info.mac_upper_colon();
+    let bt_mac_upper = cfg
+        .bt_mac
+        .clone()
+        .unwrap_or_else(|| wifi_mac_upper.clone());
+    let bt_mac_bytes = parse_mac(&bt_mac_upper).unwrap_or(wifi_bssid);
 
     let stop = Arc::new(AtomicBool::new(false));
+    let session_ctl = ActiveSessionControl::new();
 
-    // Spawn clean-room mDNS responder (_airplay._tcp + _carplay-ctrl._tcp browser)
+    let state = SharedRuntimeState::new(
+        cfg.clone(),
+        wifi_mac_upper.clone(),
+        wifi_bssid,
+        bt_mac_upper,
+        bt_mac_bytes,
+        Arc::clone(&store),
+        session_ctl.clone(),
+    );
+
+    // 1. Start Continuity NDJSON IPC client loop (/run/greenlight/carplay-continuity.sock)
+    spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop));
+
+    // 2. Start AirPlay CarPlay RTSP/1.0 TCP server on [::]:7000
+    let rtsp_cb = Arc::new(DaemonRtspCallbacks {
+        state: Arc::clone(&state),
+    });
+    if let Err(e) = spawn_rtsp_server(
+        cfg.rtsp_port,
+        iface_info.if_index,
+        Arc::clone(&store),
+        mfi.clone(),
+        rtsp_cb,
+        session_ctl.clone(),
+        Arc::clone(&stop),
+    ) {
+        cprx_err!("RTSP server bind failed on port {}: {e}", cfg.rtsp_port);
+        return ExitCode::FAILURE;
+    }
+    cprx_life!("RTSP_LISTENING", "port={}", cfg.rtsp_port);
+
+    // 3. Start mDNS responder (_airplay._tcp + _carplay-ctrl._tcp browser)
     #[cfg(target_os = "linux")]
     {
+        let (pi_uuid, pk_hex) = {
+            let s = store.lock().unwrap_or_else(|p| p.into_inner());
+            (s.device_id().to_string(), s.public_key_hex())
+        };
         let mdns_cfg = MdnsServiceConfig {
             iface: cfg.iface.clone(),
             instance_name: cfg.bt_alias.clone(),
             host_label: "Greenlight".into(),
             port: cfg.rtsp_port,
-            device_id_mac: iface_info.mac_upper_colon(),
+            device_id_mac: wifi_mac_upper,
             features: AIRPLAY_FEATURES_BASE,
             flags: 0x04,
             model: "Greenlight,1".into(),
             srcvers: "366.0".into(),
             protovers: "1.1".into(),
-            pi_uuid: store.device_id().to_string(),
-            pk_hex: store.public_key_hex(),
+            pi_uuid,
+            pk_hex,
         };
         cprx_rtsp::mdns::spawn_mdns_responder(
             mdns_cfg,
@@ -272,9 +318,9 @@ fn main() -> ExitCode {
         );
     }
 
-    // Spawn BlueZ D-Bus iAP2 bootstrap manager (when MFi hardware and bluez-dbus feature present)
+    // 4. Start BlueZ D-Bus iAP2 bootstrap manager
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-    let _bt_ctl = mfi.as_ref().map(|mfi_arc| {
+    if let Some(mfi_arc) = mfi.as_ref() {
         let bt_cfg = cprx_iap2::bluez::dbus_impl::BluezConfig {
             hci: cfg.hci.clone(),
             alias: cfg.bt_alias.clone(),
@@ -286,12 +332,16 @@ fn main() -> ExitCode {
             wifi_channel: cfg.channel,
             firmware_version: env!("CARGO_PKG_VERSION").to_string(),
         };
-        cprx_iap2::bluez::dbus_impl::spawn_bluez_manager(
+        let state_bt = Arc::clone(&state);
+        let ctl = cprx_iap2::bluez::dbus_impl::spawn_bluez_manager(
             bt_cfg,
             Arc::clone(mfi_arc),
             Arc::clone(&stop),
-            |ev| match ev {
+            move |ev| match ev {
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::HciReady { adapter_mac } => {
+                    if let Some(bytes) = parse_mac(&adapter_mac) {
+                        state_bt.update_bt_adapter_mac(adapter_mac.clone(), bytes);
+                    }
                     log::emit_boot_stage("hci0_ready", Some(&adapter_mac));
                     cprx_life!("BT_HCI_READY", "adapter_mac={adapter_mac}");
                 }
@@ -310,16 +360,19 @@ fn main() -> ExitCode {
                     cprx_err!("BT_ERROR: {msg}");
                 }
             },
-        )
-    });
+        );
+        if let Ok(mut g) = state.bt_ctl.lock() {
+            *g = Some(ctl);
+        }
+    }
 
-    let _icons = oem_icons::load_oem_icons_from_dir(&cfg.oem_icon_dir);
-    let _ = wifi_bssid;
     while !SHUTDOWN.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
+
+    cprx_life!("DAEMON_SHUTDOWN", "reason=signal");
+    session_ctl.disconnect_active();
     stop.store(true, Ordering::SeqCst);
-    std::thread::sleep(std::time::Duration::from_millis(150));
-    cprx_life!("DAEMON_EXIT", "reason=signal");
+    std::thread::sleep(std::time::Duration::from_millis(200));
     ExitCode::SUCCESS
 }

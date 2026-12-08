@@ -6,5 +6,7 @@ license.workspace = true
 
 [dependencies]
 cprx-hap.workspace = true
+cprx-hid.workspace = true
+cprx-iap2.workspace = true
 cprx-mfi.workspace = true
 libc.workspace = true
