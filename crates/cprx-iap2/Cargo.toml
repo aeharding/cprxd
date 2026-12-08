@@ -1,0 +1,14 @@
+[package]
+name = "cprx-iap2"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+bluez-dbus = ["dep:dbus"]
+
+[dependencies]
+cprx-mfi.workspace = true
+dbus = { workspace = true, optional = true }
+libc.workspace = true

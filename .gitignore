@@ -1,0 +1,12 @@
+/target
+/target-armhf
+.cprxd-armhf.tmp
+Cargo.lock
+*.tmp
+*.corrupt
+*.log
+.DS_Store
+homekit.bin
+homekit.json
+bt-last.txt
+cprxd-bench-keys.json

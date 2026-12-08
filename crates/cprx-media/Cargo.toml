@@ -1,0 +1,11 @@
+[package]
+name = "cprx-media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cprx-hap.workspace = true
+libc.workspace = true
+symphonia-codec-aac.workspace = true
+symphonia-core.workspace = true

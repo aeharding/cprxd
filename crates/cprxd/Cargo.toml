@@ -1,0 +1,21 @@
+[package]
+name = "cprxd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+bluez-dbus = ["cprx-iap2/bluez-dbus"]
+
+[dependencies]
+cprx-hap.workspace = true
+cprx-hid.workspace = true
+cprx-iap2.workspace = true
+cprx-media.workspace = true
+cprx-mfi.workspace = true
+cprx-rtsp.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true

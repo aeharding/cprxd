@@ -1,0 +1,10 @@
+[package]
+name = "cprx-rtsp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cprx-hap.workspace = true
+cprx-mfi.workspace = true
+libc.workspace = true
