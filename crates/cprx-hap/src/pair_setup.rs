@@ -6,8 +6,8 @@ use crate::hkdf::hkdf_sha512_32;
 use crate::srp::{CARPLAY_SETUP_PIN, SrpServerState};
 use crate::store::PairingStore;
 use crate::tlv8::{
-    self, ERR_AUTHENTICATION, ERR_UNKNOWN, TAG_ENCRYPTED_DATA, TAG_IDENTIFIER, TAG_METHOD,
-    TAG_PROOF, TAG_PUBLIC_KEY, TAG_SALT, TAG_SIGNATURE, TAG_STATE,
+    self, ERR_AUTHENTICATION, ERR_UNAVAILABLE, ERR_UNKNOWN, TAG_ENCRYPTED_DATA, TAG_IDENTIFIER,
+    TAG_METHOD, TAG_PROOF, TAG_PUBLIC_KEY, TAG_SALT, TAG_SIGNATURE, TAG_STATE,
 };
 use crate::HapError;
 use ed25519_dalek::{Signature, Signer, Verifier, VerifyingKey};
@@ -67,11 +67,15 @@ impl PairSetupSession {
     }
 
     fn handle_m1(&mut self, items: &[tlv8::TlvItem]) -> Result<(Vec<u8>, bool), HapError> {
-        if let Some(method) = tlv8::find_u8(items, TAG_METHOD)
-            && method != tlv8::METHOD_PAIR_SETUP
-            && method != tlv8::METHOD_PAIR_SETUP_AUTH
-        {
-            return Ok((tlv8::encode_error(2, ERR_UNKNOWN), false));
+        if let Some(method) = tlv8::find_u8(items, TAG_METHOD) {
+            if method == tlv8::METHOD_PAIR_SETUP_AUTH {
+                // Reject Method=1 (MFi-in-M4) with ERR_UNAVAILABLE so iOS cleanly falls back to
+                // Method=0 (PIN "3939") followed by encrypted POST /auth-setup!
+                return Ok((tlv8::encode_error(2, ERR_UNAVAILABLE), false));
+            }
+            if method != tlv8::METHOD_PAIR_SETUP {
+                return Ok((tlv8::encode_error(2, ERR_UNKNOWN), false));
+            }
         }
 
         let srp = match self.srp.take() {
@@ -330,6 +334,15 @@ mod tests {
         assert!(reloaded
             .find_controller("12345678-1234-4123-8123-1234567890ab")
             .is_some());
+
+        // Method=1 (Pair-Setup with MFi in M4) must return State=2, Error=ERR_UNAVAILABLE (0x06)
+        let mut sess_m1 = PairSetupSession::new();
+        let m1_auth = tlv8::encode(&[(TAG_STATE, &[1]), (TAG_METHOD, &[tlv8::METHOD_PAIR_SETUP_AUTH])]);
+        let (m2_err_wire, done_err) = sess_m1.handle(&m1_auth, &mut store).unwrap();
+        assert!(!done_err);
+        let m2_err = tlv8::decode(&m2_err_wire).unwrap();
+        assert_eq!(tlv8::find_u8(&m2_err, TAG_STATE), Some(2));
+        assert_eq!(tlv8::find_u8(&m2_err, tlv8::TAG_ERROR), Some(ERR_UNAVAILABLE));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

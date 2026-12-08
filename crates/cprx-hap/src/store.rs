@@ -361,6 +361,23 @@ impl PairingStore {
         self.save()
     }
 
+    /// Re-synchronizes in-memory pairing state with disk so an external `ClearAllPairings`
+    /// (removing `homekit.bin` on disk) takes effect immediately without restarting `cprxd`
+    /// and never resurrects deleted controllers on the next `upsert_controller`.
+    pub fn sync_from_disk(&mut self) {
+        if !self.path.exists() {
+            self.controllers.clear();
+            return;
+        }
+        if let Ok(disk) = Self::load_existing(&self.path) {
+            self.format = disk.format;
+            self.device_id = disk.device_id;
+            self.seed = disk.seed;
+            self.public_key = disk.public_key;
+            self.controllers = disk.controllers;
+        }
+    }
+
     fn serialize_homekit_bin(&self) -> Result<Vec<u8>, HapError> {
         let acc_uuid = parse_uuid_bytes(&self.device_id)?;
         let mut valid_ctrls: Vec<([u8; 16], [u8; 32])> = Vec::with_capacity(self.controllers.len());
@@ -594,6 +611,14 @@ mod tests {
         assert!(reloaded
             .find_controller("11223344-5566-4777-8888-99AABBCCDDEE")
             .is_some());
+
+        // External ClearAllPairings removing homekit.bin on disk clears in-memory controllers
+        fs::remove_file(&path).unwrap();
+        store.sync_from_disk();
+        assert_eq!(store.paired_count(), 0);
+        assert!(store
+            .find_controller("11223344-5566-4777-8888-99aabbccddee")
+            .is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

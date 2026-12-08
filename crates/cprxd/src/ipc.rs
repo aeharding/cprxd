@@ -17,20 +17,31 @@ pub const MAX_OEM_ICONS_PER_CMD: usize = 8;
 pub const MIN_NAV_GAIN_DB: f32 = -24.0;
 pub const MAX_NAV_GAIN_DB: f32 = 12.0;
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ContinuityEnvelope {
     pub v: u16,
     pub ts_ms: u64,
-    #[serde(flatten)]
     pub body: ContinuityMessage,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ContinuityMessage {
-    #[serde(rename = "cmd")]
     Command(ContinuityCommand),
-    #[serde(rename = "event")]
     Event(ContinuityEvent),
+}
+
+#[derive(Serialize)]
+struct OutboundEventWire<'a> {
+    v: u16,
+    ts_ms: u64,
+    event: &'a ContinuityEvent,
+}
+
+#[derive(Deserialize)]
+struct InboundCommandWire {
+    v: u16,
+    ts_ms: u64,
+    cmd: ContinuityCommand,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -40,7 +51,7 @@ pub enum Entity {
     Accessory,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ModeTransferType {
     Take,
@@ -48,7 +59,7 @@ pub enum ModeTransferType {
     Unborrow,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ResourceConstraint {
     Anytime,
@@ -56,7 +67,7 @@ pub enum ResourceConstraint {
     Never,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum BorrowReason {
     ReverseCamera,
@@ -79,33 +90,25 @@ pub struct SpeechState {
     pub mode: SpeechMode,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub struct ResourceTransfer {
     pub transfer: ModeTransferType,
     pub entity: Entity,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<BorrowReason>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub take_constraint: Option<ResourceConstraint>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub borrow_constraint: Option<ResourceConstraint>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct ModeChangeRequest {
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub screen: Option<ResourceTransfer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub main_audio: Option<ResourceTransfer>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub turn_by_turn: Option<Option<Entity>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub phone_call: Option<Option<Entity>>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub speech: Option<Option<SpeechState>>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ModeStateSnapshot {
     pub carplay_connected: bool,
     pub screen_owner: Entity,
@@ -120,7 +123,7 @@ pub struct ModeStateSnapshot {
     pub reverse_active: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum CarPlayHidAction {
     AcHomePulse,
@@ -133,17 +136,16 @@ pub enum CarPlayHidAction {
     CallHangupPulse,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct OemIconDescriptor {
     pub width_px: u16,
     pub height_px: u16,
     pub prerendered: bool,
     pub byte_len: usize,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 pub enum GnssFixQuality {
     Invalid,
     GpsFix,
@@ -151,7 +153,7 @@ pub enum GnssFixQuality {
     DeadReckoning,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
 pub struct GnssFix {
     pub timestamp_utc_ms: u64,
     pub latitude_deg: f64,
@@ -165,16 +167,15 @@ pub struct GnssFix {
     pub fix_quality: GnssFixQuality,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 pub struct NmeaSentenceMask {
     pub gpgga: bool,
     pub gprmc: bool,
     pub gpvtg: bool,
-    #[serde(default)]
     pub gphdt: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CarPlayRouteState {
     NotSet,
@@ -185,7 +186,7 @@ pub enum CarPlayRouteState {
     Cancelled,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DistanceUnits {
     Kilometers,
@@ -195,7 +196,7 @@ pub enum DistanceUnits {
     Feet,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CarPlayManeuverType {
     NoTurn,
@@ -207,6 +208,7 @@ pub enum CarPlayManeuverType {
     Right,
     SharpRight,
     UTurnLeft,
+    #[allow(dead_code)]
     UTurnRight,
     RoundaboutExit { exit_number: u8 },
     MergeLeft,
@@ -218,10 +220,11 @@ pub enum CarPlayManeuverType {
     Arrive,
     ArriveLeft,
     ArriveRight,
+    #[allow(dead_code)]
     OffRoute,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CarPlayRouteGuidance {
     pub route_state: CarPlayRouteState,
     pub maneuver: CarPlayManeuverType,
@@ -241,7 +244,7 @@ pub struct CarPlayRouteGuidance {
     pub eta_seconds: Option<u32>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallStatus {
     #[default]
@@ -253,14 +256,14 @@ pub enum CallStatus {
     Disconnecting,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CallDirection {
     Incoming,
     Outgoing,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct CarPlayCallState {
     pub status: CallStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -271,11 +274,10 @@ pub struct CarPlayCallState {
     pub started_mono_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub direction: Option<CallDirection>,
-    #[serde(default)]
     pub muted: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum HidInputMode {
     #[default]
@@ -286,7 +288,7 @@ pub enum HidInputMode {
     DialPad = 4,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContinuityCommand {
     SetNightMode { enabled: bool },
@@ -300,12 +302,12 @@ pub enum ContinuityCommand {
     DisconnectSession {
         #[serde(default)]
         clear_bt_last: bool,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         bt_mac: Option<String>,
     },
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContinuityEvent {
     Hello {
@@ -327,6 +329,7 @@ pub enum ContinuityEvent {
     CallState {
         call: CarPlayCallState,
     },
+    #[allow(dead_code)]
     OemIconRequested {
         sizes_px: Vec<u16>,
     },
@@ -359,7 +362,18 @@ impl ContinuityEnvelope {
     }
 
     pub fn to_ndjson_line(&self) -> io::Result<String> {
-        let mut s = serde_json::to_string(self)
+        let ContinuityMessage::Event(ref evt) = self.body else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cannot serialize inbound command envelope",
+            ));
+        };
+        let wire = OutboundEventWire {
+            v: self.v,
+            ts_ms: self.ts_ms,
+            event: evt,
+        };
+        let mut s = serde_json::to_string(&wire)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         s.push('\n');
         if s.len() > MAX_IPC_LINE_BYTES {
@@ -382,20 +396,19 @@ impl ContinuityEnvelope {
         if trimmed.is_empty() {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "empty line"));
         }
-        #[derive(Deserialize)]
-        struct Probe {
-            v: u16,
-        }
-        let probe: Probe = serde_json::from_str(trimmed)
+        let wire: InboundCommandWire = serde_json::from_str(trimmed)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if probe.v != CONTINUITY_API_VERSION {
+        if wire.v != CONTINUITY_API_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("unsupported continuity version {}", probe.v),
+                format!("unsupported continuity version {}", wire.v),
             ));
         }
-        let env: Self = serde_json::from_str(trimmed)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let env = Self {
+            v: wire.v,
+            ts_ms: wire.ts_ms,
+            body: ContinuityMessage::Command(wire.cmd),
+        };
         env.validate()?;
         Ok(env)
     }

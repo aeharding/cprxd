@@ -52,5 +52,3 @@ panic = "abort"
 strip = true
 
 # Keep the whole daemon compact (<2 MiB stripped ARMv7); NEON ChaCha20 & L16 swap are hand-tuned asm!.
-[profile.release.package.cprx-hid]
-opt-level = 2

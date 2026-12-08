@@ -413,17 +413,19 @@ fn read_exact_stoppable(stream: &mut TcpStream, buf: &mut [u8], stop: &AtomicBoo
 }
 
 /// Binds the Screen H.264 TCP listener and spawns the zero-alloc NEON decrypt -> VPU worker.
-pub fn spawn_screen_receiver<FAttach, FIdr, FKf, FErr>(
+pub fn spawn_screen_receiver<FAttach, FIdr, FCad, FKf, FErr>(
     cfg: ScreenStreamConfig,
     pll: Arc<VideoFramePll>,
     on_vpu_attached: FAttach,
     on_first_idr: FIdr,
+    on_cadence: FCad,
     on_need_keyframe: FKf,
     on_error: FErr,
 ) -> io::Result<(u16, ScreenStreamHandle)>
 where
     FAttach: Fn(&str) + Send + 'static,
     FIdr: Fn(usize) + Send + 'static,
+    FCad: Fn(String) + Send + 'static,
     FKf: Fn() + Send + 'static,
     FErr: Fn(String) + Send + 'static,
 {
@@ -472,6 +474,12 @@ where
             let mut hdr = [0u8; SCREEN_HDR_LEN];
             let mut rx_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
             let mut vpu_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
+            let mut cadence_dts: Vec<u32> = Vec::with_capacity(2048);
+            let mut cadence_win_start_us: u64 = mono_us();
+            let mut prev_frame_us: u64 = 0;
+            let mut gt25: u32 = 0;
+            let mut gt35: u32 = 0;
+            let mut gt50: u32 = 0;
             let mut avcc_cfg: Option<AvccConfig> = None;
             let mut frame_counter: u64 = 0;
             let mut first_idr_seen = false;
@@ -555,7 +563,65 @@ where
                             break;
                         }
                         frame_counter = frame_counter.wrapping_add(1);
-                        pll.observe_frame(mono_us());
+                        let now_us = mono_us();
+                        pll.observe_frame(now_us);
+                        if prev_frame_us > 0 {
+                            let dt_us = now_us.saturating_sub(prev_frame_us);
+                            // Track active-motion inter-frame cadence (ignore idle gaps > 250 ms)
+                            if dt_us <= 250_000 {
+                                if cadence_dts.len() < 2048 {
+                                    cadence_dts.push(dt_us as u32);
+                                }
+                                if dt_us > 25_000 {
+                                    gt25 += 1;
+                                }
+                                if dt_us > 35_000 {
+                                    gt35 += 1;
+                                }
+                                if dt_us > 50_000 {
+                                    gt50 += 1;
+                                }
+                            }
+                        }
+                        prev_frame_us = now_us;
+                        if now_us.saturating_sub(cadence_win_start_us) >= 30_000_000 {
+                            if !cadence_dts.is_empty() {
+                                // Compact shellsort (~80 B codegen vs ~8 KiB driftsort; <0.1 ms once/30s)
+                                let n = cadence_dts.len();
+                                let mut gap = n / 2;
+                                while gap > 0 {
+                                    for i in gap..n {
+                                        let v = cadence_dts[i];
+                                        let mut j = i;
+                                        while j >= gap && cadence_dts[j - gap] > v {
+                                            cadence_dts[j] = cadence_dts[j - gap];
+                                            j -= gap;
+                                        }
+                                        cadence_dts[j] = v;
+                                    }
+                                    gap /= 2;
+                                }
+                                let pct_tenths = |num: usize| -> (u32, u32) {
+                                    let idx = ((n - 1) * num / 100).min(n - 1);
+                                    let tenths = cadence_dts[idx] / 100;
+                                    (tenths / 10, tenths % 10)
+                                };
+                                let (p50_i, p50_f) = pct_tenths(50);
+                                let (p95_i, p95_f) = pct_tenths(95);
+                                let (p99_i, p99_f) = pct_tenths(99);
+                                let max_t = cadence_dts[n - 1] / 100;
+                                on_cadence(format!(
+                                    "frames={n} dt_p50_ms={p50_i}.{p50_f} dt_p95_ms={p95_i}.{p95_f} dt_p99_ms={p99_i}.{p99_f} dt_max_ms={}.{} gt25={gt25} gt35={gt35} gt50={gt50}",
+                                    max_t / 10,
+                                    max_t % 10
+                                ));
+                                cadence_dts.clear();
+                                gt25 = 0;
+                                gt35 = 0;
+                                gt50 = 0;
+                            }
+                            cadence_win_start_us = now_us;
+                        }
 
                         let want_sps = force_sps_pps.swap(false, Ordering::Relaxed);
                         if let Some(is_idr) = encode_avcc_to_vpu_frame(

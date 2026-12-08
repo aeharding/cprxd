@@ -421,6 +421,7 @@ fn main() -> ExitCode {
         let state_for_ctrl = Arc::clone(&state);
         let explicit_bssid = cfg.bssid.as_deref().and_then(parse_mac_str);
         let ctrl_found_logged = Arc::new(AtomicBool::new(false));
+        let last_ctrl_bt_disc: Mutex<Option<std::time::Instant>> = Mutex::new(None);
         let mdns_ctl = cprx_rtsp::mdns::spawn_mdns_responder(
             mdns_cfg,
             Arc::clone(&stop),
@@ -444,6 +445,17 @@ fn main() -> ExitCode {
             move |peer| {
                 if !ctrl_found_logged.swap(true, Ordering::Relaxed) {
                     log::emit_boot_stage("mdns_ctrl_found", Some(&peer.instance));
+                }
+                // Phone is live on Wi-Fi -> release BT ACL once per 5 s while session is still
+                // connecting so 2.4 GHz radio is 100% clear for RTSP/Screen (with automatic 6 s
+                // paging recovery if RTSP never reaches RECORD).
+                if !state_for_ctrl.session_ctl.is_active()
+                    && let Ok(mut last) = last_ctrl_bt_disc.lock()
+                    && last
+                        .is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+                {
+                    *last = Some(std::time::Instant::now());
+                    state_for_ctrl.disconnect_bt_acl_keep_cache();
                 }
                 state_for_ctrl.pause_bt_paging(std::time::Duration::from_secs(6));
                 cprx_info!(

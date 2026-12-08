@@ -551,6 +551,7 @@ fn handle_rtsp_connection(
             }
             ("POST", "/pair-setup") => {
                 let mut st = store.lock().unwrap_or_else(|p| p.into_inner());
+                st.sync_from_disk();
                 let body = match pair_setup.handle(&req.body, &mut st) {
                     Ok((resp_tlv, completed)) => {
                         if completed {
@@ -569,7 +570,8 @@ fn handle_rtsp_connection(
                 }
             }
             ("POST", "/pair-verify") => {
-                let st = store.lock().unwrap_or_else(|p| p.into_inner());
+                let mut st = store.lock().unwrap_or_else(|p| p.into_inner());
+                st.sync_from_disk();
                 let (body, verified) = match pair_verify.handle(&req.body, &st) {
                     Ok((resp_tlv, res)) => {
                         if res.is_none()

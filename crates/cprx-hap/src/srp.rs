@@ -93,11 +93,13 @@ fn compute_x(salt: &[u8; 16], username: &str, password: &str) -> BigUint {
     BigUint::from_bytes_be(&outer.finalize())
 }
 
+/// Computes SRP-6a client proof `M1` hashing the **exact wire bytes** of `A` (M3) and `B` (M2)
+/// so leading `0x00` bytes (~1 in 128 pairings) match Apple CoreUtils byte-for-byte.
 fn compute_m1(
     salt: &[u8; 16],
     username: &str,
-    a_pub: &BigUint,
-    b_pub: &BigUint,
+    a_wire: &[u8],
+    b_wire: &[u8],
     session_key: &[u8; 64],
 ) -> [u8; 64] {
     let hn = Sha512::digest(srp_modulus_n().to_bytes_be());
@@ -112,17 +114,18 @@ fn compute_m1(
     h.update(h_xor);
     h.update(hi);
     h.update(salt);
-    h.update(a_pub.to_bytes_be());
-    h.update(b_pub.to_bytes_be());
+    h.update(a_wire);
+    h.update(b_wire);
     h.update(session_key);
     let mut out = [0u8; 64];
     out.copy_from_slice(&h.finalize());
     out
 }
 
-fn compute_m2(a_pub: &BigUint, m1: &[u8; 64], session_key: &[u8; 64]) -> [u8; 64] {
+/// Computes SRP-6a server proof `M2` hashing the **exact wire bytes** of `A` (M3).
+fn compute_m2(a_wire: &[u8], m1: &[u8; 64], session_key: &[u8; 64]) -> [u8; 64] {
     let mut h = Sha512::new();
-    h.update(a_pub.to_bytes_be());
+    h.update(a_wire);
     h.update(m1);
     h.update(session_key);
     let mut out = [0u8; 64];
@@ -213,12 +216,19 @@ impl SrpServerState {
         let mut session_key = [0u8; 64];
         session_key.copy_from_slice(&k_digest);
 
-        let expected_m1 = compute_m1(&self.salt, self.username, &a_pub, &self.pub_b, &session_key);
+        let b_wire = self.public_b_bytes();
+        let expected_m1 = compute_m1(
+            &self.salt,
+            self.username,
+            client_a_bytes,
+            &b_wire,
+            &session_key,
+        );
         if expected_m1.ct_eq(client_m1).unwrap_u8() != 1 {
             return Err(HapError::Authentication);
         }
 
-        let m2 = compute_m2(&a_pub, &expected_m1, &session_key);
+        let m2 = compute_m2(client_a_bytes, &expected_m1, &session_key);
         Ok((session_key, m2))
     }
 }
@@ -257,9 +267,10 @@ pub(crate) mod test_client {
         let mut session_key = [0u8; 64];
         session_key.copy_from_slice(&Sha512::digest(shared_s.to_bytes_be()));
 
-        let m1 = compute_m1(salt, SRP_USERNAME, &a_pub, &b_pub, &session_key);
-        let m2 = compute_m2(&a_pub, &m1, &session_key);
-        (pad_384(&a_pub), m1, m2, session_key)
+        let a_wire = pad_384(&a_pub);
+        let m1 = compute_m1(salt, SRP_USERNAME, &a_wire, server_b_bytes, &session_key);
+        let m2 = compute_m2(&a_wire, &m1, &session_key);
+        (a_wire, m1, m2, session_key)
     }
 }
 
@@ -304,5 +315,34 @@ mod tests {
         assert!(srv.verify_client(&zero_a, &m1).is_err());
         let n_bytes = pad_384(srp_modulus_n());
         assert!(srv.verify_client(&n_bytes, &m1).is_err());
+
+        // Leading-0x00 wire bytes in A or B MUST be preserved in M1/M2 (1-in-128 CoreUtils fix)
+        let mut padded_a = [0x12u8; 384];
+        padded_a[0] = 0x00;
+        let mut padded_b = [0x34u8; 384];
+        padded_b[0] = 0x00;
+        let key = [0x56u8; 64];
+        let m1_padded = compute_m1(&[0x11; 16], SRP_USERNAME, &padded_a, &padded_b, &key);
+        let m1_stripped = compute_m1(&[0x11; 16], SRP_USERNAME, &padded_a[1..], &padded_b[1..], &key);
+        assert_ne!(m1_padded, m1_stripped);
+        let m2_padded = compute_m2(&padded_a, &m1_padded, &key);
+        let m2_stripped = compute_m2(&padded_a[1..], &m1_padded, &key);
+        assert_ne!(m2_padded, m2_stripped);
+
+        // Full exchange with an explicit leading-0x00 384B wire A (5^7 = 78125 -> 381 leading 0x00 bytes!)
+        let mut a_sec_zero = [0u8; 64];
+        a_sec_zero[63] = 7;
+        let (a_cli, m1_cli, m2_exp, k_cli) = test_client::client_exchange(
+            srv.salt(),
+            &srv.public_b_bytes(),
+            CARPLAY_SETUP_PIN,
+            &a_sec_zero,
+        );
+        assert_eq!(a_cli[0], 0x00);
+        let (k_srv, m2_srv) = srv
+            .verify_client(&a_cli, &m1_cli)
+            .expect("leading-zero wire A must verify");
+        assert_eq!(k_srv, k_cli);
+        assert_eq!(m2_srv, m2_exp);
     }
 }

@@ -37,7 +37,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::net::{SocketAddr, UdpSocket};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
@@ -87,6 +87,7 @@ pub struct SharedRuntimeState {
     pub audio_mixer: Mutex<Option<AudioMixerHandle>>,
     pub audio_streams: Mutex<Vec<RtpAudioStreamHandle>>,
     pub session_ctl: ActiveSessionControl,
+    pub session_gen: AtomicU32,
     pub continuity_out: ContinuityOutbox,
     pub store: Arc<Mutex<PairingStore>>,
     #[cfg(target_os = "linux")]
@@ -126,6 +127,7 @@ impl SharedRuntimeState {
             audio_mixer: Mutex::new(None),
             audio_streams: Mutex::new(Vec::new()),
             session_ctl,
+            session_gen: AtomicU32::new(0),
             continuity_out: ContinuityOutbox::default(),
             store,
             #[cfg(target_os = "linux")]
@@ -179,6 +181,17 @@ impl SharedRuntimeState {
         }
         #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
         let _ = dur;
+    }
+
+    #[allow(dead_code)]
+    pub fn disconnect_bt_acl_keep_cache(&self) {
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if self.cfg.bt_disable_on_iap2
+            && let Ok(g) = self.bt_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.request_disconnect(None, false);
+        }
     }
 
     pub fn build_info_config(&self) -> AccessoryInfoConfig {
@@ -645,11 +658,34 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             device_name,
             wireless: true,
         });
-        // Defer Wi-Fi iAP2 (`start_wifi_iap2`) until AFTER `SCREEN_FIRST_IDR` so MFi I2C +
-        // `accessoryd` XPC never contend with `SETUP Screen` / first H.264 IDR frame!
+        // Defer Wi-Fi iAP2 (`start_wifi_iap2`) until AFTER `SCREEN_FIRST_IDR` (with a 600 ms
+        // fallback if Screen stream doesn't open) so MFi I2C + `accessoryd` XPC never contend
+        // with `SETUP Screen` / first H.264 IDR frame!
+        let sess_gen = self.state.session_gen.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+        if self.state.cfg.wifi_iap2 {
+            let st_fb = Arc::clone(&self.state);
+            let _ = thread::Builder::new()
+                .name("cprx-iap2-defer".into())
+                .spawn(move || {
+                    for _ in 0..12 {
+                        thread::sleep(Duration::from_millis(50));
+                        if st_fb.session_gen.load(Ordering::SeqCst) != sess_gen
+                            || !st_fb.session_ctl.is_active()
+                        {
+                            return;
+                        }
+                    }
+                    if st_fb.session_gen.load(Ordering::SeqCst) == sess_gen
+                        && st_fb.session_ctl.is_active()
+                    {
+                        st_fb.session_ctl.start_wifi_iap2();
+                    }
+                });
+        }
     }
 
     fn on_session_ended(&self, reason: &str) {
+        self.state.session_gen.fetch_add(1, Ordering::SeqCst);
         let trims = self
             .state
             .audio_mixer()
@@ -710,6 +746,9 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                 if state_idr.cfg.wifi_iap2 {
                     state_idr.session_ctl.start_wifi_iap2();
                 }
+            },
+            |cadence| {
+                cprx_life!("SCREEN_CADENCE", "{cadence}");
             },
             move || {
                 state_kf.request_keyframe();

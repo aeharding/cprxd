@@ -91,6 +91,8 @@ pub mod dbus_impl {
         pub manage_discoverable: bool,
     }
 
+    type DisconnectReqSlot = Arc<Mutex<Option<(Option<String>, bool)>>>;
+
     /// Runtime handle allowing the AirPlay session to pause BT paging or disconnect BT ACL.
     #[derive(Clone)]
     pub struct BluezControl {
@@ -98,7 +100,7 @@ pub mod dbus_impl {
         bt_cache_path: PathBuf,
         wifi_carplay_active: Arc<AtomicBool>,
         pause_paging_until: Arc<Mutex<Option<Instant>>>,
-        disconnect_req: Arc<Mutex<Option<Option<String>>>>,
+        disconnect_req: DisconnectReqSlot,
     }
 
     impl BluezControl {
@@ -119,7 +121,11 @@ pub mod dbus_impl {
                 clear_bt_last(&self.bt_cache_path);
             }
             if let Ok(mut guard) = self.disconnect_req.lock() {
-                *guard = Some(mac);
+                *guard = Some((mac, clear_cache));
+            }
+            if clear_cache {
+                // Pause briefly so a forgotten phone is never re-paged before Disconnect completes
+                self.pause_paging_for(Duration::from_secs(2));
             }
         }
 
@@ -156,7 +162,7 @@ pub mod dbus_impl {
     {
         let wifi_carplay_active = Arc::new(AtomicBool::new(false));
         let pause_paging_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-        let disconnect_req: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
+        let disconnect_req: DisconnectReqSlot = Arc::new(Mutex::new(None));
 
         let control = BluezControl {
             hci: cfg.hci.clone(),
@@ -191,7 +197,7 @@ pub mod dbus_impl {
         stop: Arc<AtomicBool>,
         wifi_carplay_active: Arc<AtomicBool>,
         pause_paging_until: Arc<Mutex<Option<Instant>>>,
-        disconnect_req: Arc<Mutex<Option<Option<String>>>>,
+        disconnect_req: DisconnectReqSlot,
         on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
     ) {
         // Wait up to 15 s for dbus-daemon + bluetoothd to appear during early boot (50 ms poll).
@@ -497,6 +503,8 @@ pub mod dbus_impl {
         // Main D-Bus dispatch + low-latency separate-connection active BT pager loop
         let backoff_ms: [u64; 6] = [0, 150, 300, 500, 800, 1200];
         let mut backoff_idx: usize = 0;
+        let mut primary_attempts: u8 = 0;
+        let mut rr_index: usize = 1;
         let page_in_flight = Arc::new(AtomicBool::new(false));
         let mut prev_wifi_active = false;
 
@@ -516,21 +524,32 @@ pub mod dbus_impl {
                 }
                 if !wifi_now {
                     backoff_idx = 0;
+                    primary_attempts = 0;
+                    rr_index = 1;
                     if let Ok(mut g) = next_page_at.lock() {
                         *g = Instant::now() + Duration::from_millis(150);
                     }
                 }
             }
 
-            // Honor explicit Bluetooth disconnect requests (disableBluetooth / DisconnectSession)
+            // Honor explicit Bluetooth disconnect requests (disableBluetooth / DisconnectSession / ForgetDevice)
             let pending_disc = disconnect_req
                 .lock()
                 .ok()
                 .and_then(|mut g| g.take());
-            if let Some(target_mac_opt) = pending_disc {
+            if let Some((target_mac_opt, clear_cache)) = pending_disc {
                 let target_mac = target_mac_opt
                     .or_else(|| last_connected_mac.lock().ok().and_then(|g| g.clone()))
                     .or_else(|| read_bt_last(&cfg.bt_cache_path));
+                if clear_cache {
+                    // Clear in-memory last_connected_mac too so a forgotten phone is never re-paged!
+                    if let Ok(mut g) = last_connected_mac.lock() {
+                        *g = None;
+                    }
+                    immediate_page.store(false, Ordering::SeqCst);
+                    primary_attempts = 0;
+                    rr_index = 1;
+                }
                 if let Some(mac) = target_mac {
                     let dev_path = mac_to_device_path(&cfg.hci, &mac);
                     let _ = thread::Builder::new().name("cprx-bt-disc".into()).spawn(move || {
@@ -547,6 +566,12 @@ pub mod dbus_impl {
             let triggered_now = immediate_page.swap(false, Ordering::SeqCst);
             if triggered_now {
                 backoff_idx = 0;
+                primary_attempts = 0;
+                rr_index = 1;
+            }
+            if active_rfcomm.load(Ordering::Relaxed) {
+                primary_attempts = 0;
+                rr_index = 1;
             }
             let ready_to_page = triggered_now
                 || next_page_at
@@ -564,17 +589,41 @@ pub mod dbus_impl {
                 && !page_in_flight.load(Ordering::Relaxed)
                 && ready_to_page
             {
-                let target = last_connected_mac
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .or_else(|| read_bt_last(&cfg.bt_cache_path))
-                    .or_else(|| cfg.explicit_bt_mac.clone())
-                    .or_else(|| {
-                        list_bonded_peers(Path::new("/var/lib/bluetooth"), &adapter_mac)
-                            .into_iter()
-                            .next()
-                    });
+                // Multi-phone priority + round-robin candidate list:
+                // 1) Try primary (last_connected_mac / bt-last.txt / explicit_bt_mac) for 2 fast bursts
+                // 2) Then round-robin across ALL bonded peers so a 2nd paired phone connects cleanly!
+                let mut candidates: Vec<String> = Vec::new();
+                let mut push_unique = |mac: String| {
+                    let up = mac.to_ascii_uppercase();
+                    if parse_mac(&up).is_some() && !candidates.iter().any(|m| m == &up) {
+                        candidates.push(up);
+                    }
+                };
+                if let Ok(g) = last_connected_mac.lock()
+                    && let Some(ref m) = *g
+                {
+                    push_unique(m.clone());
+                }
+                if let Some(m) = read_bt_last(&cfg.bt_cache_path) {
+                    push_unique(m);
+                }
+                if let Some(ref m) = cfg.explicit_bt_mac {
+                    push_unique(m.clone());
+                }
+                for m in list_bonded_peers(Path::new("/var/lib/bluetooth"), &adapter_mac) {
+                    push_unique(m);
+                }
+
+                let target = if candidates.is_empty() {
+                    None
+                } else if triggered_now || primary_attempts < 2 || candidates.len() == 1 {
+                    primary_attempts = primary_attempts.saturating_add(1);
+                    Some(candidates[0].clone())
+                } else {
+                    let pick = candidates[rr_index % candidates.len()].clone();
+                    rr_index = rr_index.wrapping_add(1);
+                    Some(pick)
+                };
 
                 if let Some(peer_mac) = target {
                     let dev_path = mac_to_device_path(&cfg.hci, &peer_mac);
