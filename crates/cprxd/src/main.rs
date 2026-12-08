@@ -418,6 +418,7 @@ fn main() -> ExitCode {
         let sess_for_mdns = session_ctl.clone();
         let inviter_for_ann = inviter.clone();
         let state_for_ann = Arc::clone(&state);
+        let state_for_ctrl = Arc::clone(&state);
         let explicit_bssid = cfg.bssid.as_deref().and_then(parse_mac_str);
         let ctrl_found_logged = Arc::new(AtomicBool::new(false));
         let mdns_ctl = cprx_rtsp::mdns::spawn_mdns_responder(
@@ -444,6 +445,7 @@ fn main() -> ExitCode {
                 if !ctrl_found_logged.swap(true, Ordering::Relaxed) {
                     log::emit_boot_stage("mdns_ctrl_found", Some(&peer.instance));
                 }
+                state_for_ctrl.pause_bt_paging(std::time::Duration::from_secs(6));
                 cprx_info!(
                     "mDNS discovered _carplay-ctrl peer={} bt_id={:?} port={} addrs={:?}",
                     peer.instance,
@@ -507,7 +509,9 @@ fn main() -> ExitCode {
                         }
                         cprx_iap2::control::Iap2Event::WifiCredentialsSent => {
                             log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
-                            // iPhone is joining wlan0 RIGHT NOW -> blast mDNS announce + _carplay-ctrl queries!
+                            // Pause BT paging for 6 s (keeping ACL alive for carkitd validation!)
+                            // and blast mDNS announce + _carplay-ctrl queries!
+                            state_bt.pause_bt_paging(std::time::Duration::from_secs(6));
                             state_bt.boost_mdns_discovery();
                         }
                         _ => {}

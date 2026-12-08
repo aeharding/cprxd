@@ -439,8 +439,10 @@ impl Iap2ControlSession {
                 msg.push_u16_list(0x0007, &[MSG_REQUEST_WIFI_CONFIG]);
             }
             Iap2TransportMode::WifiInSession => {
-                let mut sent = vec![MSG_WIFI_CONFIG_INFO];
-                let mut recv = vec![MSG_REQUEST_WIFI_CONFIG];
+                // Omit 0x5702/0x5703 on Wi-Fi iAP2 so iOS accessoryd doesn't auto-send
+                // spurious Wi-Fi credential requests over the already-active Wi-Fi link!
+                let mut sent = Vec::new();
+                let mut recv = Vec::new();
                 if self.cfg.enable_location {
                     sent.push(MSG_LOCATION_INFO);
                     recv.push(MSG_START_LOCATION);

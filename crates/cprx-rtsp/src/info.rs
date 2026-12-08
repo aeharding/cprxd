@@ -281,6 +281,8 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
         ("features", Plist::UInt(cfg.features)),
         ("statusFlags", Plist::UInt(u64::from(cfg.status_flags))),
         ("manufacturer", Plist::String("Greenlight".into())),
+        ("firmwareRevision", Plist::String("1.0".into())),
+        ("hardwareRevision", Plist::String("1.0".into())),
         ("model", Plist::String(cfg.model.clone())),
         ("name", Plist::String(cfg.name.clone())),
         ("sourceVersion", Plist::String(cfg.source_version.clone())),
@@ -304,7 +306,9 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
             ]),
         ),
         ("rightHandDrive", Plist::Bool(cfg.right_hand_drive)),
-        ("keepAliveLowPower", Plist::Bool(true)),
+        // `keepAliveLowPower = false` + `keepAlivePort` in Initial SETUP activates iOS
+        // `carplay-kplv` (`keepAliveType = 4 LowPowerOnIdle`).
+        ("keepAliveLowPower", Plist::Bool(false)),
         ("keepAliveSendStatsAsBody", Plist::Bool(true)),
         (
             "extendedFeatures",

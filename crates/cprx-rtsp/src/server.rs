@@ -5,7 +5,7 @@ use crate::bplist::{self, Plist};
 use crate::events::{EventPriority, ReverseEventSender, spawn_reverse_event_channel};
 use crate::info::{AccessoryInfoConfig, build_info_plist};
 use crate::rtsp_wire::{RtspConn, RtspRequest, RtspResponse, bind_dual_stack_tcp};
-use crate::timesync::spawn_timesync;
+use crate::timesync::{spawn_keepalive_sink, spawn_timesync};
 use cprx_hap::auth_setup::handle_auth_setup;
 use cprx_hap::hkdf::derive_control_keys;
 use cprx_hap::pair_setup::PairSetupSession;
@@ -685,15 +685,17 @@ fn handle_rtsp_connection(
                     }
                     continue;
                 }
+                // Write `RECORD 200 OK` FIRST before triggering session callbacks so iOS can
+                // immediately proceed to `SETUP Screen` with zero delay!
+                let resp = RtspResponse::ok(&cseq, None, Vec::new());
+                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                    break;
+                }
                 if !session_live {
                     session_live = true;
                     let tx = event_tx.clone().unwrap_or_default();
                     cb.on_session_live(device_name.clone(), tx);
                     cb.on_modes_changed(&modes);
-                }
-                let resp = RtspResponse::ok(&cseq, None, Vec::new());
-                if conn.write_all_rtsp(&resp.encode()).is_err() {
-                    break;
                 }
             }
             ("FLUSH", _) => {
@@ -718,12 +720,7 @@ fn handle_rtsp_connection(
                     }
                     continue;
                 }
-                let empty = bplist::encode(&Plist::dict(vec![])).unwrap_or_default();
-                let resp = RtspResponse::ok(
-                    &cseq,
-                    Some("application/x-apple-binary-plist"),
-                    empty,
-                );
+                let resp = RtspResponse::ok(&cseq, None, Vec::new());
                 if conn.write_all_rtsp(&resp.encode()).is_err() {
                     break;
                 }
@@ -946,10 +943,15 @@ fn handle_setup(
     )
     .unwrap_or(0);
 
+    let keep_alive_port = spawn_keepalive_sink(Arc::clone(sess_stop)).unwrap_or(0);
+
     let mut resp = vec![
         ("eventPort", Plist::UInt(u64::from(event_port))),
         ("timingPort", Plist::UInt(u64::from(timing_port))),
     ];
+    if keep_alive_port > 0 {
+        resp.push(("keepAlivePort", Plist::UInt(u64::from(keep_alive_port))));
+    }
     if let Some(req_feats) = req_pl.get("features").and_then(Plist::as_array) {
         let supported: Vec<Plist> = req_feats
             .iter()

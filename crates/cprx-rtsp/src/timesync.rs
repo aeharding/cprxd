@@ -234,6 +234,23 @@ where
     Ok(local_port)
 }
 
+/// Spawns a passive dual-stack UDP keepalive sink (`keepAlivePort`) that drains incoming iOS
+/// `carplay-kplv` datagrams (`<= 8 B`) without replying, exiting cleanly when `stop` is set.
+pub fn spawn_keepalive_sink(stop: Arc<AtomicBool>) -> io::Result<u16> {
+    let sock = bind_dual_stack_udp()?;
+    let local_port = sock.local_addr()?.port();
+    sock.set_read_timeout(Some(Duration::from_millis(250)))?;
+    thread::Builder::new()
+        .name("cprx-kplv".into())
+        .spawn(move || {
+            let mut buf = [0u8; 64];
+            while !stop.load(Ordering::Relaxed) {
+                let _ = sock.recv(&mut buf);
+            }
+        })?;
+    Ok(local_port)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

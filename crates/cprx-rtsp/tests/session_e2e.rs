@@ -247,6 +247,8 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     assert_eq!(r_info.status_code, 200);
     let info_pl = bplist::decode(&r_info.body).unwrap();
     assert_eq!(info_pl.get("model").and_then(Plist::as_str), Some("CarPlay"));
+    assert_eq!(info_pl.get("manufacturer").and_then(Plist::as_str), Some("Greenlight"));
+    assert_eq!(info_pl.get("keepAliveLowPower").and_then(Plist::as_bool), Some(false));
     assert!(info_pl.get("vv").is_none());
     assert_eq!(
         info_pl.get("hidDevices").and_then(Plist::as_array).unwrap().len(),
@@ -280,7 +282,9 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     assert_eq!(r_setup.status_code, 200);
     let setup_pl = bplist::decode(&r_setup.body).unwrap();
     let event_port = setup_pl.get("eventPort").and_then(Plist::as_u64).unwrap() as u16;
+    let keepalive_port = setup_pl.get("keepAlivePort").and_then(Plist::as_u64).unwrap() as u16;
     assert!(event_port > 0);
+    assert!(keepalive_port > 0);
 
     // Verify TimeSync 0xD2 probe arrived and reply with 0xD3
     let mut ts_buf = [0u8; 64];
@@ -300,10 +304,16 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     let mut ev_conn = RtspConn::new(ev_stream);
     ev_conn.upgrade_hap(HapStreamCipher::new(invert_keys(derive_event_keys(&shared))));
 
-    // 5. RECORD -> session live
+    // 5. RECORD -> 200 OK sent first, then session_live callback fires immediately
     conn.write_all_rtsp(&encode_rtsp_request("RECORD", "rtsp://127.0.0.1/1", 5, None, &[]))
         .unwrap();
     assert_eq!(conn.read_response().unwrap().unwrap().status_code, 200);
+    for _ in 0..50 {
+        if cb.session_live.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     assert!(cb.session_live.load(Ordering::SeqCst));
 
     // 6. Send HID touch report from receiver -> verify encrypted POST /command on Reverse Event TCP!

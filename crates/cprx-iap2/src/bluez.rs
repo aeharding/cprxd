@@ -97,12 +97,21 @@ pub mod dbus_impl {
         hci: String,
         bt_cache_path: PathBuf,
         wifi_carplay_active: Arc<AtomicBool>,
+        pause_paging_until: Arc<Mutex<Option<Instant>>>,
         disconnect_req: Arc<Mutex<Option<Option<String>>>>,
     }
 
     impl BluezControl {
         pub fn set_wifi_carplay_active(&self, active: bool) {
             self.wifi_carplay_active.store(active, Ordering::SeqCst);
+        }
+
+        /// Temporarily pauses outbound BT paging (e.g. for 6 s after `WifiCredentialsSent`
+        /// while keeping the BT ACL alive for iOS `carkitd` validation).
+        pub fn pause_paging_for(&self, dur: Duration) {
+            if let Ok(mut g) = self.pause_paging_until.lock() {
+                *g = Some(Instant::now() + dur);
+            }
         }
 
         pub fn request_disconnect(&self, mac: Option<String>, clear_cache: bool) {
@@ -146,12 +155,14 @@ pub mod dbus_impl {
         F: Fn(BtStatusEvent) + Send + Sync + 'static,
     {
         let wifi_carplay_active = Arc::new(AtomicBool::new(false));
+        let pause_paging_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let disconnect_req: Arc<Mutex<Option<Option<String>>>> = Arc::new(Mutex::new(None));
 
         let control = BluezControl {
             hci: cfg.hci.clone(),
             bt_cache_path: cfg.bt_cache_path.clone(),
             wifi_carplay_active: Arc::clone(&wifi_carplay_active),
+            pause_paging_until: Arc::clone(&pause_paging_until),
             disconnect_req: Arc::clone(&disconnect_req),
         };
 
@@ -159,7 +170,15 @@ pub mod dbus_impl {
         thread::Builder::new()
             .name("cprx-bluez".into())
             .spawn(move || {
-                run_bluez_loop(cfg, mfi, stop, wifi_carplay_active, disconnect_req, on_status);
+                run_bluez_loop(
+                    cfg,
+                    mfi,
+                    stop,
+                    wifi_carplay_active,
+                    pause_paging_until,
+                    disconnect_req,
+                    on_status,
+                );
             })
             .expect("spawn cprx-bluez thread");
 
@@ -171,6 +190,7 @@ pub mod dbus_impl {
         mfi: Arc<dyn MfiProvider>,
         stop: Arc<AtomicBool>,
         wifi_carplay_active: Arc<AtomicBool>,
+        pause_paging_until: Arc<Mutex<Option<Instant>>>,
         disconnect_req: Arc<Mutex<Option<Option<String>>>>,
         on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
     ) {
@@ -533,7 +553,13 @@ pub mod dbus_impl {
                     .lock()
                     .map(|g| Instant::now() >= *g)
                     .unwrap_or(false);
+            let paging_paused = pause_paging_until
+                .lock()
+                .ok()
+                .and_then(|g| *g)
+                .is_some_and(|until| Instant::now() < until);
             if !wifi_now
+                && !paging_paused
                 && !active_rfcomm.load(Ordering::Relaxed)
                 && !page_in_flight.load(Ordering::Relaxed)
                 && ready_to_page

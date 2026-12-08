@@ -170,6 +170,17 @@ impl SharedRuntimeState {
         }
     }
 
+    pub fn pause_bt_paging(&self, dur: Duration) {
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Ok(g) = self.bt_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.pause_paging_for(dur);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+        let _ = dur;
+    }
+
     pub fn build_info_config(&self) -> AccessoryInfoConfig {
         let st = self.store.lock().unwrap_or_else(|p| p.into_inner());
         let pi_uuid = st.device_id().to_string();
@@ -593,6 +604,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_rtsp_accepted(&self, peer: &str) {
         log::emit_boot_stage("rtsp_accept", Some(peer));
+        self.state.pause_bt_paging(Duration::from_secs(6));
     }
 
     fn on_pair_verify_ok(&self, controller_id: &str) {
@@ -633,9 +645,8 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             device_name,
             wireless: true,
         });
-        if self.state.cfg.wifi_iap2 {
-            self.state.session_ctl.start_wifi_iap2();
-        }
+        // Defer Wi-Fi iAP2 (`start_wifi_iap2`) until AFTER `SCREEN_FIRST_IDR` so MFi I2C +
+        // `accessoryd` XPC never contend with `SETUP Screen` / first H.264 IDR frame!
     }
 
     fn on_session_ended(&self, reason: &str) {
@@ -684,6 +695,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             screen_rcvbuf: self.state.cfg.screen_rcvbuf,
         };
         let state_kf = Arc::clone(&self.state);
+        let state_idr = Arc::clone(&self.state);
         let (port, handle) = spawn_screen_receiver(
             scfg,
             Arc::clone(&self.state.pll),
@@ -691,10 +703,13 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                 log::emit_boot_stage("vpu_client_attach", Some(mode));
                 cprx_life!("VPU_ATTACHED", "mode={mode}");
             },
-            |idr_bytes| {
+            move |idr_bytes| {
                 log::emit_boot_stage("screen_first_idr", Some(&format!("{idr_bytes}B")));
                 log::emit_boot_stage("first_idr", Some("screen"));
                 cprx_life!("SCREEN_FIRST_IDR", "bytes={idr_bytes}");
+                if state_idr.cfg.wifi_iap2 {
+                    state_idr.session_ctl.start_wifi_iap2();
+                }
             },
             move || {
                 state_kf.request_keyframe();
