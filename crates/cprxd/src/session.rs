@@ -1774,14 +1774,36 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
             let mut udp_buf = [0u8; 8192];
 
             while !stop.load(Ordering::Relaxed) {
+                // 1. Poll inbound commands first: immediately reaps disconnected peers (freeing
+                //    client slots before accept_pending) and ensures synchronous replies such as
+                //    NightModeAck / DumpDiag flush in the very same tick!
                 if let Some(ref mut srv) = server {
-                    let init_evs = state.initial_control_events();
-                    if srv.accept_pending(log::mono_ms(), &init_evs) > 0 {
-                        cprx_info!("Control Unix IPC client connected (count={})", srv.client_count());
+                    for cmd in srv.poll_commands() {
+                        state.handle_continuity_command(cmd);
+                    }
+                }
+                if let Some(ref s) = udp_rx {
+                    while let Ok((n, _)) = s.recv_from(&mut udp_buf) {
+                        if let Ok(line) = std::str::from_utf8(&udp_buf[..n])
+                            && let Ok(env) = ContinuityEnvelope::from_ndjson_line(line)
+                            && let ContinuityMessage::Command(cmd) = env.body
+                        {
+                            state.handle_continuity_command(cmd);
+                        }
                     }
                 }
 
-                // Flush outbound Control events to all connected Unix clients (+ optional debug UDP)
+                // 2. Accept pending connections lazily (zero allocs/locks when no peer is pending)
+                if let Some(ref mut srv) = server
+                    && srv.accept_pending(log::mono_ms(), || state.initial_control_events()) > 0
+                {
+                    cprx_info!(
+                        "Control Unix IPC client connected (count={})",
+                        srv.client_count()
+                    );
+                }
+
+                // 3. Flush outbound Control events to all connected Unix clients (+ optional debug UDP)
                 let events = state.continuity_out.drain_all();
                 for ev in events {
                     let ts = log::mono_ms();
@@ -1792,25 +1814,6 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                         && let Ok(line) = ContinuityEnvelope::event(ts, ev).to_ndjson_line()
                     {
                         let _ = s.send_to(line.as_bytes(), dst);
-                    }
-                }
-
-                // Poll inbound Control commands from connected Unix clients
-                if let Some(ref mut srv) = server {
-                    for cmd in srv.poll_commands() {
-                        state.handle_continuity_command(cmd);
-                    }
-                }
-
-                // Poll optional opt-in --debug-udp command socket
-                if let Some(ref s) = udp_rx {
-                    while let Ok((n, _)) = s.recv_from(&mut udp_buf) {
-                        if let Ok(line) = std::str::from_utf8(&udp_buf[..n])
-                            && let Ok(env) = ContinuityEnvelope::from_ndjson_line(line)
-                            && let ContinuityMessage::Command(cmd) = env.body
-                        {
-                            state.handle_continuity_command(cmd);
-                        }
                     }
                 }
 

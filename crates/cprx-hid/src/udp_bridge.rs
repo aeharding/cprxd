@@ -153,15 +153,34 @@ fn mono_us() -> u64 {
     0
 }
 
-/// Binds a Unix `SOCK_DGRAM` socket at `path` with mode `0660`, refusing to unlink symlinks or
-/// any non-socket file (symlink-safe unlink).
+fn ensure_parent_dir_safe(dir: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if !meta.file_type().is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!("HID socket parent is not a real directory: {}", dir.display()),
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::create_dir_all(dir)?;
+        }
+        Err(e) => return Err(e),
+    }
+    if !matches!(dir.to_str(), Some("/" | "/tmp" | "/var/tmp" | "/run")) {
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o750));
+    }
+    Ok(())
+}
+
+/// Binds a Unix `SOCK_DGRAM` socket at `path` with mode `0660`, refusing to follow symlinked
+/// parent directories or unlink symlinks/non-socket files (symlink-safe).
 pub fn bind_unix_dgram_safe(path: &Path) -> io::Result<UnixDatagram> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
-        && !parent.exists()
     {
-        fs::create_dir_all(parent)?;
-        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o750));
+        ensure_parent_dir_safe(parent)?;
     }
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -481,6 +500,15 @@ mod tests {
         std::os::unix::fs::symlink(&reg, &link).unwrap();
         assert!(bind_unix_dgram_safe(&link).is_err());
         assert_eq!(fs::read(&reg).unwrap(), b"keep-me");
+
+        // Refuse to follow symlinked parent directory
+        let real_target = dir.join("real_target");
+        fs::create_dir_all(&real_target).unwrap();
+        let sym_dir = dir.join("symlink_dir");
+        std::os::unix::fs::symlink(&real_target, &sym_dir).unwrap();
+        let through_symlink = sym_dir.join("hid.sock");
+        assert!(bind_unix_dgram_safe(&through_symlink).is_err());
+        assert!(!real_target.join("hid.sock").exists());
 
         // Fresh socket path succeeds with mode 0660 and allows safe re-bind over stale socket
         let sock_path = dir.join("hid.sock");

@@ -679,9 +679,14 @@ impl ControlServer {
         self.clients.len()
     }
 
-    /// Accepts pending non-blocking connections up to `MAX_CONTROL_CLIENTS`, immediately
-    /// sending `Hello` plus any `initial_events` (such as current `SessionState`/`RadioPriority`).
-    pub fn accept_pending(&mut self, ts_ms: u64, initial_events: &[ContinuityEvent]) -> usize {
+    /// Accepts pending non-blocking connections up to `MAX_CONTROL_CLIENTS`, invoking
+    /// `initial_events_fn` lazily ONLY after a connection is accepted with a free slot, and
+    /// immediately sending `Hello` plus those initial events.
+    pub fn accept_pending(
+        &mut self,
+        ts_ms: u64,
+        mut initial_events_fn: impl FnMut() -> Vec<ContinuityEvent>,
+    ) -> usize {
         let mut accepted = 0usize;
         loop {
             match self.listener.accept() {
@@ -698,8 +703,8 @@ impl ControlServer {
                         .and_then(|line| peer.write_line(&line))
                         .is_ok();
                     if ok {
-                        for ev in initial_events {
-                            if ContinuityEnvelope::event(ts_ms, ev.clone())
+                        for ev in initial_events_fn() {
+                            if ContinuityEnvelope::event(ts_ms, ev)
                                 .to_ndjson_line()
                                 .and_then(|line| peer.write_line(&line))
                                 .is_err()
@@ -863,25 +868,45 @@ mod tests {
         assert!(ControlServer::bind(&link).is_err());
         assert_eq!(fs::read(&reg).unwrap(), b"do-not-delete");
 
+        // Refuse to follow symlinked parent directory
+        let real_target = dir.join("real_target");
+        fs::create_dir_all(&real_target).unwrap();
+        let sym_dir = dir.join("sym_dir");
+        std::os::unix::fs::symlink(&real_target, &sym_dir).unwrap();
+        assert!(ControlServer::bind(&sym_dir.join("control.sock")).is_err());
+        assert!(!real_target.join("control.sock").exists());
+
         // Bind real control.sock with 0660 perms
         let sock_path = dir.join("control.sock");
         let mut srv = ControlServer::bind(&sock_path).unwrap();
         let mode = fs::symlink_metadata(&sock_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o660);
 
+        // Idle accept_pending must NOT invoke initial_events_fn (zero idle allocs/locks)
+        let mut init_calls = 0usize;
+        assert_eq!(
+            srv.accept_pending(9, || {
+                init_calls += 1;
+                Vec::new()
+            }),
+            0
+        );
+        assert_eq!(init_calls, 0);
+
         let mut client = UnixStream::connect(&sock_path).unwrap();
         client
             .set_read_timeout(Some(Duration::from_secs(2)))
             .unwrap();
         assert_eq!(
-            srv.accept_pending(
-                10,
-                &[ContinuityEvent::RadioPriority {
-                    wifi_priority: false
+            srv.accept_pending(10, || {
+                init_calls += 1;
+                vec![ContinuityEvent::RadioPriority {
+                    wifi_priority: false,
                 }]
-            ),
+            }),
             1
         );
+        assert_eq!(init_calls, 1);
         assert_eq!(srv.client_count(), 1);
 
         // Client receives Hello + initial RadioPriority

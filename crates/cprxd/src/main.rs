@@ -287,6 +287,7 @@ fn main() -> ExitCode {
             "Failed to prepare run_dir {}: {e}",
             cfg.run_dir.display()
         );
+        return ExitCode::FAILURE;
     }
 
     if let Err(e) = aead::self_test() {

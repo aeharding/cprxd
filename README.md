@@ -13,13 +13,20 @@ CPRX_PASS="MyCarPlayPsk1234" ./target/release/cprxd \
 # and read [u32_le len][H.264 Annex-B] frames on --vpu-sock (or send SIGUSR1 to dump the 64 KiB flight recorder).
 ```
 
-## 3-Repo Map
+## How the 3 Repos Snap Together
 
-| Repository | Role | Boundary |
-|---|---|---|
-| **`cprxd`** *(this repo)* | Standalone, head-unit-agnostic Wireless CarPlay receiver sidecar (HAP, MFi 2.0C, iAP2/BlueZ, mDNS, RTSP, H.264/Audio/HID). | Binds `/run/cprxd/{control,hid}.sock` (`0660`) and writes binary Annex-B frames to `--vpu-sock`. Zero vendor/Mazda protocol coupling. |
-| **`mzd-kit`** | Pure zero-JSON Layer-1 Linux BSP, init/packaging (`mzd-pack`), hardware HAL daemon (`mzdd`), and VPU daemon (`mzd-vpu`) for Mazda3 CMU hardware. | Owns `/run/mzd/*` (`0750`, pure binary ABI), hardware VPU, DRM/LVDS, VIP/CAN, and sole sysfs `bt_coex_state`. Never links JSON or CarPlay code. |
-| **`greenlight`** | Automotive shell & daily-driver UI Guest packaged via `mzd-pack` with `cprxd` composed as an optional sidecar layer (`--vpu-sock /run/mzd/vpu-stream.sock --bt-coex-path=none --bose-split`). | Connects to `/run/cprxd/{control,hid}.sock`, forwards `RadioPriority` to `mzdd`, renders HUD/OEM icons/navigation audio state. |
+```text
+aeharding/mzd-kit                  Reusable Mazda Gen-1 platform: boot/, bsp/, mzdd/, sdk/ (mzd-vm, mzd-pack)
+        │  pinned mzd-kit-base + binary /run/mzd/* API (0750, L1-binds-all)
+        ▼
+aeharding/greenlight               Flagship daily-driver infotainment OS (pure Guest UI; zero board/kernel dup)
+        ▲  optional pinned mzd-pack sidecar layer (/run/cprxd/{control,hid}.sock)
+aeharding/cprxd (this repo)        Standalone head-unit-agnostic GPL-3.0 Wireless CarPlay receiver (zero Mazda deps)
+```
+
+- `mzd-kit` owns `/run/mzd/*` (`0750`, L1-binds-all, pure zero-JSON binary C-ABI + `camera.shm` + `mzdd`-owned `/run/mzd/healthy` + sole sysfs `bt_coex_state`).
+- `cprxd` stays strictly head-unit-agnostic & quarantined at `/run/cprxd/{control,hid}.sock` (`cprxd` binds both `0660`; connects to `--vpu-sock /run/mzd/vpu-stream.sock` as a client when layered onto `mzd-kit`).
+- `greenlight` is the pure Guest UI/OS consuming pinned `mzd-kit-base` + optional `cprxd` `mzd-pack` sidecar layer (`--vpu-sock /run/mzd/vpu-stream.sock --bt-coex-path=none --bose-split`).
 
 ## Architecture
 
