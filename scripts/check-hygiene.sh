@@ -55,7 +55,7 @@ else
 fi
 
 # 5. Zero private environment leaks across all git-tracked files
-priv_pattern='(^|[^0-9])(10[.]|172[.](1[6-9]|2[0-9]|3[01])[.])([0-9]{1,3}[.]){2}[0-9]{1,3}([^0-9]|$)|[.]home[.]arpa|/[U]sers/[A-Za-z0-9._-]+|/[h]ome/[a-z][a-z0-9._-]+/|\b[0-9]{8}-[0-9A-F]{16}\b|[<]hc from=|[h]c send t[0-9a-z]{2}'
+priv_pattern='(^|[^0-9])(10[.][0-9]{1,3}|172[.](1[6-9]|2[0-9]|3[01]))[.][0-9]{1,3}[.][0-9]{1,3}([^0-9]|$)|[.]home[.]arpa|/[U]sers/[A-Za-z0-9._-]+|/[h]ome/[a-z][a-z0-9._-]+/|\b[0-9]{8}-[0-9A-F]{16}\b|[<]hc from=|[h]c send t[0-9a-z]{2}'
 priv_hits="$(git ls-files -z | xargs -0 grep -En -- "$priv_pattern" 2>/dev/null || true)"
 # Also reject non-AP-example 192.168.x.y private LAN IPs (only 192.168.100.* CarPlay AP doc/test examples allowed)
 lan192_hits="$(git ls-files -z | xargs -0 grep -En -- '(^|[^0-9])192[.]168[.][0-9]{1,3}[.][0-9]{1,3}([^0-9]|$)' 2>/dev/null | grep -Ev '192[.]168[.]100[.]' || true)"
