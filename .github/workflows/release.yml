@@ -240,6 +240,7 @@ jobs:
       - name: Verify Checksums & Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.build-reproducible.outputs.release_tag }}
           RELEASE_VERSION: ${{ needs.build-reproducible.outputs.release_version }}
           MZD_KIT_REF: ${{ env.MZD_KIT_REF }}
@@ -248,8 +249,8 @@ jobs:
           cd release-assets
           sha256sum -c SHA256SUMS
 
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            echo "ERROR: GitHub Release $RELEASE_TAG already exists; refusing to overwrite" >&2
+          if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+            echo "ERROR: GitHub Release $RELEASE_TAG already exists in $GH_REPO; refusing to overwrite" >&2
             exit 1
           fi
 
@@ -276,6 +277,7 @@ jobs:
 
           GH_REL_ARGS=(
             "$RELEASE_TAG"
+            --repo "$GH_REPO"
             --verify-tag
             --title "cprxd ${RELEASE_TAG}"
             --notes-file ../release-notes.md

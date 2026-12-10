@@ -79,6 +79,12 @@ validate_rel_dest() {
         echo "ERROR: empty --extra destination path" >&2
         exit 1
     fi
+    case "$p" in
+        *$'\n'*|*$'\r'*)
+            echo "ERROR: control newline in --extra destination path rejected fail-closed" >&2
+            exit 1
+            ;;
+    esac
     if ! printf '%s' "$p" | grep -Eq '^[A-Za-z0-9._/@+-]+$'; then
         echo "ERROR: unsupported character in --extra destination path: $p" >&2
         exit 1
@@ -116,6 +122,12 @@ validate_rel_dest() {
 # Validate all --extra specs fail-closed before touching staging or running ABI checks
 SEEN_DESTS="|"
 for spec in "${EXTRAS[@]+"${EXTRAS[@]}"}"; do
+    case "$spec" in
+        *$'\n'*|*$'\r'*)
+            echo "ERROR: control newline in --extra spec rejected fail-closed" >&2
+            exit 1
+            ;;
+    esac
     lhs="${spec%%=*}"
     src="${spec#*=}"
     if [ "$lhs" = "$spec" ] || [ -z "$src" ]; then

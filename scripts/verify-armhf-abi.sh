@@ -89,7 +89,12 @@ if [ "$SIZE" -le 0 ] || [ "$SIZE" -ge "$MAX_BYTES" ]; then
 fi
 
 echo "=== DT_NEEDED ==="
-NEEDED="$("$READELF" -d "$BIN" | grep '(NEEDED)' || true)"
+READELF_D="$("$READELF" -d "$BIN")"
+NEEDED="$(printf '%s\n' "$READELF_D" | grep '(NEEDED)' || true)"
+if [ -z "$NEEDED" ]; then
+    echo "ERROR: no DT_NEEDED entries found (unexpected static or corrupt ELF)" >&2
+    exit 1
+fi
 printf '%s\n' "$NEEDED"
 if printf '%s\n' "$NEEDED" | grep -qE 'libatomic|libssl|libcrypto|libfdk-aac|libX11|libxcb'; then
     echo "ERROR: disallowed shared library dependency detected!" >&2
@@ -97,16 +102,26 @@ if printf '%s\n' "$NEEDED" | grep -qE 'libatomic|libssl|libcrypto|libfdk-aac|lib
 fi
 
 echo "=== GLIBC Version Ceiling (<= $MAX_GLIBC) ==="
-GLIBC_VERS="$("$READELF" -V "$BIN" | grep -oE 'GLIBC_[0-9]+\.[0-9]+' | sort -Vu || true)"
+READELF_V="$("$READELF" -V "$BIN")"
+GLIBC_VERS="$(printf '%s\n' "$READELF_V" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu || true)"
+if [ -z "$GLIBC_VERS" ]; then
+    echo "ERROR: no GLIBC_* version symbols found in dynamic symbol version table" >&2
+    exit 1
+fi
 printf '%s\n' "$GLIBC_VERS" | tail -n 10
-MAX_MAJ="${MAX_GLIBC%%.*}"
-MAX_MIN="${MAX_GLIBC#*.}"
+IFS='.' read -r MAX_MAJ MAX_MIN MAX_PATCH <<< "${MAX_GLIBC}.0"
+MAX_PATCH="${MAX_PATCH%%.*}"
 BAD_GLIBC="$(
     printf '%s\n' "$GLIBC_VERS" \
-    | awk -v max_maj="$MAX_MAJ" -v max_min="$MAX_MIN" -F_ '
+    | awk -v max_maj="$MAX_MAJ" -v max_min="$MAX_MIN" -v max_patch="${MAX_PATCH:-0}" -F_ '
         NF == 2 {
-            split($2, a, ".");
-            if ((a[1] + 0) > (max_maj + 0) || ((a[1] + 0) == (max_maj + 0) && (a[2] + 0) > (max_min + 0))) {
+            n = split($2, a, ".");
+            maj = a[1] + 0;
+            min = (n >= 2 ? a[2] + 0 : 0);
+            pat = (n >= 3 ? a[3] + 0 : 0);
+            if (maj > (max_maj + 0) ||
+                (maj == (max_maj + 0) && min > (max_min + 0)) ||
+                (maj == (max_maj + 0) && min == (max_min + 0) && pat > (max_patch + 0))) {
                 print $0;
             }
         }'
@@ -117,7 +132,8 @@ if [ -n "$BAD_GLIBC" ]; then
 fi
 
 echo "=== Undefined 64-bit Atomic Symbols ==="
-BAD_ATOMICS="$("$NM" -D -u "$BIN" | grep '__atomic_.*_8' || true)"
+NM_UNDEF="$("$NM" -D -u "$BIN")"
+BAD_ATOMICS="$(printf '%s\n' "$NM_UNDEF" | grep '__atomic_.*_8' || true)"
 if [ -n "$BAD_ATOMICS" ]; then
     echo "ERROR: 64-bit libatomic symbol imported:" >&2
     printf '%s\n' "$BAD_ATOMICS" >&2
