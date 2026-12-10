@@ -1,7 +1,6 @@
 /target
 /target-armhf
 .cprxd-armhf.tmp
-Cargo.lock
 *.tmp
 *.corrupt
 *.log

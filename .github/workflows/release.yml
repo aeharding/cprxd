@@ -1,0 +1,291 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: cprxd Reproducible ARMv7 Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Dry-run version string (e.g. 0.3.0-rc1; does NOT publish a GitHub Release)"
+        required: false
+        default: "0.0.0-dryrun"
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN_VERSION: "1.100.1"
+  # Pinned sidecar service hook sourced from public aeharding/mzd-kit (single source of truth;
+  # keeps aeharding/cprxd crates and tree 100% head-unit-agnostic).
+  MZD_KIT_REPO: "aeharding/mzd-kit"
+  MZD_KIT_REF: "8a8bf9f0db9836addaf6ebbd0f9e5b6acc26a944193fd3968bc5d338cf1b123e"
+  MZD_KIT_HOOK_PATH: "bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh"
+  MZD_KIT_HOOK_SHA256: "3ca1c3b1a8ee39856f1ab823b3d0bb595e3cb08380fa0409b0804d7d1b5109e0"
+
+jobs:
+  verify-workspace:
+    name: Hygiene, Format, Clippy & Test Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Clean-Room & Privacy Hygiene Gate
+        run: ./scripts/check-hygiene.sh
+
+      - name: Install Pinned Rust Toolchain (rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install libdbus Development Headers
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+
+      - name: Verify Format, Clippy & Tests (Default + bluez-dbus)
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --locked -p cprx-iap2 -p cprxd --all-targets --features bluez-dbus -- -D warnings
+          cargo test --workspace --locked
+          cargo test --locked -p cprx-iap2 -p cprxd --features bluez-dbus
+
+  build-reproducible:
+    name: Reproducible ARMv7 Build, Layer Pack & Double-Build Verification
+    runs-on: ubuntu-latest
+    needs: [verify-workspace]
+    timeout-minutes: 30
+    outputs:
+      release_tag: ${{ steps.meta.outputs.release_tag }}
+      release_version: ${{ steps.meta.outputs.release_version }}
+    steps:
+      - name: Validate Release Tag / Version
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$EVENT_NAME" = "push" ]; then
+            if ! printf '%s' "$REF_NAME" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "ERROR: release tag '$REF_NAME' does not match vX.Y.Z[-prerelease] format" >&2
+              exit 1
+            fi
+            REL_TAG="$REF_NAME"
+            REL_VER="${REF_NAME#v}"
+          else
+            if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+              echo "ERROR: dry-run version '$INPUT_VERSION' does not match X.Y.Z[-prerelease] format" >&2
+              exit 1
+            fi
+            REL_TAG="v${INPUT_VERSION}"
+            REL_VER="$INPUT_VERSION"
+          fi
+          printf 'release_tag=%s\n' "$REL_TAG" >> "$GITHUB_OUTPUT"
+          printf 'release_version=%s\n' "$REL_VER" >> "$GITHUB_OUTPUT"
+          echo "Resolved release_tag=$REL_TAG release_version=$REL_VER"
+
+      - name: Checkout cprxd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Sparse-Checkout Pinned mzd-pack Service Hook from aeharding/mzd-kit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ env.MZD_KIT_REPO }}
+          ref: ${{ env.MZD_KIT_REF }}
+          path: _mzd_hook
+          sparse-checkout: ${{ env.MZD_KIT_HOOK_PATH }}
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+
+      - name: Verify Pinned Service Hook Integrity (SHA-256 + BusyBox ash Syntax)
+        run: |
+          HOOK_FILE="_mzd_hook/${MZD_KIT_HOOK_PATH}"
+          if [ ! -f "$HOOK_FILE" ] || [ -L "$HOOK_FILE" ]; then
+            echo "ERROR: pinned service hook missing or symlink: $HOOK_FILE" >&2
+            exit 1
+          fi
+          ACTUAL_SHA="$(sha256sum "$HOOK_FILE" | awk '{print $1}')"
+          if [ "$ACTUAL_SHA" != "$MZD_KIT_HOOK_SHA256" ]; then
+            echo "ERROR: service hook SHA-256 mismatch: expected $MZD_KIT_HOOK_SHA256, got $ACTUAL_SHA" >&2
+            exit 1
+          fi
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends busybox-static
+          busybox sh -n "$HOOK_FILE"
+          echo "Pinned service hook verified: sha256=$ACTUAL_SHA"
+
+      - name: Build Pinned Debian 12 Bookworm ARMv7 Cross Image
+        run: docker build -f scripts/Dockerfile.armhf -t cprxd-rust-armhf:release scripts
+
+      - name: Run Two Independent Clean Builds & Verify Byte-for-Byte Reproducibility
+        env:
+          RELEASE_VERSION: ${{ steps.meta.outputs.release_version }}
+        run: |
+          mkdir -p release-assets
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/src:ro" \
+            -v "${GITHUB_WORKSPACE}/_mzd_hook/${MZD_KIT_HOOK_PATH}:/hook/cprxd.sh:ro" \
+            -v "${GITHUB_WORKSPACE}/release-assets:/out" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -e RELEASE_VERSION="$RELEASE_VERSION" \
+            cprxd-rust-armhf:release \
+            bash -euo pipefail -c '
+              export TZ=UTC LC_ALL=C SOURCE_DATE_EPOCH=0
+              export CARGO_HOME=/tmp/cargo-cache
+              mkdir -p "$CARGO_HOME"
+
+              # Fetch all locked crates once so both reproducibility builds run 100% --offline
+              mkdir -p /tmp/fetch-src
+              tar -C /src --exclude=./.git --exclude=./target --exclude=./_mzd_hook --exclude=./release-assets -cf - . \
+                | tar -C /tmp/fetch-src -xf -
+              (cd /tmp/fetch-src && cargo fetch --locked)
+              rm -rf /tmp/fetch-src
+
+              build_and_pack() {
+                local label="$1"
+                local src_dir="$2"
+                local tgt_dir="$3"
+                local dist_dir="$4"
+                echo "=== Reproducible Build Pass: ${label} (src=${src_dir}) ==="
+                mkdir -p "$src_dir" "$tgt_dir" "$dist_dir"
+                tar -C /src --exclude=./.git --exclude=./target --exclude=./_mzd_hook --exclude=./release-assets -cf - . \
+                  | tar -C "$src_dir" -xf -
+                CARGO_TARGET_DIR="$tgt_dir" CPRXD_OFFLINE=1 \
+                  "${src_dir}/scripts/build-armhf-repro.sh" "${dist_dir}/cprxd-armhf"
+                "${src_dir}/scripts/package-layer.sh" \
+                  --bin "${dist_dir}/cprxd-armhf" \
+                  --out "${dist_dir}/cprxd-layer-${RELEASE_VERSION}.tar.zst" \
+                  --extra "etc/mzd/services.d/cprxd.sh:0755=/hook/cprxd.sh"
+              }
+
+              # Two independent clean builds from distinct directory paths and fresh target dirs
+              build_and_pack "build-1" /tmp/repro-alpha/cprxd /tmp/tgt-alpha /tmp/dist-1
+              build_and_pack "build-2" /tmp/repro-beta-independent-verify/cprxd /tmp/tgt-beta /tmp/dist-2
+
+              echo "=== Reproducibility Verification (Build 1 vs Build 2) ==="
+              sha256sum \
+                /tmp/dist-1/cprxd-armhf \
+                /tmp/dist-2/cprxd-armhf \
+                "/tmp/dist-1/cprxd-layer-${RELEASE_VERSION}.tar.zst" \
+                "/tmp/dist-2/cprxd-layer-${RELEASE_VERSION}.tar.zst"
+
+              cmp /tmp/dist-1/cprxd-armhf /tmp/dist-2/cprxd-armhf
+              cmp "/tmp/dist-1/cprxd-layer-${RELEASE_VERSION}.tar.zst" "/tmp/dist-2/cprxd-layer-${RELEASE_VERSION}.tar.zst"
+              echo "REPRODUCIBILITY GATE: PASS (byte-for-byte identical binary and layer archive)"
+
+              cp /tmp/dist-1/cprxd-armhf /out/cprxd-armhf
+              chmod 0755 /out/cprxd-armhf
+              cp "/tmp/dist-1/cprxd-layer-${RELEASE_VERSION}.tar.zst" "/out/cprxd-layer-${RELEASE_VERSION}.tar.zst"
+              chmod 0644 "/out/cprxd-layer-${RELEASE_VERSION}.tar.zst"
+
+              (
+                cd /out
+                LC_ALL=C sha256sum cprxd-armhf "cprxd-layer-${RELEASE_VERSION}.tar.zst" > SHA256SUMS
+                sha256sum -c SHA256SUMS
+              )
+              chmod 0644 /out/SHA256SUMS
+              chown "${HOST_UID}:${HOST_GID}" \
+                /out/cprxd-armhf \
+                "/out/cprxd-layer-${RELEASE_VERSION}.tar.zst" \
+                /out/SHA256SUMS
+            '
+
+          ls -lh release-assets/
+          cat release-assets/SHA256SUMS
+
+      - name: Upload Verified Release Assets
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cprxd-release-assets
+          path: release-assets/
+          if-no-files-found: error
+          retention-days: 14
+
+  publish-release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-reproducible]
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    timeout-minutes: 10
+    steps:
+      - name: Download Verified Release Assets
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cprxd-release-assets
+          path: release-assets
+          digest-mismatch: error
+
+      - name: Verify Checksums & Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.build-reproducible.outputs.release_tag }}
+          RELEASE_VERSION: ${{ needs.build-reproducible.outputs.release_version }}
+          MZD_KIT_REF: ${{ env.MZD_KIT_REF }}
+          MZD_KIT_HOOK_SHA256: ${{ env.MZD_KIT_HOOK_SHA256 }}
+        run: |
+          cd release-assets
+          sha256sum -c SHA256SUMS
+
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            echo "ERROR: GitHub Release $RELEASE_TAG already exists; refusing to overwrite" >&2
+            exit 1
+          fi
+
+          BIN_BYTES="$(wc -c < cprxd-armhf | tr -d '[:space:]')"
+          LAYER_NAME="cprxd-layer-${RELEASE_VERSION}.tar.zst"
+          LAYER_BYTES="$(wc -c < "$LAYER_NAME" | tr -d '[:space:]')"
+
+          cat > ../release-notes.md <<EOF
+          Clean-room, GPL-3.0-or-later **cprxd ${RELEASE_TAG}** reproducible ARMv7-A release.
+
+          ### Verified Release Assets
+          - \`cprxd-armhf\` (${BIN_BYTES} bytes, \`< 2.0 MiB\`, ARMv7-A hard-float Cortex-A9 + NEON, \`GLIBC <= 2.34\`, \`0 libatomic\`, zero OpenSSL/X11)
+          - \`${LAYER_NAME}\` (${LAYER_BYTES} bytes, deterministic USTAR + \`zstd -19 -T1\` \`mzd-pack\` \`[[layers]]\` sidecar archive with \`usr/bin/cprxd\` and pinned \`etc/mzd/services.d/cprxd.sh\`)
+          - \`SHA256SUMS\`
+
+          ### Reproducibility Attestation
+          - Built twice from independent clean directory paths inside the pinned Debian 12 bookworm cross-build container (\`scripts/Dockerfile.armhf\`, Rust \`${RUST_TOOLCHAIN_VERSION}\`, \`--locked --offline\`, \`--remap-path-prefix\`, \`--format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner\`, \`zstd -19 -T1\`) and verified byte-for-byte identical.
+          - Service hook pinned to \`aeharding/mzd-kit@${MZD_KIT_REF}\` (SHA-256: \`${MZD_KIT_HOOK_SHA256}\`).
+
+          \`\`\`text
+          $(cat SHA256SUMS)
+          \`\`\`
+          EOF
+
+          GH_REL_ARGS=(
+            "$RELEASE_TAG"
+            --verify-tag
+            --title "cprxd ${RELEASE_TAG}"
+            --notes-file ../release-notes.md
+          )
+          case "$RELEASE_VERSION" in
+            *-*) GH_REL_ARGS+=(--prerelease) ;;
+          esac
+
+          gh release create \
+            "${GH_REL_ARGS[@]}" \
+            cprxd-armhf \
+            "$LAYER_NAME" \
+            SHA256SUMS

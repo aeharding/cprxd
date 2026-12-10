@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Reproducible ARMv7-A (Cortex-A9 + NEON, hard-float, GLIBC <= 2.34) cross-build image for cprxd.
+# Pinned multi-arch OCI digest supports both linux/amd64 (GitHub Actions) and linux/arm64 hosts.
+FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+
+RUN dpkg --add-architecture armhf \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        binutils-arm-linux-gnueabihf \
+        gcc-arm-linux-gnueabihf \
+        libc6-dev-armhf-cross \
+        libdbus-1-dev:armhf \
+        pkg-config \
+        tar \
+        zstd \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup component add clippy \
+    && rustup target add armv7-unknown-linux-gnueabihf
+
+ENV PKG_CONFIG_ALLOW_CROSS=1 \
+    PKG_CONFIG_PATH=/usr/lib/arm-linux-gnueabihf/pkgconfig \
+    CARGO_TARGET_ARMV7_UNKNOWN_LINUX_GNUEABIHF_LINKER=arm-linux-gnueabihf-gcc \
+    TZ=UTC \
+    LC_ALL=C
+
+WORKDIR /work

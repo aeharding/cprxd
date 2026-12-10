@@ -1,0 +1,107 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+name: cprxd CI & ARMv7 ABI Gate
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN_VERSION: "1.100.1"
+
+jobs:
+  hygiene:
+    name: Clean-Room, SPDX, Privacy & Static Hygiene Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run Clean-Room & Privacy Hygiene Gate
+        run: ./scripts/check-hygiene.sh
+
+  workspace:
+    name: Rust Format, Clippy & Test Suite (Linux)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain (rustfmt, clippy)
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+          components: rustfmt, clippy
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Install libdbus Development Headers (bluez-dbus feature)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
+
+      - name: Check Formatting
+        run: cargo fmt --all -- --check
+
+      - name: Clippy Workspace (Default Features, Strict)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Clippy BlueZ D-Bus Feature (Strict)
+        run: cargo clippy --locked -p cprx-iap2 -p cprxd --all-targets --features bluez-dbus -- -D warnings
+
+      - name: Test Workspace (Default Features)
+        run: cargo test --workspace --locked
+
+      - name: Test BlueZ D-Bus Feature
+        run: cargo test --locked -p cprx-iap2 -p cprxd --features bluez-dbus
+
+  armv7-abi:
+    name: ARMv7 Cross-Compile, Clippy, ABI Gate & Layer Smoke Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build Pinned Debian 12 Bookworm ARMv7 Cross Image
+        run: docker build -f scripts/Dockerfile.armhf -t cprxd-rust-armhf:ci scripts
+
+      - name: Run ARMv7 Clippy, Reproducible Build, ABI Gate (<2 MiB, GLIBC<=2.34, 0 libatomic) & Layer Check
+        run: |
+          OUT_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cprxd-ci-armhf.XXXXXX")"
+          trap 'rm -rf "$OUT_DIR"' EXIT
+          docker run --rm \
+            -v "${GITHUB_WORKSPACE}:/work:ro" \
+            -v "${OUT_DIR}:/out" \
+            -e HOST_UID="$(id -u)" \
+            -e HOST_GID="$(id -g)" \
+            -e CARGO_TARGET_DIR=/tmp/cprxd-target \
+            cprxd-rust-armhf:ci \
+            bash -euo pipefail -c '
+              cd /work
+              cargo clippy --locked --target armv7-unknown-linux-gnueabihf \
+                -p cprxd --all-targets --features bluez-dbus,arm-neon -- -D warnings
+              /work/scripts/build-armhf-repro.sh /out/cprxd-armhf
+              /work/scripts/package-layer.sh \
+                --bin /out/cprxd-armhf \
+                --out /out/cprxd-layer-ci.tar.zst
+              chown "${HOST_UID}:${HOST_GID}" /out/cprxd-armhf /out/cprxd-layer-ci.tar.zst
+            '
