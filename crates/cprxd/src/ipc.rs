@@ -295,6 +295,47 @@ pub enum HidInputMode {
     DialPad = 4,
 }
 
+/// Originating protocol source of a normalized phone-time observation (`docs/IPC_V1.md` §3.4).
+/// Each transport is reported independently — `cprxd` never silently picks a winner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+#[allow(dead_code)]
+pub enum TimeObservationSource {
+    Iap2DeviceTime,
+    AirplayTimesync,
+}
+
+/// Valid normalized phone-time sample cached per source until updated or invalidated on teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+pub struct PhoneTimeSample {
+    pub source: TimeObservationSource,
+    /// `CLOCK_MONOTONIC` milliseconds at wire RX (immune to `CLOCK_REALTIME` steps).
+    pub observed_mono_ms: u64,
+    /// Signed Unix epoch milliseconds (`1970-01-01T00:00:00Z`; no opinionated date bounds).
+    pub utc_ms: i64,
+    /// Total effective local-minus-UTC offset in minutes (including DST when active).
+    pub utc_offset_min: Option<i16>,
+    /// Optional DST component in minutes (e.g. `0` or `60`).
+    pub dst_offset_min: Option<i16>,
+    /// Optional estimated half-width uncertainty in milliseconds.
+    pub uncertainty_ms: Option<u32>,
+}
+
+impl PhoneTimeSample {
+    pub fn to_event(self) -> ContinuityEvent {
+        ContinuityEvent::TimeObservation {
+            source: self.source,
+            valid: true,
+            observed_mono_ms: self.observed_mono_ms,
+            utc_ms: Some(self.utc_ms),
+            utc_offset_min: self.utc_offset_min,
+            dst_offset_min: self.dst_offset_min,
+            uncertainty_ms: self.uncertainty_ms,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContinuityCommand {
@@ -397,6 +438,36 @@ pub enum ContinuityEvent {
         truncated: bool,
         lines: Vec<String>,
     },
+    /// Normalized phone-time observation (`docs/IPC_V1.md` §3.4).
+    /// `valid: true` carries `utc_ms` and optional offsets/uncertainty; `valid: false` signals
+    /// source loss/teardown with payload fields omitted.
+    TimeObservation {
+        source: TimeObservationSource,
+        valid: bool,
+        observed_mono_ms: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        utc_ms: Option<i64>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        utc_offset_min: Option<i16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        dst_offset_min: Option<i16>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        uncertainty_ms: Option<u32>,
+    },
+}
+
+impl ContinuityEvent {
+    pub fn time_observation_invalid(source: TimeObservationSource, observed_mono_ms: u64) -> Self {
+        Self::TimeObservation {
+            source,
+            valid: false,
+            observed_mono_ms,
+            utc_ms: None,
+            utc_offset_min: None,
+            dst_offset_min: None,
+            uncertainty_ms: None,
+        }
+    }
 }
 
 pub fn hello_event() -> ContinuityEvent {
@@ -1159,6 +1230,37 @@ mod tests {
                     ],
                 },
             ),
+            (
+                1400,
+                PhoneTimeSample {
+                    source: TimeObservationSource::Iap2DeviceTime,
+                    observed_mono_ms: 1395,
+                    utc_ms: 1_765_315_200_000,
+                    utc_offset_min: Some(-360),
+                    dst_offset_min: Some(0),
+                    uncertainty_ms: Some(1000),
+                }
+                .to_event(),
+            ),
+            (
+                1401,
+                PhoneTimeSample {
+                    source: TimeObservationSource::AirplayTimesync,
+                    observed_mono_ms: 1400,
+                    utc_ms: 1_765_315_200_123,
+                    utc_offset_min: None,
+                    dst_offset_min: None,
+                    uncertainty_ms: Some(4),
+                }
+                .to_event(),
+            ),
+            (
+                1402,
+                ContinuityEvent::time_observation_invalid(
+                    TimeObservationSource::Iap2DeviceTime,
+                    1402,
+                ),
+            ),
         ];
 
         assert_eq!(golden_lines.len(), expected.len());
@@ -1173,6 +1275,51 @@ mod tests {
                 idx + 1
             );
         }
+    }
+
+    #[test]
+    fn time_observation_allows_unusual_unix_epochs_and_omits_optional_fields_when_invalid() {
+        // 1975-01-01T00:00:00Z and pre-1970 negative UNIX ms must serialize faithfully (no taste bounds)
+        let y1975 = PhoneTimeSample {
+            source: TimeObservationSource::Iap2DeviceTime,
+            observed_mono_ms: 50,
+            utc_ms: 157_766_400_000,
+            utc_offset_min: Some(330),
+            dst_offset_min: Some(0),
+            uncertainty_ms: Some(1000),
+        }
+        .to_event();
+        let line_1975 = ContinuityEnvelope::event(51, y1975)
+            .to_ndjson_line()
+            .unwrap();
+        assert!(line_1975.contains("\"utc_ms\":157766400000"));
+        assert!(line_1975.contains("\"utc_offset_min\":330"));
+
+        let pre_epoch = PhoneTimeSample {
+            source: TimeObservationSource::AirplayTimesync,
+            observed_mono_ms: 60,
+            utc_ms: -86_400_000,
+            utc_offset_min: None,
+            dst_offset_min: None,
+            uncertainty_ms: None,
+        }
+        .to_event();
+        let line_neg = ContinuityEnvelope::event(61, pre_epoch)
+            .to_ndjson_line()
+            .unwrap();
+        assert!(line_neg.contains("\"utc_ms\":-86400000"));
+        assert!(!line_neg.contains("utc_offset_min"));
+        assert!(!line_neg.contains("dst_offset_min"));
+        assert!(!line_neg.contains("uncertainty_ms"));
+
+        let inv =
+            ContinuityEvent::time_observation_invalid(TimeObservationSource::AirplayTimesync, 70);
+        let line_inv = ContinuityEnvelope::event(71, inv).to_ndjson_line().unwrap();
+        assert!(line_inv.contains("\"valid\":false"));
+        assert!(!line_inv.contains("utc_ms"));
+        assert!(!line_inv.contains("utc_offset_min"));
+        assert!(!line_inv.contains("dst_offset_min"));
+        assert!(!line_inv.contains("uncertainty_ms"));
     }
 
     #[test]

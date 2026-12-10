@@ -13,3 +13,6 @@
 {"v":1,"ts_ms":1200,"event":{"type":"radio_priority","wifi_priority":true}}
 {"v":1,"ts_ms":1201,"event":{"type":"radio_priority","wifi_priority":false}}
 {"v":1,"ts_ms":1300,"event":{"type":"diag_dump","uptime_ms":1300,"errors":0,"audio_trims":1,"coex_watchdogs":0,"sessions_connected":1,"ring_bytes":128,"truncated":false,"lines":["BOOT_STAGE stage=mdns_announced ts_us=50000 detail=_airplay._tcp"]}}
+{"v":1,"ts_ms":1400,"event":{"type":"time_observation","source":"iap2_device_time","valid":true,"observed_mono_ms":1395,"utc_ms":1765315200000,"utc_offset_min":-360,"dst_offset_min":0,"uncertainty_ms":1000}}
+{"v":1,"ts_ms":1401,"event":{"type":"time_observation","source":"airplay_timesync","valid":true,"observed_mono_ms":1400,"utc_ms":1765315200123,"uncertainty_ms":4}}
+{"v":1,"ts_ms":1402,"event":{"type":"time_observation","source":"iap2_device_time","valid":false,"observed_mono_ms":1402}}

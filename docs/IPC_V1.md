@@ -38,10 +38,10 @@
    - Display presentation, touch/knob hardware capture, and platform power/camera switching remain owned by the host compositor/supervisor.
    - With `--bt-coex-path=none`, `cprxd` **never** writes `/sys` directly; instead it emits `RadioPriority { wifi_priority: true | false }` over `/run/cprxd/control.sock` so a single platform supervisor owns hardware Wi-Fi/BT TDM coexistence.
 3. **Walk-away / graceful disconnect hygiene:** Whenever a phone disconnects (`TEARDOWN`, TCP EOF, timing timeout, `DisconnectSession`, `ForgetDevice`, or `ClearPairings`), `cprxd`:
-   - Emits `SessionState { connected: false, wireless: true }`, `AltAudioState { active: false }` (if active), and `RadioPriority { wifi_priority: false }` (if prioritized).
+   - Emits `TimeObservation { source, valid: false, observed_mono_ms }` for every previously active phone-time source, `SessionState { connected: false, wireless: true }`, `AltAudioState { active: false }` (if active), and `RadioPriority { wifi_priority: false }` (if prioritized).
    - Immediately closes its `--vpu-sock` connection (sending EOF to the video decoder).
    - Silences and releases ALSA rings, resets the touch resampler, PLL, and knob coalescer, and stays ready for the next phone without exiting.
-4. **Crash-restart idempotency:** Host clients detect EOF on `control.sock` and `vpu-stream.sock`, clear CarPlay overlays/audio/radio priority, and reconnect to `/run/cprxd/control.sock` once `cprxd` restarts. On accept, `cprxd` immediately sends `Hello` followed by current `RadioPriority` (and `SessionState` if a session is live).
+4. **Crash-restart idempotency:** Host clients detect EOF on `control.sock` and `vpu-stream.sock`, clear CarPlay overlays/audio/radio priority/phone time, and reconnect to `/run/cprxd/control.sock` once `cprxd` restarts. On accept, `cprxd` immediately sends `Hello` followed by current `RadioPriority`, plus `SessionState` and any active `TimeObservation` snapshots if a session is live.
 5. **Clean shutdown (`SIGTERM` / `SIGINT`):** Tears down any active session, restores balanced radio coex (`RadioPriority { wifi_priority: false }` / `bt_coex_state=1`), removes its bound Unix sockets cleanly, and exits with status `0`.
 
 ---
@@ -124,7 +124,7 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 13. **`dump_diag`** — `{"v":1,"ts_ms":1022,"cmd":{"type":"dump_diag"}}`  
     Dumps the full bounded ~64 KiB flight recorder ring + counters to `stderr` AND emits a bounded `diag_dump` event (`<= 16 KiB` serialized) on `control.sock`.
 
-### 3.4 Events (`cprxd → client`) — Complete 13-Variant Schema
+### 3.4 Events (`cprxd → client`) — Complete 14-Variant Schema
 
 1. **`hello`** — Emitted immediately on every accepted client connection (`rx_version`, `capabilities`: `["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]`).
 2. **`session_state`** — `{ "connected": bool, "device_name"?: string, "wireless": bool }`.
@@ -143,6 +143,20 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
     - `wifi_priority: false`: `8 s` connect watchdog expiry, `set_pairing_mode(true)` / BlueZ `Adapter1.Discoverable`, `disconnect_session`, `forget_device`, `clear_pairings`, `session_ended`, or daemon `shutdown`.
 13. **`diag_dump`** — `{"v":1,"ts_ms":1300,"event":{"type":"diag_dump","uptime_ms":...,"errors":0,"audio_trims":0,"coex_watchdogs":0,"sessions_connected":1,"ring_bytes":...,"truncated":false,"lines":[...]}}`  
     Bounded tail snapshot of the 64 KiB flight recorder (`<= 10 KiB` raw payload so NDJSON stays safely under the `16 KiB` line cap).
+14. **`time_observation`** — Normalized phone wall-clock observation following the signals-not-decisions boundary (`cprxd` **never** calls `clock_settime()` or arbitrates across time sources; all `cprxd` internal timers remain strictly `CLOCK_MONOTONIC`):
+    - Valid observation (e.g. UTC + TZ + DST): `{"v":1,"ts_ms":1400,"event":{"type":"time_observation","source":"iap2_device_time","valid":true,"observed_mono_ms":1395,"utc_ms":1765315200000,"utc_offset_min":-360,"dst_offset_min":0,"uncertainty_ms":1000}}`
+    - Valid UTC-only observation: `{"v":1,"ts_ms":1401,"event":{"type":"time_observation","source":"airplay_timesync","valid":true,"observed_mono_ms":1400,"utc_ms":1765315200123,"uncertainty_ms":4}}`
+    - Source invalidation / session teardown: `{"v":1,"ts_ms":1402,"event":{"type":"time_observation","source":"iap2_device_time","valid":false,"observed_mono_ms":1402}}`
+    - **Fields:**
+      - `source`: `"iap2_device_time"` | `"airplay_timesync"` — each protocol transport is reported independently.
+      - `valid`: `bool` — `true` on fresh wire sample; emitted with `valid: false` (omitting `utc_ms` / offsets / uncertainty) on source loss or session teardown so hosts clear stale phone-time state.
+      - `observed_mono_ms`: `u64` — `CLOCK_MONOTONIC` milliseconds at wire RX (immune to `CLOCK_REALTIME` steps, allowing exact freshness calculation and drift-free forward projection).
+      - `utc_ms`: optional `i64` — signed Unix epoch milliseconds (`1970-01-01T00:00:00Z`; zero opinionated year bounds).
+      - `utc_offset_min`: optional `i16` — normalized **total** effective local-minus-UTC offset in minutes (**including DST** when active, so `local = utc + utc_offset_min` with zero ambiguity; omitted on UTC-only sources).
+      - `dst_offset_min`: optional `i16` — DST component in minutes (e.g. `0` or `60`) when reported by the source.
+      - `uncertainty_ms`: optional `u32` — estimated ±half-width uncertainty in milliseconds.
+    - **Replay:** Newly accepted `control.sock` clients receive the latest valid `time_observation` per active source immediately after `Hello`, `RadioPriority`, and `SessionState` whenever a CarPlay session is live.
+    - **Provenance status:** The `v1` NDJSON schema, golden fixtures (`fixtures/ipc_v1_events.ndjson`), multi-source replay, and teardown invalidation are unit-tested; live iAP2 `DeviceTimeUpdate` and RTCP TimeSync wire producers remain gated on live iPhone silicon verification before `"phone_time"` is advertised in `Hello.capabilities`.
 
 ---
 

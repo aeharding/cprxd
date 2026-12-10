@@ -6,7 +6,7 @@ use crate::ipc::{
     CallDirection, CallStatus, CarPlayCallState, CarPlayHidAction, CarPlayManeuverType,
     CarPlayRouteGuidance, CarPlayRouteState, ContinuityCommand, ContinuityEvent, ControlServer,
     DistanceUnits, Entity, HidInputMode, ModeStateSnapshot, ModeTransferType, NmeaSentenceMask,
-    ResourceConstraint, SpeechMode, SpeechState,
+    PhoneTimeSample, ResourceConstraint, SpeechMode, SpeechState, TimeObservationSource,
 };
 use crate::log;
 use crate::oem_icons::{ValidatedOemIcon, load_oem_icon_file, load_oem_icons_from_dir};
@@ -31,7 +31,7 @@ use cprx_rtsp::info::{AccessoryInfoConfig, OemIconInfo, build_info_plist};
 use cprx_rtsp::server::{
     ActiveSessionControl, AudioStreamSetup, RtspCallbacks, WireModesState, build_change_modes_plist,
 };
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -407,6 +407,50 @@ fn discover_wl12xx_bt_coex_path() -> Option<std::path::PathBuf> {
     None
 }
 
+/// Per-source normalized phone-time observation cache (signals, not decisions).
+/// Tracks each protocol transport independently, replays active observations to newly accepted
+/// `control.sock` clients in deterministic order, and emits `valid: false` on teardown.
+#[derive(Default)]
+struct PhoneTimeTracker {
+    latest: BTreeMap<TimeObservationSource, PhoneTimeSample>,
+}
+
+impl PhoneTimeTracker {
+    #[allow(dead_code)]
+    fn record(&mut self, sample: PhoneTimeSample) -> ContinuityEvent {
+        self.latest.insert(sample.source, sample);
+        sample.to_event()
+    }
+
+    fn replay_events(&self) -> Vec<ContinuityEvent> {
+        self.latest
+            .values()
+            .copied()
+            .map(PhoneTimeSample::to_event)
+            .collect()
+    }
+
+    #[allow(dead_code)]
+    fn invalidate_source(
+        &mut self,
+        source: TimeObservationSource,
+        observed_mono_ms: u64,
+    ) -> Option<ContinuityEvent> {
+        self.latest
+            .remove(&source)
+            .map(|_| ContinuityEvent::time_observation_invalid(source, observed_mono_ms))
+    }
+
+    fn invalidate_all(&mut self, observed_mono_ms: u64) -> Vec<ContinuityEvent> {
+        let active_sources: Vec<TimeObservationSource> = self.latest.keys().copied().collect();
+        self.latest.clear();
+        active_sources
+            .into_iter()
+            .map(|source| ContinuityEvent::time_observation_invalid(source, observed_mono_ms))
+            .collect()
+    }
+}
+
 pub struct SharedRuntimeState {
     pub cfg: EnvConfig,
     #[allow(dead_code)]
@@ -438,6 +482,7 @@ pub struct SharedRuntimeState {
     auto_connect_suppress_until: Mutex<Option<Instant>>,
     last_suppress_log: Mutex<Option<Instant>>,
     live_device_name: Mutex<Option<String>>,
+    phone_time: Mutex<PhoneTimeTracker>,
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
     pub bt_ctl: Mutex<Option<cprx_iap2::bluez::dbus_impl::BluezControl>>,
 }
@@ -486,6 +531,7 @@ impl SharedRuntimeState {
             auto_connect_suppress_until: Mutex::new(None),
             last_suppress_log: Mutex::new(None),
             live_device_name: Mutex::new(None),
+            phone_time: Mutex::new(PhoneTimeTracker::default()),
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             bt_ctl: Mutex::new(None),
         })
@@ -554,18 +600,82 @@ impl SharedRuntimeState {
     }
 
     pub fn initial_control_events(&self) -> Vec<ContinuityEvent> {
+        self.initial_control_events_inner(self.session_ctl.is_active())
+    }
+
+    fn initial_control_events_inner(&self, session_active: bool) -> Vec<ContinuityEvent> {
         let mut evs = vec![ContinuityEvent::RadioPriority {
             wifi_priority: self.bt_coex.is_wifi_priority(),
         }];
-        if self.session_ctl.is_active() {
+        if session_active {
             let device_name = self.live_device_name.lock().ok().and_then(|g| g.clone());
             evs.push(ContinuityEvent::SessionState {
                 connected: true,
                 device_name,
                 wireless: true,
             });
+            if let Ok(pt) = self.phone_time.lock() {
+                evs.extend(pt.replay_events());
+            }
         }
         evs
+    }
+
+    /// Records a normalized wall-clock observation for one transport source and broadcasts it
+    /// over `control.sock`. Never sets `CLOCK_REALTIME` or arbitrates across sources.
+    #[allow(dead_code)]
+    pub fn record_phone_time(&self, sample: PhoneTimeSample) {
+        let evt = match self.phone_time.lock() {
+            Ok(mut pt) => pt.record(sample),
+            Err(_) => sample.to_event(),
+        };
+        cprx_life!(
+            "PHONE_TIME",
+            "source={:?} valid=true utc_ms={} utc_offset_min={:?} dst_offset_min={:?} uncertainty_ms={:?}",
+            sample.source,
+            sample.utc_ms,
+            sample.utc_offset_min,
+            sample.dst_offset_min,
+            sample.uncertainty_ms
+        );
+        self.continuity_out.push(evt);
+    }
+
+    /// Invalidates a single phone-time source (e.g. RTCP TimeSync loss) and emits `valid: false`
+    /// only if that source had previously reported a valid observation.
+    #[allow(dead_code)]
+    pub fn invalidate_phone_time_source(&self, source: TimeObservationSource) {
+        let now_ms = log::mono_ms();
+        let maybe_evt = self
+            .phone_time
+            .lock()
+            .ok()
+            .and_then(|mut pt| pt.invalidate_source(source, now_ms));
+        if let Some(evt) = maybe_evt {
+            cprx_life!("PHONE_TIME", "source={:?} valid=false", source);
+            self.continuity_out.push(evt);
+        }
+    }
+
+    /// Invalidates all active phone-time sources on CarPlay session teardown so downstream hosts
+    /// never hold stale phone-time state after disconnect.
+    pub fn clear_phone_time_on_session_end(&self) {
+        let now_ms = log::mono_ms();
+        let evs = self
+            .phone_time
+            .lock()
+            .map(|mut pt| pt.invalidate_all(now_ms))
+            .unwrap_or_default();
+        for evt in evs {
+            if let ContinuityEvent::TimeObservation { source, .. } = evt {
+                cprx_life!(
+                    "PHONE_TIME",
+                    "source={:?} valid=false reason=session_ended",
+                    source
+                );
+            }
+            self.continuity_out.push(evt);
+        }
     }
 
     /// Dumps the bounded 64 KiB flight recorder ring + counters to stderr, and when `emit_ipc` is
@@ -1546,6 +1656,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         {
             ctl.set_wifi_carplay_active(false);
         }
+        self.state.clear_phone_time_on_session_end();
         self.state
             .continuity_out
             .push(ContinuityEvent::SessionState {
@@ -2453,6 +2564,156 @@ mod tests {
         );
 
         stop.store(true, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phone_time_tracks_sources_independently_replays_when_live_and_invalidates_on_teardown() {
+        let dir = std::env::temp_dir().join(format!("cprxd-phone-time-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = EnvConfig::from_env_and_args(&[]).unwrap();
+        cfg.bt_coex_mode = BtCoexMode::None;
+        cfg.homekit_path = dir.join("homekit.bin");
+        cfg.bt_cache_path = dir.join("bt-last.txt");
+
+        let store = Arc::new(Mutex::new(
+            PairingStore::load_or_init(&cfg.homekit_path).unwrap(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let session_ctl = ActiveSessionControl::new();
+        let st = SharedRuntimeState::new(
+            cfg,
+            Arc::clone(&stop),
+            "02:11:22:33:44:56".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+            "02:11:22:33:44:55".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+            store,
+            session_ctl,
+        );
+        let rtsp_cb = DaemonRtspCallbacks {
+            state: Arc::clone(&st),
+        };
+
+        // 1) Teardown with no prior time observations emits NO spurious valid=false TimeObservation
+        rtsp_cb.on_session_ended("idle_test");
+        let idle_evs = st.continuity_out.drain_all();
+        assert!(
+            !idle_evs
+                .iter()
+                .any(|e| matches!(e, ContinuityEvent::TimeObservation { .. })),
+            "must not emit spurious time_observation on teardown when none was ever observed"
+        );
+
+        // 2) Record two independent sources (order reversed to verify deterministic replay sorting)
+        let ts_sample = PhoneTimeSample {
+            source: TimeObservationSource::AirplayTimesync,
+            observed_mono_ms: 2000,
+            utc_ms: 1_765_315_200_123,
+            utc_offset_min: None,
+            dst_offset_min: None,
+            uncertainty_ms: Some(4),
+        };
+        let iap2_sample = PhoneTimeSample {
+            source: TimeObservationSource::Iap2DeviceTime,
+            observed_mono_ms: 2010,
+            utc_ms: 1_765_315_200_000,
+            utc_offset_min: Some(-300),
+            dst_offset_min: Some(60),
+            uncertainty_ms: Some(1000),
+        };
+        st.record_phone_time(ts_sample);
+        st.record_phone_time(iap2_sample);
+
+        let emitted = st.continuity_out.drain_all();
+        assert_eq!(emitted, vec![ts_sample.to_event(), iap2_sample.to_event()]);
+
+        // 3) Late-joining control.sock client receives deterministic replay ONLY when session is active
+        let init_idle = st.initial_control_events_inner(false);
+        assert_eq!(init_idle.len(), 1);
+        assert!(matches!(
+            init_idle[0],
+            ContinuityEvent::RadioPriority { .. }
+        ));
+
+        let init = st.initial_control_events_inner(true);
+        assert_eq!(init.len(), 4);
+        assert!(matches!(init[0], ContinuityEvent::RadioPriority { .. }));
+        assert!(matches!(
+            init[1],
+            ContinuityEvent::SessionState {
+                connected: true,
+                ..
+            }
+        ));
+        assert_eq!(init[2], iap2_sample.to_event());
+        assert_eq!(init[3], ts_sample.to_event());
+
+        // 4) Single-source invalidation clears only that source and is idempotent on repeat
+        st.invalidate_phone_time_source(TimeObservationSource::AirplayTimesync);
+        st.invalidate_phone_time_source(TimeObservationSource::AirplayTimesync);
+        let inv1 = st.continuity_out.drain_all();
+        assert_eq!(inv1.len(), 1);
+        assert!(matches!(
+            inv1[0],
+            ContinuityEvent::TimeObservation {
+                source: TimeObservationSource::AirplayTimesync,
+                valid: false,
+                utc_ms: None,
+                utc_offset_min: None,
+                dst_offset_min: None,
+                uncertainty_ms: None,
+                ..
+            }
+        ));
+
+        // Remaining iAP2 source is still replayed to new clients
+        let init2 = st.initial_control_events_inner(true);
+        assert_eq!(init2.len(), 3);
+        assert_eq!(init2[2], iap2_sample.to_event());
+
+        // 5) Session teardown emits valid=false for remaining active source BEFORE SessionState(false)
+        //    and clears cache so subsequent clients see zero stale phone time.
+        rtsp_cb.on_session_ended("teardown");
+        let end_evs = st.continuity_out.drain_all();
+        let inv_pos = end_evs
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    ContinuityEvent::TimeObservation {
+                        source: TimeObservationSource::Iap2DeviceTime,
+                        valid: false,
+                        utc_ms: None,
+                        ..
+                    }
+                )
+            })
+            .expect("expected valid=false TimeObservation for iap2_device_time on teardown");
+        let disc_pos = end_evs
+            .iter()
+            .position(|e| {
+                matches!(
+                    e,
+                    ContinuityEvent::SessionState {
+                        connected: false,
+                        ..
+                    }
+                )
+            })
+            .expect("expected SessionState(false) on teardown");
+        assert!(inv_pos < disc_pos);
+
+        let after_end = st.initial_control_events_inner(true);
+        assert!(
+            !after_end
+                .iter()
+                .any(|e| matches!(e, ContinuityEvent::TimeObservation { .. })),
+            "cache must be empty after teardown"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
