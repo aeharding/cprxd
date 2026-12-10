@@ -10,12 +10,21 @@ All contributors and automated tools working in `aeharding/cprxd` **must** obey 
 2. **Head-Unit Agnostic (Zero Mazda Dependencies):** `cprxd` is a standalone Wireless CarPlay receiver for any Linux board — never couple to Mazda VIP SPI, `mzdd`, `greenlight`, or `/run/mzd/*` sockets (all `cprxd`-owned sockets live strictly under `$CPRX_RUN_DIR`, default `/run/cprxd/{control,hid}.sock`, with external H.264 sink configured via `--vpu-sock`).
 3. **Zero Private Environment Leaks:** Never commit private RFC1918 LAN/VPN IPs, local lab hostnames, personal home paths, device MACs/UDIDs/PSKs, or internal agent IDs.
 
-## 2. Greenfield Dependencies & Protocols Only — Delete Legacy With Prejudice
+## 2. Sidecar Design Principles
+
+`cprxd` mirrors the `mzd-kit` / `greenlight` boundary principles for Wireless CarPlay:
+
+1. **Absorb Apple/iOS quirks below `/run/cprxd/*`:** Handle HAP/iAP2/RTSP/AirPlay framing, iOS version differences, and reconnect noise once inside `cprxd` so host compositors see clean, predictable NDJSON events and Annex-B H.264 frames.
+2. **Report observations; leave policy to the host:** Emit normalized facts from the phone (session/mode/call/route/alt-audio state, `RadioPriority`, and phone-provided metadata/time with validity and freshness) instead of encoding head-unit UX or hardware arbitration policy. With `--bt-coex-path=none`, never touch `/sys` directly — emit `RadioPriority` and let the platform supervisor act.
+3. **Bridge CarPlay; leave Linux and the host OS alone:** Own only the CarPlay protocol and `/run/cprxd/*`; display compositing, DRM/KMS, input capture, host audio routing, and system-clock policy stay owned by the host. Keep all internal timeouts and PLLs on `CLOCK_MONOTONIC` so host wall-clock changes cannot disrupt sessions.
+4. **Be explicit about what's proven & document footguns:** Back protocol claims with golden wire fixtures (`fixtures/`) and silicon verification, and document sharp edges, iOS quirks, and unfixable phone behaviors in `docs/WIRE_SPEC.md` and `docs/IPC_V1.md`.
+
+## 3. Greenfield Dependencies & Protocols Only — Delete Legacy With Prejudice
 
 - `cprxd` is a greenfield project — choose modern, minimal, actively maintained dependencies and protocols, and **delete legacy compatibility shims with prejudice** unless strictly mandated by Apple CarPlay / iAP2 / HAP / AirPlay protocol interoperability with iOS devices.
 - Keep strictly single-purpose, lean crates: stripped ARMv7 `cprxd` stays `< 2.0 MiB`, `GLIBC <= 2.34`, `0 libatomic`, zero panicking `Instant::now() - Duration` cold-boot subtractions, and zero X11 or desktop framework dependencies.
 
-## 3. Mandatory Verification Gate
+## 4. Mandatory Verification Gate
 
 Before committing or opening a PR, all of the following **must** exit `0`:
 
