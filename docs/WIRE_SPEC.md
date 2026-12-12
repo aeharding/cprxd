@@ -1059,7 +1059,7 @@ After Initial `SETUP` returns `timingPort`, the receiver runs an NTP-style UDP t
   - `rtt_ns = (t4 - t1) - (t3 - t2)`
   - `offset_ns = ((t2 - t1) + (t3 - t4)) / 2`
 - **Outlier Rejection:** Reject samples whose `rtt_ns` exceeds `2×` the rolling minimum RTT (or `> 25 ms` once locked) so 2.4 GHz Wi-Fi contention spikes never pull the media clock off phase; smooth accepted offsets with a gentle EWMA/PLL (`alpha <= 0.125`).
-- **Keepalive Timeout:** If no `0xD3` response arrives for **`10,000 ms`**, declare timing timeout and trigger session teardown.
+- **Keepalive & Stall Policy:** If no `0xD3` response arrives for **`12,000 ms`**, log a diagnostic stall notice and relax probe cadence to `2,000 ms` without tearing down the session while RTSP Control, `keepAlivePort`, Screen TCP, or Reverse Event channels remain active. Only declare `timesync_timeout` teardown if **both** TimeSync has been silent for **`>= 30,000 ms`** AND no other session channel observed peer activity within the preceding **`25,000 ms`**.
 
 ---
 

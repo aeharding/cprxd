@@ -369,6 +369,12 @@ pub enum ContinuityCommand {
         #[serde(default)]
         bt_mac: Option<String>,
     },
+    /// Explicitly clears user-disconnect / pairing-mode suppression and resumes CarPlay discovery
+    /// & Bluetooth paging (optionally prioritizing `bt_mac`).
+    ConnectSession {
+        #[serde(default)]
+        bt_mac: Option<String>,
+    },
     SetPairingMode {
         active: bool,
     },
@@ -594,6 +600,14 @@ impl ContinuityEnvelope {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "invalid disconnect bt_mac",
+                    ));
+                }
+                ContinuityCommand::ConnectSession { bt_mac: Some(mac) }
+                    if mac.is_empty() || mac.len() > 32 || mac.chars().any(char::is_control) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "invalid connect bt_mac",
                     ));
                 }
                 ContinuityCommand::ForgetDevice {
@@ -1057,9 +1071,9 @@ mod tests {
     }
 
     #[test]
-    fn golden_ipc_v1_commands_fixture_parses_all_13_variants() {
+    fn golden_ipc_v1_commands_fixture_parses_all_14_variants() {
         let fixture = include_str!("../../../fixtures/ipc_v1_commands.ndjson");
-        let mut seen = [false; 13];
+        let mut seen = [false; 14];
         let mut count = 0usize;
         for (idx, line) in fixture.lines().enumerate() {
             if line.trim().is_empty() {
@@ -1085,14 +1099,15 @@ mod tests {
                 ContinuityCommand::ForgetDevice { .. } => 10,
                 ContinuityCommand::ClearPairings => 11,
                 ContinuityCommand::DumpDiag => 12,
+                ContinuityCommand::ConnectSession { .. } => 13,
             };
             seen[slot] = true;
             count += 1;
         }
-        assert_eq!(count, 22);
+        assert_eq!(count, 24);
         assert!(
             seen.iter().all(|&b| b),
-            "every one of the 13 v1 command variants must be covered in golden fixture: {seen:?}"
+            "every one of the 14 v1 command variants must be covered in golden fixture: {seen:?}"
         );
     }
 

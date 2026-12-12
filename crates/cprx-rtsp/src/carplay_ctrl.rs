@@ -116,10 +116,23 @@ pub fn send_connect_invite(
     Ok(first_line)
 }
 
+/// Stepped retry backoff after a failed or non-200 `/ctrl-int/1/connect` invite:
+/// starts at `200 ms` so initial bring-up recovers fast, then backs off to `1500 ms` to prevent
+/// 2.4 GHz TCP SYN churn when a peer stops listening.
+pub fn invite_error_backoff(consecutive_errors: u8) -> Duration {
+    match consecutive_errors {
+        0 => Duration::from_millis(200),
+        1 => Duration::from_millis(400),
+        2 => Duration::from_millis(800),
+        _ => Duration::from_millis(1500),
+    }
+}
+
 struct PeerRecord {
     peer: CarPlayCtrlPeer,
     last_seen: Instant,
     next_try: Instant,
+    consecutive_errors: u8,
 }
 
 /// Thread-safe handle feeding discovered `_carplay-ctrl._tcp` peers into the background inviter.
@@ -127,30 +140,40 @@ struct PeerRecord {
 pub struct CarPlayCtrlInviter {
     peers: Arc<(Mutex<HashMap<String, PeerRecord>>, Condvar)>,
     iface_state: Arc<Mutex<([u8; 6], u32)>>,
+    pause_until: Arc<Mutex<Option<Instant>>>,
 }
 
 impl CarPlayCtrlInviter {
-    pub fn spawn<FLog>(
+    pub fn spawn<FSup, FLog>(
         receiver_mac: [u8; 6],
         if_index: u32,
         session_ctl: ActiveSessionControl,
         stop: Arc<AtomicBool>,
+        should_suppress: FSup,
         on_log: FLog,
     ) -> Self
     where
+        FSup: Fn() -> bool + Send + 'static,
         FLog: Fn(&str) + Send + 'static,
     {
         let peers: Arc<(Mutex<HashMap<String, PeerRecord>>, Condvar)> =
             Arc::new((Mutex::new(HashMap::new()), Condvar::new()));
         let iface_state = Arc::new(Mutex::new((receiver_mac, if_index)));
+        let pause_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let peers_t = Arc::clone(&peers);
         let iface_t = Arc::clone(&iface_state);
+        let pause_t = Arc::clone(&pause_until);
 
         let _ = thread::Builder::new()
             .name("cprx-cp-ctrl".into())
             .spawn(move || {
                 while !stop.load(Ordering::Relaxed) {
-                    if session_ctl.is_active() {
+                    let paused = pause_t
+                        .lock()
+                        .ok()
+                        .and_then(|g| *g)
+                        .is_some_and(|until| Instant::now() < until);
+                    if session_ctl.is_active() || should_suppress() || paused {
                         let (lock, cv) = &*peers_t;
                         if let Ok(g) = lock.lock() {
                             let _ = cv.wait_timeout(g, Duration::from_millis(100));
@@ -181,7 +204,12 @@ impl CarPlayCtrlInviter {
                     };
 
                     if let Some((key, peer)) = due_peer {
-                        if session_ctl.is_active() {
+                        let paused_now = pause_t
+                            .lock()
+                            .ok()
+                            .and_then(|g| *g)
+                            .is_some_and(|until| Instant::now() < until);
+                        if session_ctl.is_active() || should_suppress() || paused_now {
                             continue;
                         }
                         let (cur_mac, cur_if_index) = iface_t
@@ -191,7 +219,10 @@ impl CarPlayCtrlInviter {
                         let candidates = prioritized_peer_addrs(&peer, cur_if_index);
                         let mut got_200 = false;
                         for addr in candidates {
-                            if stop.load(Ordering::Relaxed) || session_ctl.is_active() {
+                            if stop.load(Ordering::Relaxed)
+                                || session_ctl.is_active()
+                                || should_suppress()
+                            {
                                 break;
                             }
                             match send_connect_invite(addr, peer.port, cur_mac) {
@@ -216,26 +247,67 @@ impl CarPlayCtrlInviter {
                                 }
                             }
                         }
-                        // Retry fast (200 ms) if invite errored or returned non-200
-                        if !got_200 {
-                            let (lock, _) = &*peers_t;
-                            if let Ok(mut map) = lock.lock()
-                                && let Some(rec) = map.get_mut(&key)
-                            {
-                                rec.next_try = Instant::now() + Duration::from_millis(200);
+                        let (lock, _) = &*peers_t;
+                        if let Ok(mut map) = lock.lock()
+                            && let Some(rec) = map.get_mut(&key)
+                        {
+                            if got_200 {
+                                rec.consecutive_errors = 0;
+                            } else {
+                                let delay = invite_error_backoff(rec.consecutive_errors);
+                                rec.consecutive_errors = rec.consecutive_errors.saturating_add(1);
+                                rec.next_try = Instant::now() + delay;
                             }
                         }
                     }
                 }
             });
 
-        Self { peers, iface_state }
+        Self {
+            peers,
+            iface_state,
+            pause_until,
+        }
     }
 
     /// Updates live `(receiver_mac, if_index)` once `wlan0` is ready after early boot.
     pub fn update_iface(&self, receiver_mac: [u8; 6], if_index: u32) {
         if let Ok(mut g) = self.iface_state.lock() {
             *g = (receiver_mac, if_index);
+        }
+    }
+
+    /// Clears all cached `_carplay-ctrl._tcp` peers immediately (called on explicit
+    /// `DisconnectSession`, `SetPairingMode(true)`, `ForgetDevice`, and `ClearPairings`)
+    /// so a disconnected phone is never re-invited from stale cache entries.
+    pub fn clear_peers(&self) {
+        let (lock, cv) = &*self.peers;
+        if let Ok(mut map) = lock.lock() {
+            map.clear();
+            cv.notify_one();
+        }
+    }
+
+    /// Temporarily pauses outbound invites (e.g. while an RTSP handshake is already in flight
+    /// prior to Pair-Verify M4 so duplicate `/ctrl-int/1/connect` requests never disrupt setup).
+    pub fn pause_for(&self, dur: Duration) {
+        let next = Instant::now() + dur;
+        if let Ok(mut g) = self.pause_until.lock() {
+            *g = Some(match *g {
+                Some(prev) if prev > next => prev,
+                _ => next,
+            });
+        }
+    }
+
+    /// Clears any temporary handshake pause and wakes the inviter immediately.
+    pub fn clear_pause(&self) {
+        if let Ok(mut g) = self.pause_until.lock() {
+            *g = None;
+        }
+        let (lock, cv) = &*self.peers;
+        if let Ok(_g) = lock.lock() {
+            cv.notify_one();
         }
     }
 
@@ -254,6 +326,7 @@ impl CarPlayCtrlInviter {
                     rec.last_seen = now;
                     if changed {
                         rec.next_try = now;
+                        rec.consecutive_errors = 0;
                     }
                 }
                 None => {
@@ -263,6 +336,7 @@ impl CarPlayCtrlInviter {
                             peer,
                             last_seen: now,
                             next_try: now,
+                            consecutive_errors: 0,
                         },
                     );
                 }
@@ -319,5 +393,93 @@ mod tests {
             _ => panic!("expected link-local IPv6 first"),
         }
         assert!(ordered[1].is_ipv4());
+    }
+
+    #[test]
+    fn invite_error_backoff_steps_and_caps_cleanly() {
+        assert_eq!(invite_error_backoff(0), Duration::from_millis(200));
+        assert_eq!(invite_error_backoff(1), Duration::from_millis(400));
+        assert_eq!(invite_error_backoff(2), Duration::from_millis(800));
+        assert_eq!(invite_error_backoff(3), Duration::from_millis(1500));
+        assert_eq!(invite_error_backoff(10), Duration::from_millis(1500));
+    }
+
+    #[test]
+    fn ctrl_inviter_respects_suppression_clear_peers_and_handshake_pause() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicU32;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let _srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let mut b = [0u8; 256];
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = s.read(&mut b);
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+
+        let suppressed = Arc::new(AtomicBool::new(true));
+        let sup_c = Arc::clone(&suppressed);
+        let inviter = CarPlayCtrlInviter::spawn(
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+            0,
+            ActiveSessionControl::new(),
+            Arc::clone(&stop),
+            move || sup_c.load(Ordering::SeqCst),
+            |_| {},
+        );
+
+        let peer = CarPlayCtrlPeer {
+            instance: "BenchPhone._carplay-ctrl._tcp.local".into(),
+            bt_id: None,
+            port,
+            addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        };
+
+        // 1) While suppressed, cached peer MUST NOT be invited!
+        inviter.on_peer(peer.clone());
+        thread::sleep(Duration::from_millis(180));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 2) clear_peers() + un-suppress MUST NOT invite the evicted peer!
+        inviter.clear_peers();
+        suppressed.store(false, Ordering::SeqCst);
+        thread::sleep(Duration::from_millis(180));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // 3) pause_for() suppresses duplicate invites while handshake is in flight;
+        //    clear_pause() immediately allows the invite to succeed!
+        inviter.pause_for(Duration::from_secs(5));
+        inviter.on_peer(peer);
+        thread::sleep(Duration::from_millis(180));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        inviter.clear_pause();
+        for _ in 0..40 {
+            if hits.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            hits.load(Ordering::SeqCst) >= 1,
+            "inviter must connect once unpaused & unsuppressed"
+        );
+
+        stop.store(true, Ordering::SeqCst);
     }
 }

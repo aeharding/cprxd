@@ -20,3 +20,5 @@
 {"v":1,"ts_ms":1020,"cmd":{"type":"forget_device"}}
 {"v":1,"ts_ms":1021,"cmd":{"type":"clear_pairings"}}
 {"v":1,"ts_ms":1022,"cmd":{"type":"dump_diag"}}
+{"v":1,"ts_ms":1023,"cmd":{"type":"connect_session"}}
+{"v":1,"ts_ms":1024,"cmd":{"type":"connect_session","bt_mac":"02:00:00:00:00:01"}}

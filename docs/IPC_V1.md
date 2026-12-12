@@ -95,7 +95,7 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 - Body key: `"cmd"` (`client → cprxd`) or `"event"` (`cprxd → client`), internally tagged by `"type"` (`snake_case`).
 - Lines exceeding `16,384` B or containing invalid UTF-8 disconnect the offending client without unbounded allocation; malformed/rejected valid-framed JSON lines are dropped fail-closed without disturbing the stream.
 
-### 3.3 Commands (`client → cprxd`) — Complete 13-Variant Schema
+### 3.3 Commands (`client → cprxd`) — Complete 14-Variant Schema
 
 1. **`set_night_mode`** — `{"v":1,"ts_ms":1001,"cmd":{"type":"set_night_mode","enabled":true}}`  
    Caches `nightMode` for `/info`, forwards AirPlay `/command setNightMode` if live, and replies with `night_mode_ack`.
@@ -114,15 +114,19 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 8. **`set_nav_gain`** — `{"v":1,"ts_ms":1015,"cmd":{"type":"set_nav_gain","gain_db":-3.0}}`  
    Finite gain strictly within `-24.0..=+12.0` dB applied smoothly to spoken navigation (`AltPrompt`) PCM.
 9. **`disconnect_session`** — `{"v":1,"ts_ms":1016,"cmd":{"type":"disconnect_session","clear_bt_last":true,"bt_mac":"02:00:00:00:00:01"}}`  
-   Tears down active CarPlay session, arms a 25 s mDNS & per-peer Bluetooth paging hold (released immediately for any *other* newly paired peer), restores balanced radio coex, and removes `bt-last.txt` if `clear_bt_last == true`.
+   Tears down active CarPlay session, clears cached `_carplay-ctrl` invite peers, broadcasts an RFC 6762 `TTL=0` mDNS goodbye, restores balanced radio coex, and removes `bt-last.txt` if `clear_bt_last == true`.
+   - **Standalone explicit user disconnect** (when `set_pairing_mode` is not active): suppresses unsolicited Bluetooth paging, inbound per-peer Bluetooth re-triggers, `_airplay._tcp` / `_carplay-ctrl` invites, and incoming Wi-Fi RTSP auto-reconnects **indefinitely** (never auto-reconnecting after 25 s) until explicit `connect_session`, a *different* peer connecting/pairing via Bluetooth (`WifiCredentialsSent`), or daemon restart.
+   - **Paired with active `set_pairing_mode { active: true }` (*Pair New Phone*):** records the disconnected peer MAC inside the bounded pairing window so canceling `set_pairing_mode { active: false }` or letting the 180 s timeout expire resumes discovery cleanly.
 10. **`set_pairing_mode`** — `{"v":1,"ts_ms":1017,"cmd":{"type":"set_pairing_mode","active":true}}`  
-    Explicitly opens/closes a bounded (`180 s` safety timeout) Bluetooth pairing window: when `active: true`, immediately disconnects any live CarPlay session, restores balanced Wi-Fi/BT coex (`RadioPriority { wifi_priority: false }` / `bt_coex_state=1`), suppresses `_airplay._tcp` mDNS ads / `_carplay-ctrl` invites, refuses incoming Wi-Fi TCP/RTSP auto-reconnects, and holds off the previous BT peer (while immediately allowing any newly paired peer); when `active: false` (or on `WifiCredentialsSent` / timeout expiry), clears the hold and resumes discovery.
+    Explicitly opens/closes a bounded (`180 s` safety timeout) Bluetooth pairing window: when `active: true`, immediately disconnects any live CarPlay session, clears cached `_carplay-ctrl` peers, sends an mDNS goodbye, restores balanced Wi-Fi/BT coex (`RadioPriority { wifi_priority: false }` / `bt_coex_state=1`), suppresses `_airplay._tcp` mDNS ads / `_carplay-ctrl` invites, refuses incoming Wi-Fi TCP/RTSP auto-reconnects, and holds off the previous BT peer (while immediately allowing any newly paired peer); when `active: false` (or on `WifiCredentialsSent` / timeout expiry), clears the bounded pairing hold and resumes discovery unless a pre-existing standalone `disconnect_session` hold is active.
 11. **`forget_device`** — `{"v":1,"ts_ms":1019,"cmd":{"type":"forget_device","bt_mac":"02:00:00:00:00:01","controller_id":"11111111-2222-4333-8444-555555555555"}}`  
-    Both `bt_mac` (`1..=32` chars) and `controller_id` (`1..=128` chars) are optional. Tears down active session with 25 s hold, clears `bt-last.txt` + disconnects BT ACL, removes `controller_id` from the HAP `PairingStore` if provided, and restores balanced radio coex.
+    Both `bt_mac` (`1..=32` chars) and `controller_id` (`1..=128` chars) are optional. Tears down active session with indefinite user-disconnect suppression (never auto-reconnecting the forgotten peer after 25 s), clears cached `_carplay-ctrl` peers + `bt-last.txt`, disconnects BT ACL, sends mDNS goodbye, removes `controller_id` from the HAP `PairingStore` if provided, and restores balanced radio coex.
 12. **`clear_pairings`** — `{"v":1,"ts_ms":1021,"cmd":{"type":"clear_pairings"}}`  
-    Tears down active session with 25 s hold, clears `bt-last.txt`, clears **all** paired controllers from the HAP `PairingStore` atomically on disk, invalidates `/info` cache, and restores balanced radio coex.
+    Tears down active session with indefinite user-disconnect suppression (while still immediately allowing any newly paired phone during a pairing window), clears cached `_carplay-ctrl` peers + `bt-last.txt`, clears **all** paired controllers from the HAP `PairingStore` atomically on disk, invalidates `/info` cache, sends mDNS goodbye, and restores balanced radio coex.
 13. **`dump_diag`** — `{"v":1,"ts_ms":1022,"cmd":{"type":"dump_diag"}}`  
     Dumps the full bounded ~64 KiB flight recorder ring + counters to `stderr` AND emits a bounded `diag_dump` event (`<= 16 KiB` serialized) on `control.sock`.
+14. **`connect_session`** — `{"v":1,"ts_ms":1023,"cmd":{"type":"connect_session","bt_mac":"02:00:00:00:00:01"}}` (`bt_mac` optional, `1..=32` chars, no control chars)  
+    Explicitly clears user-disconnect and pairing-mode suppression, optionally prioritizes `bt_mac` for immediate Bluetooth paging, and boosts mDNS discovery if idle so CarPlay reconnects on demand.
 
 ### 3.4 Events (`cprxd → client`) — Complete 14-Variant Schema
 
@@ -201,7 +205,7 @@ Accumulates rapid rotary spins into saturating `i8` `pending_wheel` under 1-in-f
 | **Reverse Events TCP** (`hidSendReport` / commands) | **`AC_VO`** (`CPRX_EV_AC_VO=1`) | `0xC0` (DSCP CS6) | `TCP_NODELAY=1`, per-chunk `TCP_QUICKACK`, strict stop-and-wait (`CPRX_EV_STOP_WAIT=1`) |
 | **Screen Video TCP** (H.264 RX) | **`AC_VI`** | `0x80` (DSCP CS4) | `SO_RCVBUF` unlocked (Linux TCP DRS unless `CPRX_SCREEN_RCVBUF > 0`), per-chunk `TCP_QUICKACK` |
 | **Uplink Mic Audio UDP** (Siri / Call TX) | **`AC_BE`** | `0x00` | Cloned `dataPort` UDP fd, `SO_SNDBUF = 32768`, drop frames `> 160 ms` old |
-| **RTSP Control TCP** | `AC_BE` | `0x00` | `TCP_NODELAY=1`, `SO_KEEPALIVE`, `TCP_USER_TIMEOUT = 15 s` |
+| **RTSP Control TCP** | `AC_BE` | `0x00` | `TCP_NODELAY=1`, `SO_KEEPALIVE` (`10 s` idle + `5×3 s` probes), `TCP_USER_TIMEOUT = 20 s` |
 | **Video Sink Unix Stream** (`--vpu-sock`) | N/A | N/A | `SO_SNDBUF = 1,048,576` (`1 MiB`) |
 
 ---
@@ -254,7 +258,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 
 ### 8.1 Always-On `LIFE` Lines & Column-0 `BOOT_STAGE` Markers
 
-Even in quiet mode (`CPRX_VERBOSE=0`), `cprxd` emits monotonic `[<secs:5>.<ms:03>s LIFE  cprxd]` lifecycle transitions (`DAEMON_START`, `CONTROL_LISTENING`, `HID_LISTENING`, `SESSION_CONNECTED`, `SESSION_DISCONNECTED`, `BT_COEX`, `SCREEN_CADENCE`, `CARPLAY_OPEN_AUDIO`, `CARPLAY_CLOSE_AUDIO`, `CARPLAY_AUDIO_DUCK`, `CARPLAY_AUDIO_UNDUCK`, `CARPLAY_ALT_AUDIO_STATE`, `CARPLAY_AUDIO_NAV_SPLIT`, `SET_PAIRING_MODE`, `PAIRING_MODE_SUPPRESS`, `FORGET_DEVICE`, `CLEAR_PAIRINGS`, `DISCONNECT_SESSION`) and column-0 `BOOT_STAGE stage=<name> ts_us=<mono_us> [detail=<token>]` markers to `stderr`. Secrets (`CPRX_PASS`, Ed25519 seeds) are **never** logged.
+Even in quiet mode (`CPRX_VERBOSE=0`), `cprxd` emits monotonic `[<secs:5>.<ms:03>s LIFE  cprxd]` lifecycle transitions (`DAEMON_START`, `CONTROL_LISTENING`, `HID_LISTENING`, `SESSION_CONNECTED`, `SESSION_LIVENESS`, `SESSION_DISCONNECTED`, `BT_COEX`, `SCREEN_CADENCE`, `CARPLAY_OPEN_AUDIO`, `CARPLAY_CLOSE_AUDIO`, `CARPLAY_AUDIO_DUCK`, `CARPLAY_AUDIO_UNDUCK`, `CARPLAY_ALT_AUDIO_STATE`, `CARPLAY_AUDIO_NAV_SPLIT`, `SET_PAIRING_MODE`, `PAIRING_MODE_SUPPRESS`, `RECONNECT_SUPPRESS`, `FORGET_DEVICE`, `CLEAR_PAIRINGS`, `DISCONNECT_SESSION`, `CONNECT_SESSION`) and column-0 `BOOT_STAGE stage=<name> ts_us=<mono_us> [detail=<token>]` markers to `stderr`. Secrets (`CPRX_PASS`, Ed25519 seeds) are **never** logged.
 
 ### 8.2 Bounded ~64 KiB In-Memory Ring Flight Recorder (`SIGUSR1` / `DumpDiag`)
 

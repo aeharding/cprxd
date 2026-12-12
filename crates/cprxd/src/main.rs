@@ -453,11 +453,13 @@ fn main() -> ExitCode {
     {
         let invite_logged = Arc::new(AtomicBool::new(false));
         let invite_logged_c = Arc::clone(&invite_logged);
+        let state_for_inviter = Arc::clone(&state);
         let inviter = CarPlayCtrlInviter::spawn(
             iface_info.mac,
             iface_info.if_index,
             session_ctl.clone(),
             Arc::clone(&stop),
+            move || state_for_inviter.is_mdns_autoconnect_suppressed(),
             move |msg| {
                 if msg.contains("CARPLAY_CTRL_INVITE:")
                     && msg.contains("200")
@@ -468,6 +470,7 @@ fn main() -> ExitCode {
                 cprx_life!("CARPLAY_CTRL", "{msg}");
             },
         );
+        state.set_ctrl_inviter(inviter.clone());
         let (pi_uuid, pk_hex) = {
             let s = store.lock().unwrap_or_else(|p| p.into_inner());
             (s.device_id().to_string(), s.public_key_hex())
@@ -513,6 +516,9 @@ fn main() -> ExitCode {
                 );
             },
             move |peer| {
+                if state_for_ctrl.session_ctl.is_active() {
+                    return;
+                }
                 if state_for_ctrl.is_mdns_autoconnect_suppressed() {
                     state_for_ctrl.log_reconnect_suppressed("mdns_ctrl", &peer.instance);
                     return;
@@ -523,14 +529,12 @@ fn main() -> ExitCode {
                 // Phone is live on Wi-Fi -> release BT ACL once per 5 s while session is still
                 // connecting so 2.4 GHz radio is 100% clear for RTSP/Screen (with automatic 6 s
                 // paging recovery if RTSP never reaches RECORD).
-                if !state_for_ctrl.session_ctl.is_active() {
-                    state_for_ctrl.enter_wifi_coex_off("mdns_ctrl_found");
-                    if let Ok(mut last) = last_ctrl_bt_disc.lock()
-                        && last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5))
-                    {
-                        *last = Some(std::time::Instant::now());
-                        state_for_ctrl.disconnect_bt_acl_keep_cache();
-                    }
+                state_for_ctrl.enter_wifi_coex_off("mdns_ctrl_found");
+                if let Ok(mut last) = last_ctrl_bt_disc.lock()
+                    && last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5))
+                {
+                    *last = Some(std::time::Instant::now());
+                    state_for_ctrl.disconnect_bt_acl_keep_cache();
                 }
                 state_for_ctrl.pause_bt_paging(std::time::Duration::from_secs(6));
                 cprx_info!(
@@ -631,7 +635,7 @@ fn main() -> ExitCode {
 
     cprx_life!("DAEMON_SHUTDOWN", "reason=signal");
     stop.store(true, Ordering::SeqCst);
-    session_ctl.disconnect_active();
+    session_ctl.disconnect_for_shutdown();
     state.restore_bt_coex("shutdown");
     std::thread::sleep(std::time::Duration::from_millis(200));
     ExitCode::SUCCESS

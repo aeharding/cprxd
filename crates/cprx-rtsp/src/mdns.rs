@@ -736,21 +736,35 @@ fn bind_mdns_v6(if_index: u32) -> io::Result<UdpSocket> {
 }
 
 /// Control handle to trigger an aggressive `_airplay._tcp` announce + `_carplay-ctrl._tcp`
-/// query burst (e.g. immediately after BT iAP2 `WifiCredentialsSent` or session disconnect).
+/// query burst (e.g. immediately after BT iAP2 `WifiCredentialsSent` or unintentional disconnect)
+/// or an immediate RFC 6762 `TTL=0` goodbye announcement (e.g. on explicit `DisconnectSession`
+/// or `SetPairingMode(true)`).
 #[cfg(target_os = "linux")]
 #[derive(Clone)]
 pub struct MdnsControl {
     boost_until: Arc<Mutex<Option<Instant>>>,
     trigger_now: Arc<AtomicBool>,
+    goodbye_now: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
 impl MdnsControl {
     pub fn boost_discovery(&self) {
+        self.goodbye_now.store(false, Ordering::SeqCst);
         if let Ok(mut g) = self.boost_until.lock() {
             *g = Some(Instant::now() + Duration::from_secs(12));
         }
         self.trigger_now.store(true, Ordering::SeqCst);
+    }
+
+    /// Cancels any active discovery boost and schedules an immediate RFC 6762 `TTL=0` goodbye
+    /// packet so iOS `mDNSResponder` evicts our cached `_airplay._tcp` service on disconnect.
+    pub fn send_goodbye(&self) {
+        if let Ok(mut g) = self.boost_until.lock() {
+            *g = None;
+        }
+        self.trigger_now.store(false, Ordering::SeqCst);
+        self.goodbye_now.store(true, Ordering::SeqCst);
     }
 }
 
@@ -769,9 +783,11 @@ where
 {
     let boost_until = Arc::new(Mutex::new(Some(Instant::now() + Duration::from_secs(12))));
     let trigger_now = Arc::new(AtomicBool::new(false));
+    let goodbye_now = Arc::new(AtomicBool::new(false));
     let ctl = MdnsControl {
         boost_until: Arc::clone(&boost_until),
         trigger_now: Arc::clone(&trigger_now),
+        goodbye_now: Arc::clone(&goodbye_now),
     };
 
     thread::Builder::new()
@@ -855,6 +871,9 @@ where
                     .and_then(|g| *g)
                     .is_some_and(|until| now < until);
 
+                if goodbye_now.swap(false, Ordering::SeqCst) {
+                    send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, true);
+                }
                 if trigger_now.swap(false, Ordering::SeqCst) {
                     burst_origin = now;
                     burst_idx = 0;

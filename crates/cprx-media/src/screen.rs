@@ -302,10 +302,10 @@ fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
         );
         #[cfg(target_os = "linux")]
         {
-            let idle: libc::c_int = 5;
-            let intvl: libc::c_int = 2;
-            let cnt: libc::c_int = 3;
-            let user_to_ms: libc::c_uint = 10_000;
+            let idle: libc::c_int = 10;
+            let intvl: libc::c_int = 3;
+            let cnt: libc::c_int = 5;
+            let user_to_ms: libc::c_uint = 20_000;
             libc::setsockopt(
                 fd,
                 libc::IPPROTO_TCP,
@@ -413,7 +413,7 @@ fn read_exact_stoppable(
             {
                 if off > 0 {
                     stalled_ticks = stalled_ticks.saturating_add(1);
-                    if stalled_ticks >= 20 {
+                    if stalled_ticks >= 40 {
                         return Err(io::Error::new(
                             io::ErrorKind::TimedOut,
                             "screen mid-frame read stalled",
@@ -429,13 +429,15 @@ fn read_exact_stoppable(
 }
 
 /// Binds the Screen H.264 TCP listener and spawns the zero-alloc NEON decrypt -> VPU worker.
-pub fn spawn_screen_receiver<FAttach, FIdr, FCad, FKf, FErr>(
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_screen_receiver<FAttach, FIdr, FCad, FKf, FAct, FErr>(
     cfg: ScreenStreamConfig,
     pll: Arc<VideoFramePll>,
     on_vpu_attached: FAttach,
     on_first_idr: FIdr,
     on_cadence: FCad,
     on_need_keyframe: FKf,
+    on_activity: FAct,
     on_error: FErr,
 ) -> io::Result<(u16, ScreenStreamHandle)>
 where
@@ -443,6 +445,7 @@ where
     FIdr: Fn(usize) + Send + 'static,
     FCad: Fn(String) + Send + 'static,
     FKf: Fn() + Send + 'static,
+    FAct: Fn() + Send + 'static,
     FErr: Fn(String) + Send + 'static,
 {
     let listener = bind_screen_listener()?;
@@ -499,6 +502,13 @@ where
             let mut avcc_cfg: Option<AvccConfig> = None;
             let mut frame_counter: u64 = 0;
             let mut first_idr_seen = false;
+            let mut last_activity_us: u64 = 0;
+            let mut maybe_report_activity = |now_us: u64| {
+                if now_us.saturating_sub(last_activity_us) >= 500_000 {
+                    last_activity_us = now_us;
+                    on_activity();
+                }
+            };
 
             let mut vpu_sink = match VpuSink::open(&cfg.vpu_stream_sock) {
                 Ok(s) => {
@@ -514,7 +524,12 @@ where
             while !stop.load(Ordering::Relaxed) {
                 match read_exact_stoppable(&mut stream, &mut hdr, &stop) {
                     Ok(true) => {}
-                    Ok(false) => break,
+                    Ok(false) => {
+                        if !stop.load(Ordering::Relaxed) {
+                            on_error("screen TCP peer closed unexpectedly".into());
+                        }
+                        break;
+                    }
                     Err(e) => {
                         on_error(format!("screen hdr read: {e}"));
                         break;
@@ -578,6 +593,7 @@ where
                         frame_counter = frame_counter.wrapping_add(1);
                         let now_us = mono_us();
                         pll.observe_frame(now_us);
+                        maybe_report_activity(now_us);
                         if prev_frame_us > 0 {
                             let dt_us = now_us.saturating_sub(prev_frame_us);
                             // Track active-motion inter-frame cadence (ignore idle gaps > 250 ms)
@@ -663,7 +679,7 @@ where
                             frames_decoded.fetch_add(1, Ordering::Relaxed);
                         }
                     }
-                    OPCODE_KEEPALIVE => {
+                    OPCODE_KEEPALIVE | OPCODE_KEEPALIVE_BODY => {
                         if body_size > 0 {
                             rx_buf.resize(body_size, 0);
                             if !matches!(
@@ -673,6 +689,7 @@ where
                                 break;
                             }
                         }
+                        maybe_report_activity(mono_us());
                     }
                     _ => {
                         if body_size > 0 {

@@ -1,18 +1,81 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Apple RTCP TimeSync / NTP UDP client & responder (`docs/WIRE_SPEC.md` §12 & Vector 8).
 
+use crate::rtsp_wire::{SessionLiveness, SessionStopSignal, StopReason, normalize_ip};
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::os::unix::io::FromRawFd;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
 pub const PT_TIMESYNC_REQ: u8 = 0xD2;
 pub const PT_TIMESYNC_RESP: u8 = 0xD3;
 pub const TIMESYNC_PKT_LEN: usize = 32;
-pub const TIMESYNC_TIMEOUT_MS: u64 = 10_000;
+pub const TIMESYNC_STALL_WARN_MS: u64 = 12_000;
+pub const TIMESYNC_TIMEOUT_MS: u64 = 30_000;
+pub const TIMESYNC_OTHER_CHANNEL_FRESH_MS: u64 = 25_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TimeSyncAction {
+    Healthy,
+    StalledNow,
+    RecoveredNow,
+    Timeout,
+}
+
+/// Deterministic RTCP TimeSync liveness state machine.
+/// Transient UDP TimeSync packet loss on 2.4 GHz combo radios emits a diagnostic stall notice
+/// and relaxes probe cadence without tearing down the session while RTSP Control, `keepAlivePort`,
+/// Screen TCP, or Reverse Event channels remain active.
+#[derive(Debug, Clone)]
+pub struct TimeSyncWatchdog {
+    last_rx: Instant,
+    stalled: bool,
+}
+
+impl TimeSyncWatchdog {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            last_rx: now,
+            stalled: false,
+        }
+    }
+
+    pub fn is_stalled(&self) -> bool {
+        self.stalled
+    }
+
+    pub fn probe_interval(&self) -> Duration {
+        if self.stalled {
+            Duration::from_millis(2_000)
+        } else {
+            Duration::from_millis(1_000)
+        }
+    }
+
+    pub fn on_rx(&mut self, now: Instant) -> TimeSyncAction {
+        self.last_rx = now;
+        if self.stalled {
+            self.stalled = false;
+            TimeSyncAction::RecoveredNow
+        } else {
+            TimeSyncAction::Healthy
+        }
+    }
+
+    pub fn poll(&mut self, now: Instant, other_channel_fresh: bool) -> TimeSyncAction {
+        let silent = now.saturating_duration_since(self.last_rx);
+        if !other_channel_fresh && silent >= Duration::from_millis(TIMESYNC_TIMEOUT_MS) {
+            return TimeSyncAction::Timeout;
+        }
+        if !self.stalled && silent >= Duration::from_millis(TIMESYNC_STALL_WARN_MS) {
+            self.stalled = true;
+            return TimeSyncAction::StalledNow;
+        }
+        TimeSyncAction::Healthy
+    }
+}
 
 /// Converts monotonic nanoseconds into 32.32 fixed-point NTP format.
 #[inline]
@@ -132,20 +195,22 @@ fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
 }
 
 /// Spawns the RTCP TimeSync UDP loop and returns the bound local `timingPort`.
-pub fn spawn_timesync<FTimeout>(
+pub fn spawn_timesync<FLog>(
     peer_ip: IpAddr,
     peer_scope_id: u32,
     peer_timing_port: u16,
-    stop: Arc<AtomicBool>,
-    on_timeout: FTimeout,
+    stop: Arc<SessionStopSignal>,
+    liveness: Arc<SessionLiveness>,
+    on_log: FLog,
 ) -> io::Result<u16>
 where
-    FTimeout: FnOnce() + Send + 'static,
+    FLog: Fn(&str) + Send + 'static,
 {
     let sock = bind_dual_stack_udp()?;
     let local_port = sock.local_addr()?.port();
     sock.set_read_timeout(Some(Duration::from_millis(50)))?;
 
+    let expected_peer = normalize_ip(peer_ip);
     let target = match peer_ip {
         IpAddr::V4(v4) => SocketAddr::V6(SocketAddrV6::new(
             v4.to_ipv6_mapped(),
@@ -161,13 +226,13 @@ where
         .spawn(move || {
             let mut burst_left = 5u8;
             let mut next_probe = Instant::now();
-            let mut last_rx = Instant::now();
+            let mut watchdog = TimeSyncWatchdog::new(Instant::now());
             let mut min_rtt_ns: Option<i64> = None;
             let mut locked = false;
             let mut offset_ns: i64 = 0;
             let mut buf = [0u8; 64];
 
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.is_stopped() {
                 if peer_timing_port > 0 && Instant::now() >= next_probe {
                     let t1 = mono_ns_to_ntp(now_mono_ns());
                     let req = encode_timesync_request(t1);
@@ -177,16 +242,22 @@ where
                         next_probe = Instant::now() + Duration::from_millis(50);
                     } else {
                         burst_left = 0;
-                        next_probe = Instant::now() + Duration::from_millis(1000);
+                        next_probe = Instant::now() + watchdog.probe_interval();
                     }
                 }
 
                 match sock.recv_from(&mut buf) {
-                    Ok((n, src)) if n >= TIMESYNC_PKT_LEN => {
+                    Ok((n, src))
+                        if n >= TIMESYNC_PKT_LEN && normalize_ip(src.ip()) == expected_peer =>
+                    {
                         let t_now = mono_ns_to_ntp(now_mono_ns());
+                        let rx_at = Instant::now();
                         match buf[1] {
                             PT_TIMESYNC_RESP => {
-                                last_rx = Instant::now();
+                                liveness.record_timesync(rx_at);
+                                if watchdog.on_rx(rx_at) == TimeSyncAction::RecoveredNow {
+                                    on_log("TimeSync UDP recovered");
+                                }
                                 if let Some(sample) = parse_timesync_response(&buf[..n], t_now)
                                     && sample.rtt_ns >= 0
                                 {
@@ -213,7 +284,10 @@ where
                             }
                             PT_TIMESYNC_REQ => {
                                 // Answer peer TimeSync probes cleanly too.
-                                last_rx = Instant::now();
+                                liveness.record_timesync(rx_at);
+                                if watchdog.on_rx(rx_at) == TimeSyncAction::RecoveredNow {
+                                    on_log("TimeSync UDP recovered");
+                                }
                                 let t1 = u64::from_be_bytes(buf[8..16].try_into().unwrap());
                                 let resp = encode_timesync_response(
                                     t1,
@@ -228,13 +302,26 @@ where
                     _ => {}
                 }
 
-                // Trigger timeout watchdog if iPhone stops answering TimeSync for > 10 s
-                if peer_timing_port > 0
-                    && last_rx.elapsed() >= Duration::from_millis(TIMESYNC_TIMEOUT_MS)
-                {
-                    let _ = offset_ns;
-                    on_timeout();
-                    return;
+                // Only tear down on TimeSync silence when all other session channels are ALSO silent.
+                if peer_timing_port > 0 {
+                    let now = Instant::now();
+                    let other_fresh = liveness.is_other_channel_fresh(
+                        now,
+                        Duration::from_millis(TIMESYNC_OTHER_CHANNEL_FRESH_MS),
+                    );
+                    match watchdog.poll(now, other_fresh) {
+                        TimeSyncAction::StalledNow => {
+                            on_log(
+                                "TimeSync UDP stalled (>12 s); keeping session alive while other channels are active",
+                            );
+                        }
+                        TimeSyncAction::Timeout => {
+                            let _ = offset_ns;
+                            stop.trigger(StopReason::TimesyncTimeout);
+                            return;
+                        }
+                        TimeSyncAction::Healthy | TimeSyncAction::RecoveredNow => {}
+                    }
                 }
             }
             let _ = SocketAddrV4::new(std::net::Ipv4Addr::UNSPECIFIED, 0);
@@ -243,18 +330,29 @@ where
     Ok(local_port)
 }
 
-/// Spawns a passive dual-stack UDP keepalive sink (`keepAlivePort`) that drains incoming iOS
-/// `carplay-kplv` datagrams (`<= 8 B`) without replying, exiting cleanly when `stop` is set.
-pub fn spawn_keepalive_sink(stop: Arc<AtomicBool>) -> io::Result<u16> {
+/// Spawns the dual-stack UDP keepalive sink (`keepAlivePort`) that drains incoming iOS
+/// `carplay-kplv` datagrams (`<= 8 B`) from `peer_ip` without replying and refreshes
+/// multi-channel `SessionLiveness` so `LowPowerOnIdle` heartbeats keep the session alive.
+pub fn spawn_keepalive_sink(
+    peer_ip: IpAddr,
+    stop: Arc<SessionStopSignal>,
+    liveness: Arc<SessionLiveness>,
+) -> io::Result<u16> {
     let sock = bind_dual_stack_udp()?;
     let local_port = sock.local_addr()?.port();
     sock.set_read_timeout(Some(Duration::from_millis(250)))?;
+    let expected_peer = normalize_ip(peer_ip);
     thread::Builder::new()
         .name("cprx-kplv".into())
         .spawn(move || {
             let mut buf = [0u8; 64];
-            while !stop.load(Ordering::Relaxed) {
-                let _ = sock.recv(&mut buf);
+            while !stop.is_stopped() {
+                if let Ok((n, src)) = sock.recv_from(&mut buf)
+                    && n > 0
+                    && normalize_ip(src.ip()) == expected_peer
+                {
+                    liveness.record_keepalive(Instant::now());
+                }
             }
         })?;
     Ok(local_port)
@@ -284,5 +382,70 @@ mod tests {
         let _ = parse_timesync_response(&pkt, u64::MAX);
         let pkt2 = encode_timesync_response(u64::MAX, 0, u64::MAX);
         let _ = parse_timesync_response(&pkt2, 0);
+    }
+
+    #[test]
+    fn timesync_watchdog_survives_udp_stall_while_other_channels_active_and_times_out_on_total_silence()
+     {
+        let t0 = Instant::now();
+        let mut wd = TimeSyncWatchdog::new(t0);
+        assert!(!wd.is_stalled());
+        assert_eq!(wd.probe_interval(), Duration::from_millis(1_000));
+
+        // 11 s without TimeSync -> still healthy
+        assert_eq!(
+            wd.poll(t0 + Duration::from_secs(11), true),
+            TimeSyncAction::Healthy
+        );
+
+        // 13 s without TimeSync while RTSP/keepalive/Screen active -> StalledNow once, NO timeout!
+        assert_eq!(
+            wd.poll(t0 + Duration::from_secs(13), true),
+            TimeSyncAction::StalledNow
+        );
+        assert!(wd.is_stalled());
+        assert_eq!(wd.probe_interval(), Duration::from_millis(2_000));
+
+        // Even after 45 s of UDP TimeSync silence, active RTSP/keepalive prevents session teardown!
+        assert_eq!(
+            wd.poll(t0 + Duration::from_secs(45), true),
+            TimeSyncAction::Healthy
+        );
+
+        // Recovery packet restores healthy state & 1 s probe cadence
+        assert_eq!(
+            wd.on_rx(t0 + Duration::from_secs(46)),
+            TimeSyncAction::RecoveredNow
+        );
+        assert!(!wd.is_stalled());
+        assert_eq!(wd.probe_interval(), Duration::from_millis(1_000));
+
+        // True walk-away: ALL channels silent >= 30 s -> clean Timeout!
+        assert_eq!(
+            wd.poll(t0 + Duration::from_secs(46 + 31), false),
+            TimeSyncAction::Timeout
+        );
+    }
+
+    #[test]
+    fn keepalive_sink_refreshes_liveness_for_matching_peer_only() {
+        let t0 = Instant::now();
+        let stop = Arc::new(SessionStopSignal::new());
+        let liveness = Arc::new(SessionLiveness::new(t0));
+        let peer_ip = IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+        let port = spawn_keepalive_sink(peer_ip, Arc::clone(&stop), Arc::clone(&liveness)).unwrap();
+
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(&[0x01, 0x02, 0x03, 0x04], ("127.0.0.1", port))
+            .unwrap();
+
+        for _ in 0..40 {
+            if liveness.snapshot(Instant::now()).keepalive_rx >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(liveness.snapshot(Instant::now()).keepalive_rx >= 1);
+        stop.trigger(StopReason::IpcDisconnect);
     }
 }

@@ -26,8 +26,10 @@ use cprx_media::mixer::{AudioMixerHandle, MixerCallbacks};
 use cprx_media::rtp_audio::{RtpAudioStreamConfig, RtpAudioStreamHandle, spawn_rtp_audio_stream};
 use cprx_media::screen::{ScreenStreamConfig, ScreenStreamHandle, spawn_screen_receiver};
 use cprx_rtsp::bplist;
+use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
 use cprx_rtsp::events::{EventPriority, ReverseEventSender};
 use cprx_rtsp::info::{AccessoryInfoConfig, OemIconInfo, build_info_plist};
+use cprx_rtsp::rtsp_wire::SessionLivenessSnapshot;
 use cprx_rtsp::server::{
     ActiveSessionControl, AudioStreamSetup, RtspCallbacks, WireModesState, build_change_modes_plist,
 };
@@ -477,9 +479,10 @@ pub struct SharedRuntimeState {
     pub store: Arc<Mutex<PairingStore>>,
     #[cfg(target_os = "linux")]
     pub mdns_ctl: Mutex<Option<cprx_rtsp::mdns::MdnsControl>>,
+    pub ctrl_inviter: Mutex<Option<CarPlayCtrlInviter>>,
     pub bt_coex: BtCoexController,
     disconnect_cmd_active: AtomicBool,
-    auto_connect_suppress_until: Mutex<Option<Instant>>,
+    user_disconnected: AtomicBool,
     last_suppress_log: Mutex<Option<Instant>>,
     live_device_name: Mutex<Option<String>>,
     phone_time: Mutex<PhoneTimeTracker>,
@@ -526,9 +529,10 @@ impl SharedRuntimeState {
             store,
             #[cfg(target_os = "linux")]
             mdns_ctl: Mutex::new(None),
+            ctrl_inviter: Mutex::new(None),
             bt_coex: BtCoexController::new(coex_mode),
             disconnect_cmd_active: AtomicBool::new(false),
-            auto_connect_suppress_until: Mutex::new(None),
+            user_disconnected: AtomicBool::new(false),
             last_suppress_log: Mutex::new(None),
             live_device_name: Mutex::new(None),
             phone_time: Mutex::new(PhoneTimeTracker::default()),
@@ -569,6 +573,46 @@ impl SharedRuntimeState {
             && let Some(ref ctl) = *g
         {
             ctl.boost_discovery();
+        }
+    }
+
+    pub fn send_mdns_goodbye(&self) {
+        #[cfg(target_os = "linux")]
+        if let Ok(g) = self.mdns_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.send_goodbye();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn set_ctrl_inviter(&self, inviter: CarPlayCtrlInviter) {
+        if let Ok(mut g) = self.ctrl_inviter.lock() {
+            *g = Some(inviter);
+        }
+    }
+
+    pub fn clear_ctrl_inviter_peers(&self) {
+        if let Ok(g) = self.ctrl_inviter.lock()
+            && let Some(ref inv) = *g
+        {
+            inv.clear_peers();
+        }
+    }
+
+    pub fn pause_ctrl_inviter(&self, dur: Duration) {
+        if let Ok(g) = self.ctrl_inviter.lock()
+            && let Some(ref inv) = *g
+        {
+            inv.pause_for(dur);
+        }
+    }
+
+    pub fn clear_ctrl_inviter_pause(&self) {
+        if let Ok(g) = self.ctrl_inviter.lock()
+            && let Some(ref inv) = *g
+        {
+            inv.clear_pause();
         }
     }
 
@@ -719,8 +763,10 @@ impl SharedRuntimeState {
 
     /// Enters or exits explicit pairing mode (`SetPairingMode`) with a bounded safety `timeout`:
     /// - On `active == true`: disconnects any live CarPlay session, holds off incoming Wi-Fi RTSP /
-    ///   mDNS / BT reconnects from already-paired phones, and restores balanced radio coex.
-    /// - On `active == false`: releases pairing & disconnect holds and resumes discovery if idle.
+    ///   mDNS / BT reconnects from already-paired phones for `timeout`, clears cached `_carplay-ctrl`
+    ///   peers, sends an mDNS goodbye, and restores balanced radio coex.
+    /// - On `active == false`: releases the bounded pairing hold and resumes discovery if idle and
+    ///   no pre-existing indefinite `user_disconnected` hold is active.
     pub fn set_pairing_mode_for(&self, active: bool, timeout: Duration) {
         if active {
             cprx_life!(
@@ -733,6 +779,8 @@ impl SharedRuntimeState {
             {
                 self.emit_radio_priority(wifi_priority);
             }
+            self.clear_ctrl_inviter_peers();
+            self.send_mdns_goodbye();
             if self.session_ctl.is_active() {
                 self.disconnect_cmd_active.store(true, Ordering::SeqCst);
             }
@@ -745,7 +793,6 @@ impl SharedRuntimeState {
             }
         } else {
             cprx_life!("SET_PAIRING_MODE", "active=false");
-            self.clear_mdns_autoconnect_suppression();
             if let Some(wifi_priority) =
                 self.bt_coex
                     .set_explicit_pairing(false, Duration::ZERO, &self.stop)
@@ -758,15 +805,18 @@ impl SharedRuntimeState {
             {
                 ctl.exit_pairing_mode();
             }
-            #[cfg(target_os = "linux")]
-            if !self.session_ctl.is_active() {
-                self.boost_mdns_discovery();
+            if !self.is_mdns_autoconnect_suppressed() {
+                self.clear_ctrl_inviter_pause();
+                #[cfg(target_os = "linux")]
+                if !self.session_ctl.is_active() {
+                    self.boost_mdns_discovery();
+                }
             }
         }
     }
 
     /// Emits a rate-limited (`>= 1 s`) `LIFE` telemetry line whenever an incoming RTSP/mDNS
-    /// CarPlay auto-reconnect is refused during pairing mode or post-disconnect hold.
+    /// CarPlay auto-reconnect is refused during pairing mode or explicit user disconnect.
     pub fn log_reconnect_suppressed(&self, source: &str, peer: &str) {
         let should_log = self
             .last_suppress_log
@@ -780,39 +830,39 @@ impl SharedRuntimeState {
             })
             .unwrap_or(true);
         if should_log {
-            cprx_life!(
-                "PAIRING_MODE_SUPPRESS",
-                "pairing_mode=true: suppressing CarPlay auto-reconnect source={source} peer={peer}"
-            );
+            if self.bt_coex.is_bt_pairing() {
+                cprx_life!(
+                    "PAIRING_MODE_SUPPRESS",
+                    "pairing_mode=true: suppressing CarPlay auto-reconnect source={source} peer={peer}"
+                );
+            } else {
+                cprx_life!(
+                    "RECONNECT_SUPPRESS",
+                    "user_disconnected=true: suppressing CarPlay auto-reconnect source={source} peer={peer}"
+                );
+            }
         }
     }
 
-    /// Returns `true` when `_carplay-ctrl` auto-invites and `bt_coex_state=0` must be suppressed
-    /// (during the 25 s explicit `DisconnectSession` cooldown OR while BlueZ *Pair Phone* is open).
-    #[allow(dead_code)]
+    pub fn is_user_disconnected(&self) -> bool {
+        self.user_disconnected.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when `_carplay-ctrl` auto-invites, incoming RTSP auto-reconnects, and
+    /// `bt_coex_state=0` must be suppressed (either while a bounded pairing window is active OR
+    /// indefinitely after an explicit user `DisconnectSession` / `ForgetDevice` / `ClearPairings`).
     pub fn is_mdns_autoconnect_suppressed(&self) -> bool {
-        if self.bt_coex.is_bt_pairing() {
-            return true;
-        }
-        self.auto_connect_suppress_until
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .is_some_and(|until| Instant::now() < until)
+        self.bt_coex.is_bt_pairing() || self.is_user_disconnected()
     }
 
-    /// Suppresses automatic mDNS re-invites and `mdns_ctrl_found` `bt_coex_state=0` for `dur`
-    /// (cleared early as soon as a freshly paired/bootstrapped phone sends `WifiCredentialsSent`).
-    pub fn suppress_mdns_autoconnect_for(&self, dur: Duration) {
-        if let Ok(mut g) = self.auto_connect_suppress_until.lock() {
-            *g = Some(Instant::now() + dur);
-        }
+    /// Arms indefinite explicit user-disconnect suppression (never expires after 25 s).
+    /// Cleared only by `ConnectSession`, fresh BT iAP2 `WifiCredentialsSent`, or daemon restart.
+    pub fn set_user_disconnected(&self, active: bool) {
+        self.user_disconnected.store(active, Ordering::Release);
     }
 
     pub fn clear_mdns_autoconnect_suppression(&self) {
-        if let Ok(mut g) = self.auto_connect_suppress_until.lock() {
-            *g = None;
-        }
+        self.user_disconnected.store(false, Ordering::Release);
     }
 
     /// Immediately sets `wifi_priority=true` (if not already set), emits `RadioPriority`, and arms
@@ -1214,14 +1264,19 @@ impl SharedRuntimeState {
                 clear_bt_last: clear_flag,
                 bt_mac,
             } => {
+                let in_pairing = self.bt_coex.is_bt_pairing();
                 cprx_life!(
                     "DISCONNECT_SESSION",
-                    "reason=ipc_command clear_bt_last={clear_flag} bt_mac={bt_mac:?}"
+                    "reason=ipc_command clear_bt_last={clear_flag} bt_mac={bt_mac:?} pairing_window={in_pairing}"
                 );
-                // Suppress automatic `_carplay-ctrl` re-invite & `bt_coex_state=0` for 25 s
-                // (cleared early on fresh BT iAP2 `WifiCredentialsSent`) so *Pair New Phone*
-                // is never hijacked back by a phone still associated to the Wi-Fi AP!
-                self.suppress_mdns_autoconnect_for(Duration::from_secs(25));
+                // Standalone DisconnectSession arms INDEFINITE user-disconnect suppression (never
+                // auto-reconnecting after 25 s!). When DisconnectSession accompanies an already-open
+                // SetPairingMode(true) (*Pair New Phone*), keep the hold bounded by the pairing window.
+                if !in_pairing {
+                    self.set_user_disconnected(true);
+                }
+                self.clear_ctrl_inviter_peers();
+                self.send_mdns_goodbye();
                 if self.session_ctl.is_active() {
                     self.disconnect_cmd_active.store(true, Ordering::SeqCst);
                 }
@@ -1232,10 +1287,36 @@ impl SharedRuntimeState {
                 if let Ok(g) = self.bt_ctl.lock()
                     && let Some(ref ctl) = *g
                 {
-                    ctl.request_disconnect_with_hold(bt_mac, clear_flag, Duration::from_secs(25));
+                    ctl.request_disconnect_user(bt_mac, clear_flag, true, false);
                 }
+                #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+                let _ = bt_mac;
                 self.session_ctl.disconnect_active();
                 self.restore_bt_coex("disconnect_cmd");
+            }
+            ContinuityCommand::ConnectSession { bt_mac } => {
+                cprx_life!("CONNECT_SESSION", "bt_mac={bt_mac:?}");
+                self.clear_mdns_autoconnect_suppression();
+                self.disconnect_cmd_active.store(false, Ordering::SeqCst);
+                if let Some(wifi_priority) =
+                    self.bt_coex
+                        .set_explicit_pairing(false, Duration::ZERO, &self.stop)
+                {
+                    self.emit_radio_priority(wifi_priority);
+                }
+                self.clear_ctrl_inviter_pause();
+                #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+                if let Ok(g) = self.bt_ctl.lock()
+                    && let Some(ref ctl) = *g
+                {
+                    ctl.resume_connect(bt_mac);
+                }
+                #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+                let _ = bt_mac;
+                #[cfg(target_os = "linux")]
+                if !self.session_ctl.is_active() {
+                    self.boost_mdns_discovery();
+                }
             }
             ContinuityCommand::SetPairingMode { active } => {
                 self.set_pairing_mode_for(active, DEFAULT_PAIRING_MODE_TIMEOUT);
@@ -1248,7 +1329,9 @@ impl SharedRuntimeState {
                     "FORGET_DEVICE",
                     "bt_mac={bt_mac:?} controller_id={controller_id:?}"
                 );
-                self.suppress_mdns_autoconnect_for(Duration::from_secs(25));
+                self.set_user_disconnected(true);
+                self.clear_ctrl_inviter_peers();
+                self.send_mdns_goodbye();
                 if self.session_ctl.is_active() {
                     self.disconnect_cmd_active.store(true, Ordering::SeqCst);
                 }
@@ -1269,7 +1352,7 @@ impl SharedRuntimeState {
                 if let Ok(g) = self.bt_ctl.lock()
                     && let Some(ref ctl) = *g
                 {
-                    ctl.request_disconnect_with_hold(bt_mac, true, Duration::from_secs(25));
+                    ctl.request_disconnect_user(bt_mac, true, false, false);
                 }
                 #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
                 let _ = bt_mac;
@@ -1278,7 +1361,9 @@ impl SharedRuntimeState {
             }
             ContinuityCommand::ClearPairings => {
                 cprx_life!("CLEAR_PAIRINGS", "reason=ipc_command");
-                self.suppress_mdns_autoconnect_for(Duration::from_secs(25));
+                self.set_user_disconnected(true);
+                self.clear_ctrl_inviter_peers();
+                self.send_mdns_goodbye();
                 if self.session_ctl.is_active() {
                     self.disconnect_cmd_active.store(true, Ordering::SeqCst);
                 }
@@ -1295,7 +1380,7 @@ impl SharedRuntimeState {
                 if let Ok(g) = self.bt_ctl.lock()
                     && let Some(ref ctl) = *g
                 {
-                    ctl.request_disconnect_with_hold(None, true, Duration::from_secs(25));
+                    ctl.request_disconnect_user(None, true, false, true);
                 }
                 self.session_ctl.disconnect_active();
                 self.restore_bt_coex("clear_pairings");
@@ -1533,12 +1618,22 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_rtsp_accepted(&self, peer: &str) {
         log::emit_boot_stage("rtsp_accept", Some(peer));
-        self.state.pause_bt_paging(Duration::from_secs(6));
+        self.state.pause_bt_paging(Duration::from_secs(12));
+        self.state.pause_ctrl_inviter(Duration::from_secs(4));
         self.state.enter_wifi_coex_off("rtsp_accept");
+    }
+
+    fn on_rtsp_closed(&self, session_installed: bool) {
+        // Release any temporary handshake invite pause immediately when a pre-auth probe
+        // (e.g. GET /info txtAirPlay) closes so CarPlayCtrlInviter never stalls for 4 s!
+        if !session_installed && !self.state.is_mdns_autoconnect_suppressed() {
+            self.state.clear_ctrl_inviter_pause();
+        }
     }
 
     fn on_pair_verify_ok(&self, controller_id: &str) {
         log::emit_boot_stage("pair_verify_ok", Some(controller_id));
+        self.state.pause_bt_paging(Duration::from_secs(10));
     }
 
     fn on_pair_verify_failed(&self, reason: &str) {
@@ -1555,6 +1650,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_rtsp_setup_start(&self, device_name: Option<&str>) {
         log::emit_boot_stage("rtsp_setup", device_name);
+        self.state.pause_bt_paging(Duration::from_secs(10));
         cprx_life!("RTSP_SETUP", "device={device_name:?}");
     }
 
@@ -1614,6 +1710,22 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         }
     }
 
+    fn on_session_liveness_summary(&self, reason: &str, snap: SessionLivenessSnapshot) {
+        cprx_life!(
+            "SESSION_LIVENESS",
+            "reason={reason} uptime_ms={} rtsp_idle_ms={} kplv_idle_ms={:?} ts_idle_ms={:?} screen_idle_ms={:?} ev_idle_ms={:?} rtsp_rx={} kplv_rx={} ts_rx={}",
+            snap.uptime_ms,
+            snap.rtsp_idle_ms,
+            snap.kplv_idle_ms,
+            snap.ts_idle_ms,
+            snap.screen_idle_ms,
+            snap.event_idle_ms,
+            snap.rtsp_rx,
+            snap.keepalive_rx,
+            snap.timesync_rx
+        );
+    }
+
     fn on_session_ended(&self, reason: &str) {
         self.state.session_gen.fetch_add(1, Ordering::SeqCst);
         let trims = self
@@ -1643,12 +1755,11 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             .state
             .disconnect_cmd_active
             .swap(false, Ordering::SeqCst);
-        #[cfg(target_os = "linux")]
         if !from_disconnect_cmd && !self.state.is_mdns_autoconnect_suppressed() {
+            self.state.clear_ctrl_inviter_pause();
+            #[cfg(target_os = "linux")]
             self.state.boost_mdns_discovery();
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = from_disconnect_cmd;
         self.state.restore_bt_coex("session_ended");
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
@@ -1676,6 +1787,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         };
         let state_kf = Arc::clone(&self.state);
         let state_idr = Arc::clone(&self.state);
+        let state_act = Arc::clone(&self.state);
         let (port, handle) = spawn_screen_receiver(
             scfg,
             Arc::clone(&self.state.pll),
@@ -1696,6 +1808,9 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             },
             move || {
                 state_kf.request_keyframe();
+            },
+            move || {
+                state_act.session_ctl.record_screen_activity();
             },
             |err| {
                 cprx_err!("SCREEN_ERROR: {err}");
@@ -2224,7 +2339,8 @@ mod tests {
     }
 
     #[test]
-    fn disconnect_session_suppresses_mdns_autoconnect_until_cleared_by_wifi_creds() {
+    fn explicit_disconnect_suppresses_indefinitely_until_connect_session_while_pairing_stays_bounded()
+     {
         let dir = std::env::temp_dir().join(format!("cprx-p03-test-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
         let store = Arc::new(Mutex::new(
@@ -2240,11 +2356,51 @@ mod tests {
             store,
             ActiveSessionControl::new(),
         );
+
+        // 1) Standalone explicit DisconnectSession arms indefinite user_disconnected suppression
         assert!(!st.is_mdns_autoconnect_suppressed());
-        st.suppress_mdns_autoconnect_for(Duration::from_secs(25));
+        st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: Some("02:11:22:33:44:99".into()),
+        });
+        assert!(st.is_user_disconnected());
         assert!(st.is_mdns_autoconnect_suppressed());
+
+        // Opening and canceling SetPairingMode afterward MUST NOT drop user_disconnected!
+        st.set_pairing_mode_for(true, Duration::from_secs(60));
+        assert!(st.is_mdns_autoconnect_suppressed());
+        st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: false });
+        assert!(st.is_user_disconnected());
+        assert!(st.is_mdns_autoconnect_suppressed());
+
+        // Explicit ConnectSession clears user_disconnected immediately!
+        st.handle_continuity_command(ContinuityCommand::ConnectSession {
+            bt_mac: Some("02:11:22:33:44:99".into()),
+        });
+        assert!(!st.is_user_disconnected());
+        assert!(!st.is_mdns_autoconnect_suppressed());
+
+        // 2) Pair New Phone sequence: SetPairingMode(true) -> DisconnectSession -> SetPairingMode(false)
+        //    MUST stay a bounded pairing hold and clear cleanly when pairing exits!
+        st.set_pairing_mode_for(true, Duration::from_secs(60));
+        st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: Some("02:11:22:33:44:99".into()),
+        });
+        assert!(!st.is_user_disconnected());
+        assert!(st.is_mdns_autoconnect_suppressed());
+        st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: false });
+        assert!(!st.is_mdns_autoconnect_suppressed());
+
+        // 3) Clear via fresh WifiCredentialsSent helper
+        st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: None,
+        });
+        assert!(st.is_user_disconnected());
         st.clear_mdns_autoconnect_suppression();
         assert!(!st.is_mdns_autoconnect_suppressed());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -2714,6 +2870,179 @@ mod tests {
             "cache must be empty after teardown"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_disconnect_refuses_rtsp_and_clears_ctrl_inviter_until_connect_session() {
+        use cprx_rtsp::mdns::CarPlayCtrlPeer;
+        use std::io::{Read, Write};
+        use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+
+        let dir = std::env::temp_dir().join(format!("cprx-disc-e2e-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = EnvConfig::from_env();
+        cfg.bt_coex_mode = BtCoexMode::None;
+        cfg.homekit_path = dir.join("homekit.json");
+        let store = Arc::new(Mutex::new(
+            PairingStore::load_or_init(&cfg.homekit_path).unwrap(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let session_ctl = ActiveSessionControl::new();
+        let st = SharedRuntimeState::new(
+            cfg,
+            Arc::clone(&stop),
+            "02:11:22:33:44:56".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+            "02:11:22:33:44:55".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+            Arc::clone(&store),
+            session_ctl.clone(),
+        );
+
+        // Mock `_carplay-ctrl._tcp` peer HTTP listener
+        let ctrl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ctrl_port = ctrl_listener.local_addr().unwrap().port();
+        ctrl_listener.set_nonblocking(true).unwrap();
+        let invite_hits = Arc::new(AtomicU32::new(0));
+        let hits_t = Arc::clone(&invite_hits);
+        let stop_t = Arc::clone(&stop);
+        let _ctrl_srv = thread::spawn(move || {
+            while !stop_t.load(Ordering::Relaxed) {
+                match ctrl_listener.accept() {
+                    Ok((mut s, _)) => {
+                        hits_t.fetch_add(1, Ordering::SeqCst);
+                        let mut b = [0u8; 256];
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = s.read(&mut b);
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+
+        let st_sup = Arc::clone(&st);
+        let inviter = CarPlayCtrlInviter::spawn(
+            [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+            0,
+            session_ctl.clone(),
+            Arc::clone(&stop),
+            move || st_sup.is_mdns_autoconnect_suppressed(),
+            |_| {},
+        );
+        st.set_ctrl_inviter(inviter.clone());
+
+        let rtsp_cb = Arc::new(DaemonRtspCallbacks {
+            state: Arc::clone(&st),
+        });
+        let rtsp_port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        cprx_rtsp::server::spawn_rtsp_server(
+            rtsp_port,
+            0,
+            Arc::clone(&store),
+            None,
+            Arc::clone(&rtsp_cb) as Arc<dyn RtspCallbacks>,
+            session_ctl,
+            Arc::clone(&stop),
+        )
+        .unwrap();
+
+        let peer = CarPlayCtrlPeer {
+            instance: "BenchSE._carplay-ctrl._tcp.local".into(),
+            bt_id: None,
+            port: ctrl_port,
+            addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        };
+
+        // 1) Explicit DisconnectSession wipes cached peers and suppresses BOTH RTSP and
+        //    CarPlayCtrlInviter (even if another peer discovery races in while suppressed).
+        inviter.pause_for(Duration::from_millis(50));
+        inviter.on_peer(peer.clone());
+        st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: Some("02:11:22:33:44:99".into()),
+        });
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            invite_hits.load(Ordering::SeqCst),
+            0,
+            "CarPlayCtrlInviter must not invite cached peer after DisconnectSession"
+        );
+        // Even a fresh peer fed directly into inviter while user_disconnected=true must not fire.
+        inviter.on_peer(peer.clone());
+        thread::sleep(Duration::from_millis(150));
+        assert_eq!(
+            invite_hits.load(Ordering::SeqCst),
+            0,
+            "CarPlayCtrlInviter must stay suppressed while user_disconnected=true"
+        );
+        st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+            clear_bt_last: false,
+            bt_mac: Some("02:11:22:33:44:99".into()),
+        });
+
+        let mut tcp = TcpStream::connect(("127.0.0.1", rtsp_port)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_millis(400)))
+            .unwrap();
+        let _ = tcp.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+        let mut buf = [0u8; 64];
+        let refused = matches!(tcp.read(&mut buf), Ok(0) | Err(_));
+        assert!(
+            refused,
+            "RTSP must refuse reconnect while user_disconnected"
+        );
+
+        let diag = log::snapshot_diag(0);
+        assert!(
+            diag.lines
+                .iter()
+                .any(|l| l.contains("user_disconnected=true: suppressing CarPlay auto-reconnect")),
+            "expected user_disconnected suppression marker in flight recorder: {:?}",
+            diag.lines
+        );
+
+        // 2) ConnectSession clears suppression without firing stale pre-disconnect cache;
+        //    RTSP returns 200 OK & new peer discovery invites immediately after probe closes!
+        st.handle_continuity_command(ContinuityCommand::ConnectSession { bt_mac: None });
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            invite_hits.load(Ordering::SeqCst),
+            0,
+            "stale pre-disconnect peer must have been cleared by DisconnectSession"
+        );
+        let mut tcp2 = TcpStream::connect(("127.0.0.1", rtsp_port)).unwrap();
+        tcp2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        tcp2.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+            .unwrap();
+        let n = tcp2.read(&mut buf).unwrap();
+        assert!(
+            std::str::from_utf8(&buf[..n])
+                .unwrap_or("")
+                .starts_with("RTSP/1.0 200 OK")
+        );
+        // Close the pre-auth OPTIONS probe -> on_rtsp_closed(false) clears handshake invite pause!
+        drop(tcp2);
+
+        inviter.on_peer(peer);
+        for _ in 0..40 {
+            if invite_hits.load(Ordering::SeqCst) > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            invite_hits.load(Ordering::SeqCst) > 0,
+            "CarPlayCtrlInviter must invite again after ConnectSession"
+        );
+
+        stop.store(true, Ordering::SeqCst);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

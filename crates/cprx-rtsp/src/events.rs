@@ -7,18 +7,22 @@
 
 use crate::bplist::{self, Plist};
 use crate::rtsp_wire::{
-    RtspConn, bind_dual_stack_tcp, encode_rtsp_request, set_socket_qos, set_tcp_keepalive,
-    set_tcp_quickack,
+    RtspConn, SessionLiveness, SessionStopSignal, StopReason, bind_dual_stack_tcp,
+    encode_rtsp_request, set_socket_qos, set_tcp_keepalive, set_tcp_quickack,
 };
+use cprx_hap::HapError;
 use cprx_hap::hkdf::derive_event_keys;
 use cprx_hap::stream::HapStreamCipher;
 use std::collections::VecDeque;
 use std::io;
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+pub const EVENT_READ_TIMEOUT: Duration = Duration::from_secs(10);
+pub const EVENT_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EventPriority {
@@ -211,10 +215,10 @@ impl ReverseEventSender {
         }
     }
 
-    fn pop_next(&self, stop: &AtomicBool) -> Option<OutboundCommand> {
+    fn pop_next(&self, stop: &SessionStopSignal) -> Option<OutboundCommand> {
         let mut st = self.inner.0.lock().ok()?;
         loop {
-            if st.closed || stop.load(Ordering::Relaxed) {
+            if st.closed || stop.is_stopped() {
                 return None;
             }
             if let Some(cmd) = st.hid.pop_front() {
@@ -244,15 +248,12 @@ impl Default for ReverseEventSender {
 
 /// Binds the Reverse Event TCP listener and spawns the stop-and-wait encrypted event worker.
 /// Returns `(bound_event_port, ReverseEventSender)`.
-pub fn spawn_reverse_event_channel<FDrop>(
+pub fn spawn_reverse_event_channel(
     shared_secret: [u8; 32],
     ac_vo_enabled: bool,
-    stop: Arc<AtomicBool>,
-    on_disconnect: FDrop,
-) -> io::Result<(u16, ReverseEventSender)>
-where
-    FDrop: FnOnce() + Send + 'static,
-{
+    stop: Arc<SessionStopSignal>,
+    liveness: Arc<SessionLiveness>,
+) -> io::Result<(u16, ReverseEventSender)> {
     let listener = bind_dual_stack_tcp(0)?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
@@ -266,13 +267,13 @@ where
             // Wait up to 15 s for iPhone to connect to eventPort
             let accept_deadline = Instant::now() + Duration::from_secs(15);
             let stream = loop {
-                if stop.load(Ordering::Relaxed) {
+                if stop.is_stopped() {
                     sender_t.close();
                     return;
                 }
                 if Instant::now() >= accept_deadline {
                     sender_t.close();
-                    on_disconnect();
+                    stop.trigger(StopReason::EventAcceptTimeout);
                     return;
                 }
                 match listener.accept() {
@@ -282,7 +283,7 @@ where
                     }
                     Err(_) => {
                         sender_t.close();
-                        on_disconnect();
+                        stop.trigger(StopReason::EventAcceptError);
                         return;
                     }
                 }
@@ -290,8 +291,8 @@ where
 
             let _ = stream.set_nonblocking(false);
             let _ = stream.set_nodelay(true);
-            let _ = stream.set_read_timeout(Some(Duration::from_millis(5000)));
-            let _ = stream.set_write_timeout(Some(Duration::from_millis(2000)));
+            let _ = stream.set_read_timeout(Some(EVENT_READ_TIMEOUT));
+            let _ = stream.set_write_timeout(Some(EVENT_WRITE_TIMEOUT));
             set_tcp_keepalive(stream.as_raw_fd());
             set_tcp_quickack(stream.as_raw_fd());
             if ac_vo_enabled {
@@ -306,6 +307,7 @@ where
             }
 
             let mut cseq: u32 = 1;
+            let mut drop_reason: Option<StopReason> = None;
             while let Some(cmd) = sender_t.pop_next(&stop) {
                 // `hidSendReport` is the sole AirPlay `/command` that is flattened at the top level
                 // (NO `"params"` wrapper: `{ "type": "hidSendReport", "uuid": ..., "hidReport": ... }`).
@@ -334,22 +336,44 @@ where
                 cseq = cseq.wrapping_add(1).max(1);
 
                 if conn.write_all_rtsp(&wire).is_err() {
+                    drop_reason = Some(StopReason::EventWriteError);
                     break;
                 }
                 // Strict stop-and-wait: wait for iPhone's 200 OK before dispatching next command!
                 let is_hid = cmd.priority == EventPriority::Hid;
                 match conn.read_response() {
                     Ok(Some(_resp)) => {
+                        liveness.record_event_ack(Instant::now());
                         if is_hid {
                             sender_t.hid_acks.fetch_add(1, Ordering::Release);
                         }
                     }
-                    _ => break,
+                    Ok(None) => {
+                        drop_reason = Some(StopReason::EventEof);
+                        break;
+                    }
+                    Err(HapError::Io(ref e))
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                        ) =>
+                    {
+                        drop_reason = Some(StopReason::EventReadTimeout);
+                        break;
+                    }
+                    Err(_) => {
+                        drop_reason = Some(StopReason::EventReadError);
+                        break;
+                    }
                 }
             }
 
             sender_t.close();
-            on_disconnect();
+            if let Some(reason) = drop_reason
+                && !stop.is_stopped()
+            {
+                stop.trigger(reason);
+            }
         })?;
 
     Ok((port, sender))
@@ -379,7 +403,7 @@ mod tests {
     #[test]
     fn touch_coalesce_collapses_same_tip_drags_but_preserves_edges() {
         let tx = ReverseEventSender::new();
-        let stop = AtomicBool::new(false);
+        let stop = SessionStopSignal::new();
 
         // Down (tip=1), drag1 (tip=1), drag2 (tip=1), lift (tip=0)
         tx.send_touch_hid_report("u", &[1, 10, 0, 20, 0], true);
@@ -396,6 +420,50 @@ mod tests {
         assert_eq!(
             second.params.get("hidReport").and_then(Plist::as_data),
             Some(&[0, 50, 0, 20, 0][..])
+        );
+    }
+
+    #[test]
+    fn event_channel_peer_eof_records_classified_event_eof_reason() {
+        use std::net::TcpStream;
+
+        let stop = Arc::new(SessionStopSignal::new());
+        let liveness = Arc::new(SessionLiveness::new(Instant::now()));
+        let (port, tx) = spawn_reverse_event_channel(
+            [0x42u8; 32],
+            false,
+            Arc::clone(&stop),
+            Arc::clone(&liveness),
+        )
+        .unwrap();
+
+        let peer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        for _ in 0..40 {
+            if tx.is_connected() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(tx.is_connected());
+
+        // Drop peer TCP socket, then send a command -> must record StopReason::EventEof
+        // (or EventWriteError depending on kernel RST timing) instead of silent "eof"!
+        drop(peer);
+        tx.send_night_mode(true);
+        for _ in 0..50 {
+            if stop.is_stopped() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(stop.is_stopped());
+        assert!(
+            matches!(
+                stop.reason(),
+                StopReason::EventEof | StopReason::EventWriteError | StopReason::EventReadError
+            ),
+            "unexpected event drop reason: {:?}",
+            stop.reason()
         );
     }
 }

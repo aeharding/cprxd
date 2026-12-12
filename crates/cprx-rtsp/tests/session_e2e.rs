@@ -44,6 +44,7 @@ struct MockCallbacks {
     last_oem_modes: Mutex<Option<WireModesState>>,
     event_tx: Mutex<Option<ReverseEventSender>>,
     last_modes: Mutex<Option<WireModesState>>,
+    last_end_reason: Mutex<Option<String>>,
 }
 
 impl RtspCallbacks for MockCallbacks {
@@ -94,7 +95,8 @@ impl RtspCallbacks for MockCallbacks {
         self.session_live.store(true, Ordering::SeqCst);
     }
 
-    fn on_session_ended(&self, _reason: &str) {
+    fn on_session_ended(&self, reason: &str) {
+        *self.last_end_reason.lock().unwrap() = Some(reason.to_string());
         self.session_ended.store(true, Ordering::SeqCst);
     }
 
@@ -181,6 +183,7 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
         last_oem_modes: Mutex::new(None),
         event_tx: Mutex::new(None),
         last_modes: Mutex::new(None),
+        last_end_reason: Mutex::new(None),
     });
 
     let port = free_tcp_port();
@@ -605,6 +608,10 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(cb.session_ended.load(Ordering::SeqCst));
+    assert_eq!(
+        cb.last_end_reason.lock().unwrap().as_deref(),
+        Some("teardown")
+    );
     assert_eq!(cb.screen_teardowns.load(Ordering::SeqCst), 1);
     assert_eq!(cb.audio_teardowns.load(Ordering::SeqCst), 3);
 
@@ -639,6 +646,7 @@ fn disconnect_active_triggers_full_screen_audio_and_session_teardown() {
         last_oem_modes: Mutex::new(None),
         event_tx: Mutex::new(None),
         last_modes: Mutex::new(None),
+        last_end_reason: Mutex::new(None),
     });
 
     let port = free_tcp_port();
@@ -732,6 +740,11 @@ fn disconnect_active_triggers_full_screen_audio_and_session_teardown() {
         std::thread::sleep(Duration::from_millis(20));
     }
     assert!(cb.session_ended.load(Ordering::SeqCst));
+    assert_eq!(
+        cb.last_end_reason.lock().unwrap().as_deref(),
+        Some("ipc_disconnect"),
+        "disconnect_active() must report classified ipc_disconnect instead of generic eof"
+    );
     assert_eq!(cb.screen_teardowns.load(Ordering::SeqCst), 1);
     assert_eq!(cb.audio_teardowns.load(Ordering::SeqCst), 3);
 
@@ -772,6 +785,7 @@ fn ios_18_26_wire_fixture_txt_airplay_pause_flushbuffered_volume_and_duck_db_e2e
         last_oem_modes: Mutex::new(None),
         event_tx: Mutex::new(None),
         last_modes: Mutex::new(None),
+        last_end_reason: Mutex::new(None),
     });
 
     let port = free_tcp_port();
@@ -1186,6 +1200,7 @@ fn pairing_mode_disconnects_active_session_and_refuses_tcp_reconnect_until_clear
         last_oem_modes: Mutex::new(None),
         event_tx: Mutex::new(None),
         last_modes: Mutex::new(None),
+        last_end_reason: Mutex::new(None),
     });
     let suppress = Arc::new(AtomicBool::new(false));
     let cb = Arc::new(SuppressibleCallbacks {
@@ -1259,6 +1274,105 @@ fn pairing_mode_disconnects_active_session_and_refuses_tcp_reconnect_until_clear
     }
     assert!(inner.session_live.load(Ordering::SeqCst));
     assert_eq!(cb.accepted.load(Ordering::SeqCst), 2);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn session_replacement_evicts_stale_streams_without_tearing_down_new_session() {
+    let tmp = std::env::temp_dir().join(format!("cprxd-e2e-replace-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    let mut store = PairingStore::load_or_init(&tmp).unwrap();
+    let ctrl_id = "33333333-4444-4555-8666-777777777777";
+    let ctrl_sk = SigningKey::from_bytes(&[0x77u8; 32]);
+    store
+        .upsert_controller(ctrl_id.to_string(), ctrl_sk.verifying_key().to_bytes())
+        .unwrap();
+
+    let cb = Arc::new(MockCallbacks {
+        pi_uuid: store.device_id().to_string(),
+        pk_bytes: store.public_key_bytes(),
+        session_live: AtomicBool::new(false),
+        session_ended: AtomicBool::new(false),
+        screen_teardowns: AtomicU32::new(0),
+        audio_teardowns: AtomicU32::new(0),
+        oem_return_taps: AtomicU32::new(0),
+        duck_events: AtomicU32::new(0),
+        unduck_events: AtomicU32::new(0),
+        flush_events: AtomicU32::new(0),
+        last_duck_db: Mutex::new(None),
+        last_unduck_db: Mutex::new(None),
+        last_oem_modes: Mutex::new(None),
+        event_tx: Mutex::new(None),
+        last_modes: Mutex::new(None),
+        last_end_reason: Mutex::new(None),
+    });
+
+    let port = free_tcp_port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let session_ctl = ActiveSessionControl::new();
+    spawn_rtsp_server(
+        port,
+        0,
+        Arc::new(Mutex::new(store)),
+        None,
+        cb.clone(),
+        session_ctl.clone(),
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    // Session 1 connects and goes live
+    let _sess1 = pair_verify_and_record(port, ctrl_id, &ctrl_sk, 0x41).unwrap();
+    for _ in 0..40 {
+        if cb.session_live.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(cb.session_live.load(Ordering::SeqCst));
+    assert!(session_ctl.is_active());
+
+    // Session 2 authenticates and replaces Session 1: stale streams are torn down once on install,
+    // Session 1's exiting thread MUST NOT emit session_ended or tear down Session 2!
+    let mut sess2 = pair_verify_and_record(port, ctrl_id, &ctrl_sk, 0x42).unwrap();
+    std::thread::sleep(Duration::from_millis(320));
+    assert!(session_ctl.is_active());
+    assert!(!cb.session_ended.load(Ordering::SeqCst));
+    assert_eq!(cb.screen_teardowns.load(Ordering::SeqCst), 1);
+    assert_eq!(cb.audio_teardowns.load(Ordering::SeqCst), 3);
+
+    // Session 2 remains fully responsive and tears down cleanly with reason="teardown"
+    sess2
+        .write_all_rtsp(&encode_rtsp_request("POST", "/feedback", 10, None, &[]))
+        .unwrap();
+    assert_eq!(sess2.read_response().unwrap().unwrap().status_code, 200);
+
+    sess2
+        .write_all_rtsp(&encode_rtsp_request(
+            "TEARDOWN",
+            "rtsp://127.0.0.1/1",
+            11,
+            None,
+            &[],
+        ))
+        .unwrap();
+    assert_eq!(sess2.read_response().unwrap().unwrap().status_code, 200);
+
+    for _ in 0..50 {
+        if cb.session_ended.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(cb.session_ended.load(Ordering::SeqCst));
+    assert_eq!(
+        cb.last_end_reason.lock().unwrap().as_deref(),
+        Some("teardown")
+    );
+    assert_eq!(cb.screen_teardowns.load(Ordering::SeqCst), 2);
+    assert_eq!(cb.audio_teardowns.load(Ordering::SeqCst), 6);
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_file(&tmp);

@@ -4,11 +4,267 @@
 use cprx_hap::HapError;
 use cprx_hap::stream::HapStreamCipher;
 use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, TcpListener, TcpStream};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::time::{Duration, Instant};
 
 pub const MAX_RTSP_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_RTSP_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Resilient 2.4 GHz wireless TCP keepalive parameters (`10 s` idle + `5 × 3 s` probes = `25 s`,
+/// with `TCP_USER_TIMEOUT = 20 s` so transient combo-radio interference bursts never kill healthy
+/// streams while silent half-open Wi-Fi blackholes still tear down cleanly).
+pub const TCP_KEEPIDLE_SECS: i32 = 10;
+pub const TCP_KEEPINTVL_SECS: i32 = 3;
+pub const TCP_KEEPCNT_PROBES: i32 = 5;
+pub const TCP_USER_TIMEOUT_MS: u32 = 20_000;
+
+/// Normalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to plain IPv4 so dual-stack UDP/TCP
+/// peer comparisons match reliably across IPv4 and IPv6 sockets.
+#[inline]
+pub fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(IpAddr::V4)
+            .unwrap_or(IpAddr::V6(v6)),
+        v4 => v4,
+    }
+}
+
+/// First-writer-wins session termination reason shared across RTSP, Reverse Event, TimeSync,
+/// and external IPC disconnect threads (strictly 8-bit atomic — zero 64-bit atomics on ARMv7).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum StopReason {
+    None = 0,
+    IpcDisconnect = 1,
+    SessionReplaced = 2,
+    TimesyncTimeout = 3,
+    EventAcceptTimeout = 4,
+    EventAcceptError = 5,
+    EventWriteError = 6,
+    EventReadTimeout = 7,
+    EventReadError = 8,
+    EventEof = 9,
+    DaemonShutdown = 10,
+}
+
+impl StopReason {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::IpcDisconnect,
+            2 => Self::SessionReplaced,
+            3 => Self::TimesyncTimeout,
+            4 => Self::EventAcceptTimeout,
+            5 => Self::EventAcceptError,
+            6 => Self::EventWriteError,
+            7 => Self::EventReadTimeout,
+            8 => Self::EventReadError,
+            9 => Self::EventEof,
+            10 => Self::DaemonShutdown,
+            _ => Self::None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "stopped",
+            Self::IpcDisconnect => "ipc_disconnect",
+            Self::SessionReplaced => "session_replaced",
+            Self::TimesyncTimeout => "timesync_timeout",
+            Self::EventAcceptTimeout => "event_accept_timeout",
+            Self::EventAcceptError => "event_accept_error",
+            Self::EventWriteError => "event_write_error",
+            Self::EventReadTimeout => "event_read_timeout",
+            Self::EventReadError => "event_read_error",
+            Self::EventEof => "event_eof",
+            Self::DaemonShutdown => "daemon_shutdown",
+        }
+    }
+}
+
+/// Lock-free stop flag + first-writer-wins root-cause latch for a single RTSP session.
+#[derive(Default)]
+pub struct SessionStopSignal {
+    stopped: AtomicBool,
+    reason: AtomicU8,
+}
+
+impl SessionStopSignal {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn trigger(&self, reason: StopReason) {
+        if reason != StopReason::None {
+            let _ = self.reason.compare_exchange(
+                StopReason::None as u8,
+                reason as u8,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            );
+        }
+        self.stopped.store(true, Ordering::SeqCst);
+    }
+
+    pub fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Relaxed)
+    }
+
+    pub fn reason(&self) -> StopReason {
+        StopReason::from_u8(self.reason.load(Ordering::Acquire))
+    }
+}
+
+struct SessionLivenessInner {
+    started_at: Instant,
+    last_rtsp: Instant,
+    last_keepalive: Option<Instant>,
+    last_timesync: Option<Instant>,
+    last_screen: Option<Instant>,
+    last_event: Option<Instant>,
+    rtsp_rx: u32,
+    keepalive_rx: u32,
+    timesync_rx: u32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SessionLivenessSnapshot {
+    pub uptime_ms: u64,
+    pub rtsp_idle_ms: u64,
+    pub kplv_idle_ms: Option<u64>,
+    pub ts_idle_ms: Option<u64>,
+    pub screen_idle_ms: Option<u64>,
+    pub event_idle_ms: Option<u64>,
+    pub rtsp_rx: u32,
+    pub keepalive_rx: u32,
+    pub timesync_rx: u32,
+}
+
+/// Multi-channel liveness tracker shared across RTSP Control, `keepAlivePort` UDP (`carplay-kplv`),
+/// RTCP TimeSync UDP, Screen Video TCP, and Reverse Event TCP.
+pub struct SessionLiveness {
+    inner: Mutex<SessionLivenessInner>,
+}
+
+impl SessionLiveness {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            inner: Mutex::new(SessionLivenessInner {
+                started_at: now,
+                last_rtsp: now,
+                last_keepalive: None,
+                last_timesync: None,
+                last_screen: None,
+                last_event: None,
+                rtsp_rx: 0,
+                keepalive_rx: 0,
+                timesync_rx: 0,
+            }),
+        }
+    }
+
+    pub fn record_rtsp(&self, now: Instant) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_rtsp = now;
+            g.rtsp_rx = g.rtsp_rx.saturating_add(1);
+        }
+    }
+
+    pub fn record_keepalive(&self, now: Instant) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_keepalive = Some(now);
+            g.keepalive_rx = g.keepalive_rx.saturating_add(1);
+        }
+    }
+
+    pub fn record_timesync(&self, now: Instant) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_timesync = Some(now);
+            g.timesync_rx = g.timesync_rx.saturating_add(1);
+        }
+    }
+
+    pub fn record_screen(&self, now: Instant) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_screen = Some(now);
+        }
+    }
+
+    pub fn record_event_ack(&self, now: Instant) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_event = Some(now);
+        }
+    }
+
+    /// Elapsed time since the most recent inbound RTSP Control request alone.
+    pub fn rtsp_idle(&self, now: Instant) -> Duration {
+        self.inner
+            .lock()
+            .map(|g| now.saturating_duration_since(g.last_rtsp))
+            .unwrap_or(Duration::ZERO)
+    }
+
+    /// Elapsed time since the most recent activity on ANY live session channel
+    /// (RTSP Control, `keepAlivePort`, TimeSync, Screen TCP, or Event TCP ACK).
+    pub fn idle_since_any(&self, now: Instant) -> Duration {
+        let Ok(g) = self.inner.lock() else {
+            return Duration::ZERO;
+        };
+        let mut latest = g.last_rtsp;
+        for opt in [
+            g.last_keepalive,
+            g.last_timesync,
+            g.last_screen,
+            g.last_event,
+        ] {
+            if let Some(t) = opt
+                && t > latest
+            {
+                latest = t;
+            }
+        }
+        now.saturating_duration_since(latest)
+    }
+
+    /// Returns `true` if any non-TimeSync channel (RTSP Control, `keepAlivePort`, Screen TCP,
+    /// or Reverse Event ACK) observed peer activity within `max_age`.
+    pub fn is_other_channel_fresh(&self, now: Instant, max_age: Duration) -> bool {
+        let Ok(g) = self.inner.lock() else {
+            return false;
+        };
+        if now.saturating_duration_since(g.last_rtsp) < max_age {
+            return true;
+        }
+        for opt in [g.last_keepalive, g.last_screen, g.last_event] {
+            if let Some(t) = opt
+                && now.saturating_duration_since(t) < max_age
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn snapshot(&self, now: Instant) -> SessionLivenessSnapshot {
+        let g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        let ms = |t: Instant| now.saturating_duration_since(t).as_millis() as u64;
+        SessionLivenessSnapshot {
+            uptime_ms: ms(g.started_at),
+            rtsp_idle_ms: ms(g.last_rtsp),
+            kplv_idle_ms: g.last_keepalive.map(ms),
+            ts_idle_ms: g.last_timesync.map(ms),
+            screen_idle_ms: g.last_screen.map(ms),
+            event_idle_ms: g.last_event.map(ms),
+            rtsp_rx: g.rtsp_rx,
+            keepalive_rx: g.keepalive_rx,
+            timesync_rx: g.timesync_rx,
+        }
+    }
+}
 
 type ParsedRtspHeaders = (usize, String, Vec<(String, String)>, usize);
 
@@ -394,8 +650,9 @@ pub fn set_tcp_quickack(fd: RawFd) {
     let _ = fd;
 }
 
-/// Enables kernel TCP keepalive (`5 s` idle + `3 x 2 s` probes = `11 s`) and Linux
-/// `TCP_USER_TIMEOUT = 10 s` so silent half-open Wi-Fi blackholes tear down cleanly.
+/// Enables kernel TCP keepalive (`10 s` idle + `5 x 3 s` probes = `25 s`) and Linux
+/// `TCP_USER_TIMEOUT = 20 s` so transient 2.4 GHz Wi-Fi congestion bursts never drop live
+/// sessions while genuinely dead half-open Wi-Fi blackholes still tear down cleanly.
 pub fn set_tcp_keepalive(fd: RawFd) {
     unsafe {
         let one: libc::c_int = 1;
@@ -408,10 +665,10 @@ pub fn set_tcp_keepalive(fd: RawFd) {
         );
         #[cfg(target_os = "linux")]
         {
-            let idle: libc::c_int = 5;
-            let intvl: libc::c_int = 2;
-            let cnt: libc::c_int = 3;
-            let user_to_ms: libc::c_uint = 10_000;
+            let idle: libc::c_int = TCP_KEEPIDLE_SECS;
+            let intvl: libc::c_int = TCP_KEEPINTVL_SECS;
+            let cnt: libc::c_int = TCP_KEEPCNT_PROBES;
+            let user_to_ms: libc::c_uint = TCP_USER_TIMEOUT_MS;
             libc::setsockopt(
                 fd,
                 libc::IPPROTO_TCP,
@@ -441,5 +698,79 @@ pub fn set_tcp_keepalive(fd: RawFd) {
                 std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn tcp_keepalive_user_timeout_exceeds_probe_window() {
+        let probe_window_ms = (TCP_KEEPINTVL_SECS as u32) * (TCP_KEEPCNT_PROBES as u32) * 1000;
+        assert!(
+            TCP_USER_TIMEOUT_MS >= probe_window_ms,
+            "TCP_USER_TIMEOUT must not cut short the keepalive probe sequence"
+        );
+    }
+
+    #[test]
+    fn normalize_ip_maps_ipv4_mapped_v6_to_v4() {
+        let v4 = Ipv4Addr::new(192, 168, 100, 10);
+        let mapped = IpAddr::V6(v4.to_ipv6_mapped());
+        assert_eq!(normalize_ip(mapped), IpAddr::V4(v4));
+        assert_eq!(normalize_ip(IpAddr::V4(v4)), IpAddr::V4(v4));
+        let ll = IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 1, 2, 3, 4));
+        assert_eq!(normalize_ip(ll), ll);
+    }
+
+    #[test]
+    fn stop_signal_is_first_writer_wins() {
+        let sig = SessionStopSignal::new();
+        assert!(!sig.is_stopped());
+        assert_eq!(sig.reason(), StopReason::None);
+
+        sig.trigger(StopReason::EventReadTimeout);
+        sig.trigger(StopReason::IpcDisconnect);
+        assert!(sig.is_stopped());
+        assert_eq!(sig.reason(), StopReason::EventReadTimeout);
+        assert_eq!(sig.reason().as_str(), "event_read_timeout");
+    }
+
+    #[test]
+    fn session_liveness_tracks_multichannel_heartbeats_and_detects_total_silence() {
+        let t0 = Instant::now();
+        let live = SessionLiveness::new(t0);
+
+        // At t0 + 18 s with ONLY keepAlivePort UDP heartbeat at t0 + 16 s:
+        // RTSP is quiet >15 s, yet multi-channel idle is only 2 s and other channel is fresh!
+        live.record_keepalive(t0 + Duration::from_secs(16));
+        let t18 = t0 + Duration::from_secs(18);
+        assert_eq!(live.rtsp_idle(t18), Duration::from_secs(18));
+        assert_eq!(live.idle_since_any(t18), Duration::from_secs(2));
+        assert!(live.is_other_channel_fresh(t18, Duration::from_secs(25)));
+
+        // Screen TCP activity at t0 + 28 s keeps session alive even if RTSP & kplv pause
+        live.record_screen(t0 + Duration::from_secs(28));
+        let t35 = t0 + Duration::from_secs(35);
+        assert_eq!(live.idle_since_any(t35), Duration::from_secs(7));
+        assert!(live.is_other_channel_fresh(t35, Duration::from_secs(25)));
+
+        // TimeSync alone does NOT count as "other_channel_fresh"
+        live.record_timesync(t0 + Duration::from_secs(55));
+        let t60 = t0 + Duration::from_secs(60);
+        assert_eq!(live.idle_since_any(t60), Duration::from_secs(5));
+        assert!(!live.is_other_channel_fresh(t60, Duration::from_secs(25)));
+
+        // Total silence across all channels after t0 + 55 s exceeds 30 s at t0 + 86 s
+        let t86 = t0 + Duration::from_secs(86);
+        assert_eq!(live.idle_since_any(t86), Duration::from_secs(31));
+        assert!(!live.is_other_channel_fresh(t86, Duration::from_secs(25)));
+
+        let snap = live.snapshot(t86);
+        assert_eq!(snap.keepalive_rx, 1);
+        assert_eq!(snap.timesync_rx, 1);
+        assert_eq!(snap.rtsp_rx, 0);
     }
 }
