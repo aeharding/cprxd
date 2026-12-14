@@ -1,6 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `cprxd` — Clean-room Wireless CarPlay Receiver Daemon (GPL-3.0-or-later).
 
+#[cfg(all(target_arch = "arm", target_os = "linux", not(feature = "bluez-dbus")))]
+compile_error!(
+    "ARMv7 Linux cprxd MUST be built with `--features bluez-dbus,arm-neon` \
+     (use scripts/build-armhf-repro.sh) so Wireless CarPlay iAP2/EIR profiles \
+     cannot be silently compiled out"
+);
+
 mod config;
 mod ipc;
 mod log;
@@ -216,7 +223,7 @@ fn main() -> ExitCode {
                cprxd [OPTIONS]\n\n\
              OPTIONS:\n\
                -h, --help                     Print this usage message and exit\n\
-               -V, --version                  Print version and NEON status\n\
+               -V, --version                  Print version, NEON, and BlueZ D-Bus status\n\
                --self-test                    Run NEON ChaCha20-Poly1305 + MFi 2.0C self-tests\n\
                --self-test-neon               Run ChaCha20-Poly1305 vector & throughput self-test\n\
                --self-test-mfi                Run MFi 2.0C I2C certificate & signing self-test\n\
@@ -248,9 +255,10 @@ fn main() -> ExitCode {
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!(
-            "cprxd {} (GPL-3.0-or-later, neon={})",
+            "cprxd {} (GPL-3.0-or-later, neon={}, bluez_dbus={})",
             env!("CARGO_PKG_VERSION"),
-            aead::neon_enabled()
+            aead::neon_enabled(),
+            cfg!(all(target_os = "linux", feature = "bluez-dbus"))
         );
         return ExitCode::SUCCESS;
     }
@@ -277,9 +285,10 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} iface={} hci={} rtsp_port={} geom={}x{} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} alsa_dev={} bose_nav_split={} bt_agent={} bt_disc={}",
+        "version={} neon={} bluez_dbus={} iface={} hci={} rtsp_port={} geom={}x{} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} alsa_dev={} bose_nav_split={} bt_agent={} bt_disc={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
+        cfg!(all(target_os = "linux", feature = "bluez-dbus")),
         cfg.iface,
         cfg.hci,
         cfg.rtsp_port,

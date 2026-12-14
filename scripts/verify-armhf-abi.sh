@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Fail-closed ARMv7-A hard-float dynamic ELF & ABI gate for cprxd.
-# Enforces: ARMv7 LE hard-float ELF, stripped size < 2.0 MiB, GLIBC <= 2.34, 0 libatomic/OpenSSL/X11.
+# Enforces: ARMv7 LE hard-float ELF, stripped size < 2.0 MiB, GLIBC <= 2.34,
+# required libdbus-1.so.3 + BlueZ iAP2/CarPlay EIR markers, 0 libatomic/OpenSSL/X11.
 set -euo pipefail
 
 usage() {
@@ -100,6 +101,10 @@ if printf '%s\n' "$NEEDED" | grep -qE 'libatomic|libssl|libcrypto|libfdk-aac|lib
     echo "ERROR: disallowed shared library dependency detected!" >&2
     exit 1
 fi
+if ! printf '%s\n' "$NEEDED" | grep -Fq 'libdbus-1.so.3'; then
+    echo "ERROR: required BlueZ D-Bus library (libdbus-1.so.3) missing from DT_NEEDED! Rebuild with --features bluez-dbus,arm-neon." >&2
+    exit 1
+fi
 
 echo "=== GLIBC Version Ceiling (<= $MAX_GLIBC) ==="
 READELF_V="$("$READELF" -V "$BIN")"
@@ -140,4 +145,13 @@ if [ -n "$BAD_ATOMICS" ]; then
     exit 1
 fi
 echo "No 64-bit libatomic symbols found."
+
+echo "=== Required BlueZ iAP2 / CarPlay EIR Markers ==="
+for marker in "ec884348-cd41-40a2-9727-575d50bf1fd3" "bluez_profiles_ready"; do
+    if ! grep -aFq "$marker" "$BIN"; then
+        echo "ERROR: required BlueZ/CarPlay marker '$marker' missing from stripped binary ($BIN)! Rebuild with --features bluez-dbus,arm-neon." >&2
+        exit 1
+    fi
+done
+echo "Verified BlueZ markers: ec884348-cd41-40a2-9727-575d50bf1fd3, bluez_profiles_ready"
 echo "ABI GATE: PASS"

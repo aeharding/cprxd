@@ -9,6 +9,15 @@ OUT_BIN="${1:-$ROOT_DIR/target-armhf/cprxd}"
 FEATURES="${CPRXD_FEATURES:-bluez-dbus,arm-neon}"
 TARGET_TRIPLE="armv7-unknown-linux-gnueabihf"
 
+FEATURES_NORM=",$(printf '%s' "$FEATURES" | tr ' \t,' ',,,'),"
+case "$FEATURES_NORM" in
+    *,bluez-dbus,*) ;;
+    *)
+        echo "ERROR: CPRXD_FEATURES ('$FEATURES') MUST include 'bluez-dbus' for ARMv7 Linux cprxd builds!" >&2
+        exit 1
+        ;;
+esac
+
 export TZ=UTC
 export LC_ALL=C
 export CARGO_INCREMENTAL=0
