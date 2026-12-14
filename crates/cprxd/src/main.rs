@@ -36,6 +36,11 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
+/// Feature bit `20` (`AUDIO_AAC_LC`): included only when `--advertise-aac-lc` /
+/// `CPRX_ADVERTISE_AAC_LC=1` is explicitly enabled so iOS negotiates `MainHighAudio (102)`
+/// solely when opted in.
+pub const AIRPLAY_FEATURE_AUDIO_AAC_LC: u64 = 1 << 20;
+
 /// Classic Wireless CarPlay HAP 64-bit features bitmask (`0x44540380,0x61`).
 ///
 /// Deliberately omits AirPlay 2 bits `46`/`47`/`48` (which cause iOS 15 CoreUtils to require
@@ -44,13 +49,23 @@ pub const AIRPLAY_FEATURES_BASE: u64 = (1 << 7)   // SCREEN
     | (1 << 8)   // ROTATE
     | (1 << 9)   // AUDIO
     | (1 << 18)  // AUDIO_PCM
-    | (1 << 20)  // AUDIO_AAC_LC
+    | AIRPLAY_FEATURE_AUDIO_AAC_LC
     | (1 << 22)  // AUDIO_UNENCRYPTED
     | (1 << 26)  // AUDIO_AES_128_MFI_SAP_V1
     | (1 << 30)  // UNIFIED_BONJOUR
     | (1 << 32)  // CAR
     | (1 << 37)  // CARPLAY_CONTROL
     | (1 << 38); // HK_PAIRING_AND_ENCRYPT
+
+/// Returns the AirPlay `features` bitmask matching `advertise_aac_lc` so TXT records and
+/// `GET /info` never advertise `AUDIO_AAC_LC` while `stream_type=102` is disabled.
+pub const fn airplay_features_for_config(advertise_aac_lc: bool) -> u64 {
+    if advertise_aac_lc {
+        AIRPLAY_FEATURES_BASE
+    } else {
+        AIRPLAY_FEATURES_BASE & !AIRPLAY_FEATURE_AUDIO_AAC_LC
+    }
+}
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 static DUMP_DIAG: AtomicBool = AtomicBool::new(false);
@@ -235,6 +250,8 @@ fn main() -> ExitCode {
                --width <px>                   Display width in pixels (320..=3840, default 800)\n\
                --height <px>                  Display height in pixels (240..=2160, default 480)\n\
                --bose-split / --no-bose-split Enable/disable 20 ms Bose L-nav / R-media split (default off)\n\
+               --advertise-aac-lc             Advertise MainHighAudio stream_type=102 AAC-LC (default off; uses PCM 100)\n\
+               --no-advertise-aac-lc          Disable MainHighAudio stream_type=102 advertisement (default)\n\
                --iface <ifname>               Wi-Fi AP interface (default wlan0)\n\
                --hci <hci>                    BlueZ HCI adapter (default hci0)\n\
                --ssid <ssid>                  Wi-Fi AP SSID advertised via iAP2 (passphrase via CPRX_PASS)\n\
@@ -285,7 +302,7 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} bluez_dbus={} iface={} hci={} rtsp_port={} geom={}x{} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} alsa_dev={} bose_nav_split={} bt_agent={} bt_disc={}",
+        "version={} neon={} bluez_dbus={} iface={} hci={} rtsp_port={} geom={}x{} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} alsa_dev={} aac_lc={} bose_nav_split={} bt_agent={} bt_disc={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg!(all(target_os = "linux", feature = "bluez-dbus")),
@@ -300,6 +317,7 @@ fn main() -> ExitCode {
         cfg.primary_input,
         cfg.ev_stop_wait,
         cfg.alsa_dev,
+        cfg.advertise_aac_lc,
         cfg.bose_nav_split,
         cfg.bt_manage_agent,
         cfg.bt_manage_discoverable
@@ -490,7 +508,7 @@ fn main() -> ExitCode {
             host_label: "cprxd".into(),
             port: cfg.rtsp_port,
             device_id_mac: wifi_mac_upper,
-            features: AIRPLAY_FEATURES_BASE,
+            features: airplay_features_for_config(cfg.advertise_aac_lc),
             flags: 0x04,
             model: "CarPlay".into(),
             srcvers: "320.20".into(),
@@ -606,6 +624,23 @@ fn main() -> ExitCode {
                     log::emit_boot_stage("bt_acl_connected", Some(&peer_mac));
                     cprx_life!("BT_IAP2_CONNECTED", "peer_mac={peer_mac}");
                 }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::AclDisconnected {
+                    peer_mac,
+                    confirmed,
+                    elapsed_ms,
+                    error,
+                } => {
+                    if let Some(err) = error {
+                        cprx_err!(
+                            "BT_ACL_DISCONNECT: reason=async_request peer={peer_mac} confirmed={confirmed} elapsed_ms={elapsed_ms} err={err}"
+                        );
+                    } else {
+                        cprx_life!(
+                            "BT_ACL_DISCONNECT",
+                            "reason=async_request peer={peer_mac} confirmed={confirmed} elapsed_ms={elapsed_ms}"
+                        );
+                    }
+                }
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::Iap2Event { peer_mac, event } => {
                     match event {
                         cprx_iap2::control::Iap2Event::Authenticated => {
@@ -613,9 +648,10 @@ fn main() -> ExitCode {
                         }
                         cprx_iap2::control::Iap2Event::WifiCredentialsSent => {
                             log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
-                            // Pause BT paging 8 s, boost mDNS, then at +280 ms disconnect BT ACL
-                            // cleanly & set wl12xx bt_coex_state=0 (w/ 8 s auto-restore watchdog)!
-                            state_bt.schedule_post_creds_handoff();
+                            // Pause BT paging 8 s, boost mDNS, then at +280 ms synchronously
+                            // disconnect BT ACL & wait for LMP_DETACH completion BEFORE setting
+                            // wl12xx bt_coex_state=0 (w/ 8 s auto-restore watchdog)!
+                            state_bt.schedule_post_creds_handoff(Some(peer_mac.clone()));
                         }
                         _ => {}
                     }

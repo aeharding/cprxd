@@ -118,6 +118,7 @@ pub struct EnvConfig {
     pub touch_coalesce: bool,
     pub screen_rcvbuf: u32,
     pub mic_tx_sndbuf: u32,
+    pub advertise_aac_lc: bool,
     pub bose_nav_split: bool,
     pub max_fps: u8,
     pub hid_mt: bool,
@@ -160,6 +161,7 @@ impl fmt::Debug for EnvConfig {
             .field("oem_return_take_screen", &self.oem_return_take_screen)
             .field("ev_ac_vo", &self.ev_ac_vo)
             .field("touch_resample", &self.touch_resample)
+            .field("advertise_aac_lc", &self.advertise_aac_lc)
             .field("bose_nav_split", &self.bose_nav_split)
             .field("bt_manage_agent", &self.bt_manage_agent)
             .field("bt_manage_discoverable", &self.bt_manage_discoverable)
@@ -336,6 +338,9 @@ impl EnvConfig {
             mic_tx_sndbuf: env_var("CPRX_MIC_TX_SNDBUF")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(32_768),
+            // Default false so iOS uses proven stream_type=100 L16 PCM media audio until
+            // MainHighAudio (stream_type=102) wire negotiation is explicitly enabled/verified.
+            advertise_aac_lc: parse_bool_env("CPRX_ADVERTISE_AAC_LC", false),
             bose_nav_split: parse_bool_env("CPRX_BOSE_SPLIT", false),
             max_fps,
             hid_mt: parse_bool_env("CPRX_HID_MT", true),
@@ -435,6 +440,13 @@ impl EnvConfig {
                 }
                 "--no-bose-split" => {
                     self.bose_nav_split = false;
+                }
+                "--advertise-aac-lc" => {
+                    self.advertise_aac_lc =
+                        inline_val.map(|v| parse_bool_str(v, true)).unwrap_or(true);
+                }
+                "--no-advertise-aac-lc" => {
+                    self.advertise_aac_lc = false;
                 }
                 "--iface" => {
                     self.iface = next_val(&mut i, inline_val, "--iface")?;
@@ -550,6 +562,7 @@ mod tests {
         assert_eq!(cfg.control_sock, PathBuf::from("/run/cprxd/control.sock"));
         assert_eq!(cfg.hid_sock, PathBuf::from("/run/cprxd/hid.sock"));
         assert!(!cfg.bose_nav_split);
+        assert!(!cfg.advertise_aac_lc);
         assert_eq!(cfg.bt_coex_mode, BtCoexMode::Auto);
         assert_eq!((cfg.display_width, cfg.display_height), (800, 480));
 
@@ -562,6 +575,7 @@ mod tests {
             "1280",
             "--height=720",
             "--bose-split",
+            "--advertise-aac-lc",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -581,6 +595,17 @@ mod tests {
         assert_eq!(cfg.bt_coex_mode, BtCoexMode::None);
         assert_eq!((cfg.display_width, cfg.display_height), (1280, 720));
         assert!(cfg.bose_nav_split);
+        assert!(cfg.advertise_aac_lc);
+
+        cfg.apply_cli_args(&["--no-advertise-aac-lc".into()])
+            .unwrap();
+        assert!(!cfg.advertise_aac_lc);
+        cfg.apply_cli_args(&["--advertise-aac-lc=1".into()])
+            .unwrap();
+        assert!(cfg.advertise_aac_lc);
+        cfg.apply_cli_args(&["--advertise-aac-lc=0".into()])
+            .unwrap();
+        assert!(!cfg.advertise_aac_lc);
 
         // Explicit sysfs path and fail-closed unknown/legacy/out-of-range checks
         assert_eq!(

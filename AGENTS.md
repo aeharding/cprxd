@@ -19,12 +19,20 @@ All contributors and automated tools working in `aeharding/cprxd` **must** obey 
 3. **Bridge CarPlay; leave Linux and the host OS alone:** Own only the CarPlay protocol and `/run/cprxd/*`; display compositing, DRM/KMS, input capture, host audio routing, and system-clock policy stay owned by the host. Keep all internal timeouts and PLLs on `CLOCK_MONOTONIC` so host wall-clock changes cannot disrupt sessions.
 4. **Be explicit about what's proven & document footguns:** Back protocol claims with golden wire fixtures (`fixtures/`) and silicon verification, and document sharp edges, iOS quirks, and unfixable phone behaviors in `docs/WIRE_SPEC.md` and `docs/IPC_V1.md`.
 
-## 3. Greenfield Dependencies & Protocols Only — Delete Legacy With Prejudice
+## 3. Fail-Loud Hierarchy (Non-Negotiable Invariant)
+
+**`fail loud compile time >>>> fail loud runtime >>>> swallowing`**
+
+1. **Fail loud at compile time first:** Use `compile_error!`, strong types, exhaustive `match`, and build/ABI gate assertions whenever an invalid build configuration or contract violation can be caught statically (for example, refusing to build ARMv7 Linux `cprxd` without `--features bluez-dbus` and verifying ELF markers in `scripts/verify-armhf-abi.sh`).
+2. **Fail loud at runtime second:** When a failure can only be detected at runtime (I/O, D-Bus, audio decrypt/decode, malformed HID packets, missing OEM icons, unexpected RTSP/audio `SETUP` rejection), emit explicit, structured, rate-limited/bounded diagnostics (`LIFE` / `ERR` + flight-recorder counters) with actionable fields.
+3. **Never silently swallow errors:** Do **not** hide failures behind silent `let _ = ...`, bare `continue;`, or empty fallbacks without loud observability unless the ignore is genuinely benign (e.g. best-effort shutdown cleanup) and explicitly documented.
+
+## 4. Greenfield Dependencies & Protocols Only — Delete Legacy With Prejudice
 
 - `cprxd` is a greenfield project — choose modern, minimal, actively maintained dependencies and protocols, and **delete legacy compatibility shims with prejudice** unless strictly mandated by Apple CarPlay / iAP2 / HAP / AirPlay protocol interoperability with iOS devices.
 - Keep strictly single-purpose, lean crates: stripped ARMv7 `cprxd` stays `< 2.0 MiB`, `GLIBC <= 2.34`, `0 libatomic`, zero panicking `Instant::now() - Duration` cold-boot subtractions, and zero X11 or desktop framework dependencies.
 
-## 4. Mandatory Verification Gate
+## 5. Mandatory Verification Gate
 
 Before committing or opening a PR, all of the following **must** exit `0`:
 

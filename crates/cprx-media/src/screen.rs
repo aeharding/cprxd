@@ -428,6 +428,54 @@ fn read_exact_stoppable(
     Ok(true)
 }
 
+/// Formats one 30 s `SCREEN_CADENCE` summary line including inter-frame percentiles, stall counts,
+/// and active-motion H.264 payload bitrate/size telemetry (`kbps`, `avg_bytes`, `max_bytes`).
+pub fn format_cadence_summary(
+    dts: &mut [u32],
+    gt25: u32,
+    gt35: u32,
+    gt50: u32,
+    active_us: u64,
+    active_bytes: u64,
+    max_bytes: u32,
+) -> String {
+    let n = dts.len();
+    debug_assert!(n > 0);
+    // Compact shellsort (~80 B codegen vs ~8 KiB driftsort; <0.1 ms once/30s)
+    let mut gap = n / 2;
+    while gap > 0 {
+        for i in gap..n {
+            let v = dts[i];
+            let mut j = i;
+            while j >= gap && dts[j - gap] > v {
+                dts[j] = dts[j - gap];
+                j -= gap;
+            }
+            dts[j] = v;
+        }
+        gap /= 2;
+    }
+    let pct_tenths = |num: usize| -> (u32, u32) {
+        let idx = ((n - 1) * num / 100).min(n - 1);
+        let tenths = dts[idx] / 100;
+        (tenths / 10, tenths % 10)
+    };
+    let (p50_i, p50_f) = pct_tenths(50);
+    let (p95_i, p95_f) = pct_tenths(95);
+    let (p99_i, p99_f) = pct_tenths(99);
+    let max_t = dts[n - 1] / 100;
+    let avg_bytes = active_bytes / (n as u64);
+    // Clamp sub-frame burst durations (>= 1 frame @ 60 fps = 16,667 us) so tiny 2-frame TCP clumps
+    // never report artificially inflated burst drain rates.
+    let denom_us = active_us.max(16_667);
+    let kbps = active_bytes.saturating_mul(8_000) / denom_us;
+    format!(
+        "frames={n} dt_p50_ms={p50_i}.{p50_f} dt_p95_ms={p95_i}.{p95_f} dt_p99_ms={p99_i}.{p99_f} dt_max_ms={}.{} gt25={gt25} gt35={gt35} gt50={gt50} kbps={kbps} avg_bytes={avg_bytes} max_bytes={max_bytes}",
+        max_t / 10,
+        max_t % 10
+    )
+}
+
 /// Binds the Screen H.264 TCP listener and spawns the zero-alloc NEON decrypt -> VPU worker.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_screen_receiver<FAttach, FIdr, FCad, FKf, FAct, FErr>(
@@ -499,6 +547,9 @@ where
             let mut gt25: u32 = 0;
             let mut gt35: u32 = 0;
             let mut gt50: u32 = 0;
+            let mut win_active_us: u64 = 0;
+            let mut win_active_bytes: u64 = 0;
+            let mut win_max_bytes: u32 = 0;
             let mut avcc_cfg: Option<AvccConfig> = None;
             let mut frame_counter: u64 = 0;
             let mut first_idr_seen = false;
@@ -596,10 +647,15 @@ where
                         maybe_report_activity(now_us);
                         if prev_frame_us > 0 {
                             let dt_us = now_us.saturating_sub(prev_frame_us);
-                            // Track active-motion inter-frame cadence (ignore idle gaps > 250 ms)
+                            // Track active-motion inter-frame cadence & bitrate (ignore idle gaps > 250 ms)
                             if dt_us <= 250_000 {
                                 if cadence_dts.len() < 2048 {
                                     cadence_dts.push(dt_us as u32);
+                                    win_active_us = win_active_us.saturating_add(dt_us);
+                                    win_active_bytes =
+                                        win_active_bytes.saturating_add(ct_len as u64);
+                                    win_max_bytes =
+                                        win_max_bytes.max(ct_len.min(u32::MAX as usize) as u32);
                                 }
                                 if dt_us > 25_000 {
                                     gt25 += 1;
@@ -615,39 +671,22 @@ where
                         prev_frame_us = now_us;
                         if now_us.saturating_sub(cadence_win_start_us) >= 30_000_000 {
                             if !cadence_dts.is_empty() {
-                                // Compact shellsort (~80 B codegen vs ~8 KiB driftsort; <0.1 ms once/30s)
-                                let n = cadence_dts.len();
-                                let mut gap = n / 2;
-                                while gap > 0 {
-                                    for i in gap..n {
-                                        let v = cadence_dts[i];
-                                        let mut j = i;
-                                        while j >= gap && cadence_dts[j - gap] > v {
-                                            cadence_dts[j] = cadence_dts[j - gap];
-                                            j -= gap;
-                                        }
-                                        cadence_dts[j] = v;
-                                    }
-                                    gap /= 2;
-                                }
-                                let pct_tenths = |num: usize| -> (u32, u32) {
-                                    let idx = ((n - 1) * num / 100).min(n - 1);
-                                    let tenths = cadence_dts[idx] / 100;
-                                    (tenths / 10, tenths % 10)
-                                };
-                                let (p50_i, p50_f) = pct_tenths(50);
-                                let (p95_i, p95_f) = pct_tenths(95);
-                                let (p99_i, p99_f) = pct_tenths(99);
-                                let max_t = cadence_dts[n - 1] / 100;
-                                on_cadence(format!(
-                                    "frames={n} dt_p50_ms={p50_i}.{p50_f} dt_p95_ms={p95_i}.{p95_f} dt_p99_ms={p99_i}.{p99_f} dt_max_ms={}.{} gt25={gt25} gt35={gt35} gt50={gt50}",
-                                    max_t / 10,
-                                    max_t % 10
+                                on_cadence(format_cadence_summary(
+                                    &mut cadence_dts,
+                                    gt25,
+                                    gt35,
+                                    gt50,
+                                    win_active_us,
+                                    win_active_bytes,
+                                    win_max_bytes,
                                 ));
                                 cadence_dts.clear();
                                 gt25 = 0;
                                 gt35 = 0;
                                 gt50 = 0;
+                                win_active_us = 0;
+                                win_active_bytes = 0;
+                                win_max_bytes = 0;
                             }
                             cadence_win_start_us = now_us;
                         }
@@ -774,5 +813,22 @@ mod tests {
 
         let crafted2 = [0xFF, 0xFF, 0xFF, 0xFC, 0x65, 0x88];
         assert!(encode_avcc_to_vpu_frame(&crafted2, None, false, &mut out).is_none());
+    }
+
+    #[test]
+    fn format_cadence_summary_reports_exact_bitrate_and_frame_sizes() {
+        // 60 fps over 1 s: 60 frames @ 16,667 us each, 20,000 B avg (1,200,000 B total -> 9600 kbps)
+        let mut dts = vec![16_667u32; 60];
+        let line = format_cadence_summary(&mut dts, 0, 0, 0, 1_000_000, 1_200_000, 48_500);
+        assert!(line.contains("frames=60 "), "got: {line}");
+        assert!(line.contains("dt_p50_ms=16.6 "), "got: {line}");
+        assert!(line.contains("kbps=9600 "), "got: {line}");
+        assert!(line.contains("avg_bytes=20000 "), "got: {line}");
+        assert!(line.ends_with("max_bytes=48500"), "got: {line}");
+
+        // Tiny sub-frame burst duration (500 us) is clamped to 16,667 us so kbps does not explode
+        let mut tiny = vec![500u32];
+        let line2 = format_cadence_summary(&mut tiny, 0, 0, 0, 500, 10_000, 10_000);
+        assert!(line2.contains("kbps=4799 "), "got: {line2}");
     }
 }

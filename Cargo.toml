@@ -51,4 +51,7 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Keep the whole daemon compact (<2 MiB stripped ARMv7); NEON ChaCha20 & L16 swap are hand-tuned asm!.
+# Keep Poly1305 AEAD tag verification at -O3 on Cortex-A9 while keeping overall stripped ELF < 2 MiB;
+# ChaCha20 & L16 swap are hand-tuned ARMv7 NEON asm!.
+[profile.release.package.poly1305]
+opt-level = 3

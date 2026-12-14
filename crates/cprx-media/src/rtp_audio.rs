@@ -16,7 +16,7 @@ use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const RTP_HEADER_LEN: usize = 12;
 pub const RTP_TAG_LEN: usize = 16;
@@ -24,6 +24,39 @@ pub const RTP_NONCE_TAIL_LEN: usize = 8;
 pub const RTP_MIN_ENC_PACKET_LEN: usize = RTP_HEADER_LEN + RTP_TAG_LEN + RTP_NONCE_TAIL_LEN; // 36 B
 pub const MIC_MAX_FRAME_AGE_MS: u64 = 160;
 pub const L16_MAX_UPLINK_FRAMES: usize = 352;
+pub const AUDIO_RX_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+/// Per-category rate limiter for RTP audio RX decrypt/decode errors so malformed or
+/// wrong-key packets fail loudly without spamming stderr at 50 Hz.
+#[derive(Debug, Clone)]
+pub struct AudioRxErrLimiter {
+    interval: Duration,
+    last_logged: Option<Instant>,
+    suppressed: u32,
+}
+
+impl AudioRxErrLimiter {
+    pub fn new(interval: Duration) -> Self {
+        Self {
+            interval,
+            last_logged: None,
+            suppressed: 0,
+        }
+    }
+
+    /// Returns `Some(suppressed_since_last_log)` when an error should be logged now, or `None`
+    /// while within the rate-limit window (incrementing the suppressed count).
+    pub fn record(&mut self, now: Instant) -> Option<u32> {
+        if let Some(last) = self.last_logged
+            && now.saturating_duration_since(last) < self.interval
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            return None;
+        }
+        self.last_logged = Some(now);
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RtpAudioStreamConfig {
@@ -258,6 +291,8 @@ where
             let mut pcm_48k: Vec<i16> = Vec::with_capacity(8192);
             let mut last_seq: Option<u16> = None;
             let mut rx_logged = false;
+            let mut decrypt_err_lim = AudioRxErrLimiter::new(AUDIO_RX_ERR_LOG_INTERVAL);
+            let mut decode_err_lim = AudioRxErrLimiter::new(AUDIO_RX_ERR_LOG_INTERVAL);
 
             while !stop_rx.load(Ordering::Relaxed) {
                 let n = match sock.recv(&mut pkt_buf) {
@@ -270,12 +305,27 @@ where
                     {
                         continue;
                     }
-                    Err(_) => break,
+                    Err(e) => {
+                        if !stop_rx.load(Ordering::Relaxed) {
+                            log_rx(&format!(
+                                "AUDIO_RX_ERR: stream_type={stype} kind=recv err={e}"
+                            ));
+                        }
+                        break;
+                    }
                 };
 
                 let Some((_pt, seq, _ts, payload)) =
                     decrypt_rtp_in_place(&rx_key, &mut pkt_buf[..n])
                 else {
+                    if let Some(suppressed) = decrypt_err_lim.record(Instant::now()) {
+                        let hdr0 = pkt_buf.first().copied().unwrap_or(0);
+                        let hdr1 = pkt_buf.get(1).copied().unwrap_or(0);
+                        log_rx(&format!(
+                            "AUDIO_RX_ERR: stream_type={stype} kind=decrypt pkt_len={n} hdr0=0x{hdr0:02x} pt=0x{:02x} suppressed={suppressed}",
+                            hdr1 & 0x7F
+                        ));
+                    }
                     continue;
                 };
 
@@ -296,20 +346,32 @@ where
                     }
                 }
 
-                if decoder.decode(payload, &mut pcm_raw).is_ok() && !pcm_raw.is_empty() {
-                    if !rx_logged {
-                        rx_logged = true;
-                        log_rx(&format!(
-                            "CARPLAY_AUDIO_RX_ACTIVE: stream_type={stype} codec={:?} rate={} ch={} samples={} lane={:?}",
-                            spec.codec,
-                            spec.sample_rate,
-                            spec.channels,
-                            pcm_raw.len(),
-                            lane
-                        ));
+                match decoder.decode(payload, &mut pcm_raw) {
+                    Ok(()) if !pcm_raw.is_empty() => {
+                        if !rx_logged {
+                            rx_logged = true;
+                            log_rx(&format!(
+                                "CARPLAY_AUDIO_RX_ACTIVE: stream_type={stype} codec={:?} rate={} ch={} samples={} lane={:?}",
+                                spec.codec,
+                                spec.sample_rate,
+                                spec.channels,
+                                pcm_raw.len(),
+                                lane
+                            ));
+                        }
+                        resampler.process(&pcm_raw, &mut pcm_48k);
+                        mixer_rx.push_pcm(lane, &pcm_48k);
                     }
-                    resampler.process(&pcm_raw, &mut pcm_48k);
-                    mixer_rx.push_pcm(lane, &pcm_48k);
+                    Ok(()) => {}
+                    Err(e) => {
+                        if let Some(suppressed) = decode_err_lim.record(Instant::now()) {
+                            log_rx(&format!(
+                                "AUDIO_RX_ERR: stream_type={stype} kind=decode codec={:?} payload_len={} err={e} suppressed={suppressed}",
+                                spec.codec,
+                                payload.len()
+                            ));
+                        }
+                    }
                 }
             }
 
@@ -611,5 +673,122 @@ mod tests {
         assert_eq!(rtp_seq_advance(Some(0xFFFF), 0x0000), Some(0));
         assert_eq!(rtp_seq_advance(Some(0xFFFF), 0x0002), Some(2));
         assert_eq!(rtp_seq_advance(Some(0x0001), 0xFFFF), None); // late pre-wrap packet
+    }
+
+    #[test]
+    fn audio_rx_err_limiter_logs_first_and_reports_suppressed_after_interval() {
+        let t0 = Instant::now();
+        let mut lim = AudioRxErrLimiter::new(Duration::from_secs(5));
+        assert_eq!(lim.record(t0), Some(0));
+        assert_eq!(lim.record(t0 + Duration::from_secs(1)), None);
+        assert_eq!(lim.record(t0 + Duration::from_secs(4)), None);
+        assert_eq!(lim.record(t0 + Duration::from_secs(5)), Some(2));
+        assert_eq!(lim.record(t0 + Duration::from_secs(10)), Some(0));
+    }
+
+    #[test]
+    fn rtp_audio_stream_logs_decrypt_and_decode_errors_instead_of_swallowing() {
+        use crate::alsa::StereoPlaybackSink;
+        use crate::mixer::{AudioMixerHandle, MixerCallbacks};
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex;
+
+        struct DummySink;
+        impl StereoPlaybackSink for DummySink {
+            fn ensure_open(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn is_open(&self) -> bool {
+                false
+            }
+            fn write_frames(&mut self, buf: &[i16]) -> io::Result<usize> {
+                Ok(buf.len() / 2)
+            }
+            fn delay_frames(&self) -> Option<isize> {
+                Some(0)
+            }
+            fn drop_and_prepare(&mut self) {}
+            fn close(&mut self) {}
+        }
+        struct DummyCb;
+        impl MixerCallbacks for DummyCb {
+            fn on_alt_audio_state(&self, _active: bool) {}
+            fn on_nav_split_state(&self, _active: bool) {}
+            fn on_audio_error(&self, _msg: &str) {}
+        }
+
+        let mixer_stop = Arc::new(AtomicBool::new(false));
+        let mixer =
+            AudioMixerHandle::spawn(false, DummySink, Arc::new(DummyCb), Arc::clone(&mixer_stop));
+        let secret = [0x33u8; 32];
+        let conn_id = 42u64;
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_c = Arc::clone(&logs);
+
+        let cfg = RtpAudioStreamConfig {
+            stream_type: 102,
+            stream_connection_id: conn_id,
+            audio_format: 1 << 22, // AAC-LC 44.1 kHz stereo
+            audio_type: "media".into(),
+            input: false,
+            spf: 1024,
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_scope_id: 0,
+            peer_data_port: None,
+            shared_secret: secret,
+            alsa_dev: "null".into(),
+            mic_tx_sndbuf: 32_768,
+        };
+        let (port, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
+            logs_c.lock().unwrap().push(msg.to_string());
+        })
+        .expect("spawn rtp audio stream");
+
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // 1) Corrupt/bad-key packet triggers kind=decrypt
+        tx.send_to(&[0x80, 0x66, 0x00, 0x01, 0xAA, 0xBB], ("127.0.0.1", port))
+            .unwrap();
+
+        // 2) Properly encrypted packet with truncated AAC-LC CPE element triggers kind=decode
+        let rx_key = derive_data_stream_keys(&secret, conn_id).server_read_key;
+        let mut bad_aac_pkt = Vec::new();
+        encrypt_rtp_packet(
+            &rx_key,
+            102,
+            true,
+            1,
+            1024,
+            0,
+            0,
+            &[0x21, 0x00],
+            &mut bad_aac_pkt,
+        );
+        tx.send_to(&bad_aac_pkt, ("127.0.0.1", port)).unwrap();
+
+        for _ in 0..40 {
+            let g = logs.lock().unwrap();
+            if g.iter().any(|l| l.contains("kind=decrypt"))
+                && g.iter().any(|l| l.contains("kind=decode"))
+            {
+                break;
+            }
+            drop(g);
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        handle.stop();
+        mixer_stop.store(true, Ordering::SeqCst);
+
+        let got = logs.lock().unwrap();
+        assert!(
+            got.iter()
+                .any(|l| l.contains("AUDIO_RX_ERR: stream_type=102 kind=decrypt")),
+            "expected decrypt AUDIO_RX_ERR log, got: {got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|l| l.contains("AUDIO_RX_ERR: stream_type=102 kind=decode")),
+            "expected decode AUDIO_RX_ERR log, got: {got:?}"
+        );
     }
 }

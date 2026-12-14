@@ -6,7 +6,7 @@ use std::fs::{self, OpenOptions};
 use std::io::Read;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 pub const MAX_OEM_ICON_BYTES: usize = 512 * 1024;
 pub const OEM_ICON_SIZES_PX: [u16; 3] = [120, 180, 256];
@@ -169,24 +169,38 @@ pub fn load_oem_icon_file(
     })
 }
 
-/// Scans `dir` for standard `carplay-oem-{120,180,256}.png` or `oem-{120,180,256}.png`.
-pub fn load_oem_icons_from_dir(dir: &Path) -> Vec<ValidatedOemIcon> {
+/// Scans `dir` for standard `carplay-oem-{120,180,256}.png` or `oem-{120,180,256}.png`,
+/// returning both valid icons and per-file errors for any candidate file that exists on disk
+/// yet fails validation/read/dimension checks.
+pub fn load_oem_icons_from_dir_with_errors(
+    dir: &Path,
+) -> (Vec<ValidatedOemIcon>, Vec<(PathBuf, &'static str)>) {
     let mut out = Vec::new();
+    let mut errs = Vec::new();
     for size in OEM_ICON_SIZES_PX {
         let candidates = [
             dir.join(format!("carplay-oem-{size}.png")),
             dir.join(format!("oem-{size}.png")),
         ];
         for cand in candidates {
-            if let Ok(icon) = load_oem_icon_file(&cand, true)
-                && icon.width_px == size
-            {
-                out.push(icon);
-                break;
+            if fs::symlink_metadata(&cand).is_err() {
+                continue;
+            }
+            match load_oem_icon_file(&cand, true) {
+                Ok(icon) if icon.width_px == size => {
+                    out.push(icon);
+                    break;
+                }
+                Ok(_) => {
+                    errs.push((cand, "icon dimensions do not match expected filename size"));
+                }
+                Err(e) => {
+                    errs.push((cand, e));
+                }
             }
         }
     }
-    out
+    (out, errs)
 }
 
 #[cfg(test)]
@@ -227,5 +241,28 @@ mod tests {
 
         assert!(validate_path("/usr/share/cprxd/../etc/passwd").is_err());
         assert!(validate_path("/usr/share/cprxd/assets/icon.png").is_ok());
+    }
+
+    #[test]
+    fn load_oem_icons_from_dir_reports_corrupt_and_mismatched_files_loudly() {
+        let dir = std::env::temp_dir().join(format!("cprxd-oem-dir-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Valid 120x120 icon
+        fs::write(dir.join("carplay-oem-120.png"), make_valid_png(120)).unwrap();
+        // Mismatched dimension (120 px inside 180 px filename)
+        fs::write(dir.join("carplay-oem-180.png"), make_valid_png(120)).unwrap();
+        // Corrupt PNG bytes in 256 px filename
+        fs::write(dir.join("oem-256.png"), b"not-a-valid-png").unwrap();
+
+        let (icons, errs) = load_oem_icons_from_dir_with_errors(&dir);
+        assert_eq!(icons.len(), 1);
+        assert_eq!(icons[0].width_px, 120);
+        assert_eq!(errs.len(), 2, "expected 2 errors, got: {errs:?}");
+        assert!(errs.iter().any(|(_, e)| e.contains("dimensions")));
+        assert!(errs.iter().any(|(_, e)| e.contains("PNG signature")));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

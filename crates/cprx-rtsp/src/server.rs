@@ -42,6 +42,9 @@ pub struct AudioStreamSetup {
     pub audio_latency_ms: u64,
     pub input: bool,
     pub spf: u32,
+    pub ct: Option<u64>,
+    pub audio_buffer_size: Option<u64>,
+    pub raw_keys: Vec<String>,
     pub peer_ip: IpAddr,
     pub peer_scope_id: u32,
     pub peer_data_port: Option<u16>,
@@ -296,6 +299,14 @@ impl ActiveSessionControl {
         {
             active.liveness.record_screen(Instant::now());
         }
+    }
+
+    /// Returns a snapshot of the currently active session's multi-channel liveness counters.
+    pub fn liveness_snapshot(&self) -> Option<SessionLivenessSnapshot> {
+        self.inner
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|a| a.liveness.snapshot(Instant::now())))
     }
 
     pub fn event_sender(&self) -> Option<ReverseEventSender> {
@@ -1065,6 +1076,26 @@ fn handle_setup(
                     Err(e) => cb.on_log_info(&format!("SETUP screen(110) failed: {e}")),
                 },
                 100..=102 => {
+                    let mut raw_keys: Vec<String> = match s {
+                        Plist::Dict(entries) => entries
+                            .iter()
+                            .take(32)
+                            .map(|(k, _)| {
+                                k.chars()
+                                    .take(48)
+                                    .map(|c| {
+                                        if c.is_ascii_graphic() && c != ',' {
+                                            c
+                                        } else {
+                                            '_'
+                                        }
+                                    })
+                                    .collect()
+                            })
+                            .collect(),
+                        _ => Vec::new(),
+                    };
+                    raw_keys.sort();
                     let setup = AudioStreamSetup {
                         stream_type: stype,
                         stream_connection_id: conn_id_u64,
@@ -1076,10 +1107,14 @@ fn handle_setup(
                             .to_string(),
                         audio_latency_ms: s
                             .get("audioLatencyMs")
+                            .or_else(|| s.get("latencyMs"))
                             .and_then(Plist::as_u64)
                             .unwrap_or(50),
                         input: s.get("input").and_then(Plist::as_bool).unwrap_or(false),
                         spf: s.get("spf").and_then(Plist::as_u64).unwrap_or(0) as u32,
+                        ct: s.get("ct").and_then(Plist::as_u64),
+                        audio_buffer_size: s.get("audioBufferSize").and_then(Plist::as_u64),
+                        raw_keys,
                         peer_ip,
                         peer_scope_id: peer_scope,
                         peer_data_port: s.get("dataPort").and_then(Plist::as_u64).map(|p| p as u16),
@@ -1439,5 +1474,119 @@ mod tests {
         m.update_from_plist(&unborrow);
         assert_eq!(m.main_audio_entity, 2);
         assert_eq!(m.main_audio_permanent, 2);
+    }
+
+    #[test]
+    fn handle_setup_audio_extracts_diagnostic_keys_and_buffer_metadata() {
+        use std::net::Ipv4Addr;
+
+        struct CaptureCb {
+            captured: Mutex<Option<AudioStreamSetup>>,
+        }
+        impl RtspCallbacks for CaptureCb {
+            fn info_config(&self) -> AccessoryInfoConfig {
+                unreachable!()
+            }
+            fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig> {
+                None
+            }
+            fn ev_ac_vo(&self) -> bool {
+                true
+            }
+            fn oem_return_take_screen(&self) -> bool {
+                false
+            }
+            fn on_pair_verify_failed(&self, _reason: &str) {}
+            fn on_rtsp_setup_start(&self, _device_name: Option<&str>) {}
+            fn on_session_live(&self, _device_name: Option<String>, _tx: ReverseEventSender) {}
+            fn on_session_ended(&self, _reason: &str) {}
+            fn on_setup_screen(&self, _secret: [u8; 32], _cid: u64) -> io::Result<u16> {
+                Ok(50000)
+            }
+            fn on_teardown_screen(&self) {}
+            fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16> {
+                *self.captured.lock().unwrap() = Some(setup);
+                Ok(50102)
+            }
+            fn on_teardown_audio(&self, _stream_type: u8) {}
+            fn on_flush_audio(&self) {}
+            fn on_duck_audio(&self, _v: f64, _d: f64) {}
+            fn on_unduck_audio(&self, _v: f64, _d: f64) {}
+            fn on_modes_changed(&self, _m: &WireModesState) {}
+            fn on_oem_return_icon(&self, _m: &WireModesState) {}
+            fn on_hid_set_input_mode(&self, _uuid: &str, _mode: u8) {}
+            fn on_disable_bluetooth(&self, _id: &str) {}
+            fn on_wifi_iap2_event(&self, _ev: Iap2Event) {}
+            fn on_log_info(&self, _msg: &str) {}
+        }
+
+        let cap = Arc::new(CaptureCb {
+            captured: Mutex::new(None),
+        });
+        let cb: Arc<dyn RtspCallbacks> = cap.clone();
+        let req = Plist::dict(vec![(
+            "streams",
+            Plist::Array(vec![Plist::dict(vec![
+                ("type", Plist::UInt(102)),
+                ("streamConnectionID", Plist::UInt(77)),
+                ("audioFormat", Plist::UInt(0x40_0000)),
+                ("audioType", Plist::String("media".into())),
+                ("spf", Plist::UInt(1024)),
+                ("ct", Plist::UInt(4)),
+                ("audioBufferSize", Plist::UInt(131_072)),
+                ("latencyMs", Plist::UInt(80)),
+                ("dataPort", Plist::UInt(6000)),
+                ("controlPort", Plist::UInt(6001)),
+            ])]),
+        )]);
+        let mut dev_name = None;
+        let mut event_tx = None;
+        let ctl = ActiveSessionControl::new();
+        let stop = Arc::new(SessionStopSignal::new());
+        let liveness = Arc::new(SessionLiveness::new(Instant::now()));
+
+        let resp = handle_setup(
+            &req,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            [0x11; 32],
+            &mut dev_name,
+            &mut event_tx,
+            &ctl,
+            &stop,
+            &liveness,
+            &cb,
+        );
+        assert_eq!(
+            resp.get("streams").and_then(Plist::as_array).unwrap().len(),
+            1
+        );
+        let got = cap
+            .captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured setup");
+        assert_eq!(got.stream_type, 102);
+        assert_eq!(got.ct, Some(4));
+        assert_eq!(got.audio_buffer_size, Some(131_072));
+        assert_eq!(got.audio_latency_ms, 80);
+        assert_eq!(got.peer_data_port, Some(6000));
+        assert_eq!(got.peer_control_port, Some(6001));
+        assert_eq!(
+            got.raw_keys,
+            vec![
+                "audioBufferSize",
+                "audioFormat",
+                "audioType",
+                "controlPort",
+                "ct",
+                "dataPort",
+                "latencyMs",
+                "spf",
+                "streamConnectionID",
+                "type",
+            ]
+        );
     }
 }

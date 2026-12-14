@@ -503,4 +503,58 @@ mod tests {
         );
         assert_eq!(disp.get("features").and_then(Plist::as_u64), Some(14));
     }
+
+    #[test]
+    fn info_bplist_omits_stream_102_when_aac_lc_disabled_and_keeps_pcm_100_media() {
+        let cfg = AccessoryInfoConfig {
+            device_id_mac: "02:11:22:33:44:56".into(),
+            bt_mac: "02:11:22:33:44:55".into(),
+            features: 0x0000_0061_4444_0380,
+            status_flags: 0x04,
+            model: "CarPlay".into(),
+            name: "CarPlay".into(),
+            source_version: "320.20".into(),
+            protocol_version: "1.0".into(),
+            pi_uuid: "11111111-2222-4333-8444-555555555555".into(),
+            pk_bytes: [0xAB; 32],
+            night_mode: false,
+            right_hand_drive: false,
+            display_width: 800,
+            display_height: 480,
+            max_fps: 60,
+            primary_input_device: 3,
+            hid_multitouch: true,
+            knob_profile: KnobProfile::Full,
+            oem_icon_label: "Car".into(),
+            oem_icons: Vec::new(),
+            advertise_aac_lc: false,
+            advertise_opus: true,
+        };
+        let dec = build_info_plist(&cfg);
+        let fmts = dec.get("audioFormats").and_then(Plist::as_array).unwrap();
+        let lats = dec.get("audioLatencies").and_then(Plist::as_array).unwrap();
+        assert_eq!(fmts.len(), 8);
+        assert_eq!(lats.len(), 8);
+        assert!(
+            fmts.iter()
+                .all(|f| f.get("type").and_then(Plist::as_u64) != Some(102)),
+            "stream_type=102 must not appear in audioFormats when advertise_aac_lc=false"
+        );
+        assert!(
+            lats.iter()
+                .all(|f| f.get("type").and_then(Plist::as_u64) != Some(102)),
+            "stream_type=102 must not appear in audioLatencies when advertise_aac_lc=false"
+        );
+        let media_100 = fmts
+            .iter()
+            .find(|f| {
+                f.get("type").and_then(Plist::as_u64) == Some(100)
+                    && f.get("audioType").and_then(Plist::as_str) == Some("media")
+            })
+            .expect("must preserve stream_type=100 media L16 PCM fallback");
+        assert_eq!(
+            media_100.get("audioOutputFormats").and_then(Plist::as_u64),
+            Some(FMT_PCM_48000_STEREO | FMT_PCM_44100_STEREO)
+        );
+    }
 }

@@ -308,6 +308,11 @@ impl Iap2Link {
         self.control_session_id
     }
 
+    /// Number of transmitted link packets still awaiting a cumulative ACK from the peer.
+    pub fn unacked_count(&self) -> usize {
+        self.unacked.len()
+    }
+
     /// Returns the initial 6-byte detection sequence to send immediately upon connection.
     pub fn start_detect(&mut self) -> Vec<u8> {
         self.phase = LinkPhase::Detecting;

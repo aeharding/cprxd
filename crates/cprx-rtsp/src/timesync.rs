@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Apple RTCP TimeSync / NTP UDP client & responder (`docs/WIRE_SPEC.md` §12 & Vector 8).
 
-use crate::rtsp_wire::{SessionLiveness, SessionStopSignal, StopReason, normalize_ip};
+use crate::rtsp_wire::{
+    SessionLiveness, SessionStopSignal, StopReason, normalize_ip, set_socket_qos,
+};
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::os::unix::io::FromRawFd;
@@ -176,6 +178,9 @@ fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
+    // Tag RTCP TimeSync UDP packets with WMM AC_VO (DSCP CS6 = 0xC0) so NTP probes are never
+    // starved behind H.264 video bursts on half-duplex 2.4 GHz Wi-Fi.
+    set_socket_qos(fd, 0xC0);
     let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
     addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
     addr.sin6_port = 0;
@@ -447,5 +452,25 @@ mod tests {
         }
         assert!(liveness.snapshot(Instant::now()).keepalive_rx >= 1);
         stop.trigger(StopReason::IpcDisconnect);
+    }
+
+    #[test]
+    fn timesync_udp_socket_sets_ac_vo_qos() {
+        use std::os::unix::io::AsRawFd;
+        let sock = bind_dual_stack_udp().expect("bind dual-stack UDP");
+        let fd = sock.as_raw_fd();
+        let mut tclass: libc::c_int = 0;
+        let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                fd,
+                libc::IPPROTO_IPV6,
+                libc::IPV6_TCLASS,
+                &mut tclass as *mut _ as *mut libc::c_void,
+                &mut len,
+            )
+        };
+        assert_eq!(rc, 0, "getsockopt(IPV6_TCLASS) should succeed");
+        assert_eq!(tclass, 0xC0, "TimeSync UDP socket must use AC_VO (0xC0)");
     }
 }

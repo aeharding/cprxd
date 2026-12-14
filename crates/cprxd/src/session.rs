@@ -9,8 +9,8 @@ use crate::ipc::{
     PhoneTimeSample, ResourceConstraint, SpeechMode, SpeechState, TimeObservationSource,
 };
 use crate::log;
-use crate::oem_icons::{ValidatedOemIcon, load_oem_icon_file, load_oem_icons_from_dir};
-use crate::{AIRPLAY_FEATURES_BASE, cprx_err, cprx_info, cprx_life};
+use crate::oem_icons::{ValidatedOemIcon, load_oem_icon_file, load_oem_icons_from_dir_with_errors};
+use crate::{airplay_features_for_config, cprx_err, cprx_info, cprx_life};
 use cprx_hap::store::PairingStore;
 use cprx_hid::descriptors::{
     DISPLAY_MAIN_UUID, HID_AC_HOME_UUID, HID_KNOB_UUID, HID_MEDIA_UUID, HID_TELEPHONY_UUID,
@@ -65,7 +65,7 @@ impl ContinuityOutbox {
     }
 }
 
-type InfoCacheEntry = ((bool, String, String, String, usize), Vec<u8>);
+type InfoCacheEntry = ((bool, String, String, String, u32), Vec<u8>);
 
 pub const DEFAULT_PAIRING_MODE_TIMEOUT: Duration = Duration::from_secs(180);
 
@@ -475,6 +475,7 @@ pub struct SharedRuntimeState {
     pub nav_gain_db: Mutex<f32>,
     pub oem_label: Mutex<String>,
     pub oem_icons: Mutex<Vec<ValidatedOemIcon>>,
+    pub oem_icons_gen: AtomicU32,
     pub info_cache: Mutex<Option<InfoCacheEntry>>,
     pub location_active: AtomicBool,
     pub location_mask: Mutex<LocationMask>,
@@ -528,6 +529,7 @@ impl SharedRuntimeState {
             nav_gain_db: Mutex::new(0.0),
             oem_label: Mutex::new(oem_label),
             oem_icons: Mutex::new(Vec::new()),
+            oem_icons_gen: AtomicU32::new(0),
             info_cache: Mutex::new(None),
             location_active: AtomicBool::new(false),
             location_mask: Mutex::new(LocationMask::default()),
@@ -705,6 +707,40 @@ impl SharedRuntimeState {
             && let Some(ref ctl) = *g
         {
             ctl.request_disconnect(None, false);
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn disconnect_bt_acl_sync_keep_cache(&self, peer_mac: Option<String>, timeout: Duration) {
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        {
+            if !self.cfg.bt_disable_on_iap2 {
+                return;
+            }
+            let ctl_opt = self.bt_ctl.lock().ok().and_then(|g| g.clone());
+            if let Some(ctl) = ctl_opt {
+                let res = ctl.disconnect_and_wait(peer_mac, false, timeout);
+                if let Some(err) = res.error {
+                    cprx_err!(
+                        "BT_ACL_DISCONNECT: reason=post_wifi_creds peer={:?} confirmed={} elapsed_ms={} err={err}",
+                        res.peer_mac,
+                        res.confirmed,
+                        res.elapsed_ms
+                    );
+                } else {
+                    cprx_life!(
+                        "BT_ACL_DISCONNECT",
+                        "reason=post_wifi_creds peer={:?} confirmed={} elapsed_ms={}",
+                        res.peer_mac,
+                        res.confirmed,
+                        res.elapsed_ms
+                    );
+                }
+            }
+        }
+        #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+        {
+            let _ = (peer_mac, timeout);
         }
     }
 
@@ -982,13 +1018,15 @@ impl SharedRuntimeState {
 
     /// Scheduled right after BT iAP2 `WifiCredentialsSent`:
     /// 1) Immediately pauses BT paging 8 s + boosts mDNS discovery.
-    /// 2) After 280 ms (once iOS `carkitd` finishes absorbing `0x5703`), disconnects BT ACL cleanly
-    ///    (preserving `bt-last.txt`) and requests `wifi_priority=true` (`bt_coex_state=0` /
+    /// 2) After 280 ms (once iOS `carkitd` finishes absorbing `0x5703` and RFCOMM closes),
+    ///    synchronously disconnects BT ACL and waits up to 400 ms for `Device1.Connected=false`
+    ///    while `bt_coex_state=1` is still active so `LMP_DETACH` finishes cleanly over the air.
+    /// 3) Only AFTER BT ACL disconnect completes, requests `wifi_priority=true` (`bt_coex_state=0` /
     ///    `RadioPriority { wifi_priority: true }`) BEFORE Wi-Fi join / DHCP / mDNS / RTSP.
-    /// 3) Guards with an 8 s connect watchdog restoring `wifi_priority=false` if RTSP never opens
+    /// 4) Guards with an 8 s connect watchdog restoring `wifi_priority=false` if RTSP never opens
     ///    (including if `wifi_priority` was already `true` or if thread spawn fails).
     #[allow(dead_code)]
-    pub fn schedule_post_creds_handoff(self: &Arc<Self>) {
+    pub fn schedule_post_creds_handoff(self: &Arc<Self>, peer_mac: Option<String>) {
         // Fresh BT iAP2 WifiCredentialsSent clears any prior DisconnectSession / pairing suppression!
         self.clear_mdns_autoconnect_suppression();
         self.disconnect_cmd_active.store(false, Ordering::SeqCst);
@@ -1022,7 +1060,17 @@ impl SharedRuntimeState {
                 {
                     return;
                 }
-                st.disconnect_bt_acl_keep_cache();
+                // Synchronously finish BT ACL disconnect (`LMP_DETACH`) BEFORE dropping BT coex!
+                st.disconnect_bt_acl_sync_keep_cache(
+                    peer_mac,
+                    cprx_iap2::bluez::POST_WIFI_DISCONNECT_WAIT,
+                );
+                if st.stop.load(Ordering::SeqCst)
+                    || st.bt_coex.current_gen() != my_gen
+                    || st.session_ctl.is_active()
+                {
+                    return;
+                }
                 let (run_wd, transitioned) =
                     st.bt_coex
                         .set_off_for_handoff(my_gen, "post_wifi_creds", &st.stop, || {
@@ -1101,7 +1149,7 @@ impl SharedRuntimeState {
         AccessoryInfoConfig {
             device_id_mac: wifi_mac,
             bt_mac,
-            features: AIRPLAY_FEATURES_BASE,
+            features: airplay_features_for_config(self.cfg.advertise_aac_lc),
             status_flags: 0x04,
             model: "CarPlay".into(),
             name: self.cfg.bt_alias.clone(),
@@ -1122,8 +1170,8 @@ impl SharedRuntimeState {
             },
             oem_icon_label: oem_label,
             oem_icons,
-            // Full 100% GPL-3.0 codec stack: L16 BE PCM + AAC-LC (MPL-2.0) + Opus (BSD-3-Clause)
-            advertise_aac_lc: true,
+            // 100% GPL-3.0 codec stack: L16 BE PCM + Opus (BSD-3-Clause) + opt-in AAC-LC (MPL-2.0)
+            advertise_aac_lc: self.cfg.advertise_aac_lc,
             advertise_opus: true,
         }
     }
@@ -1145,8 +1193,8 @@ impl SharedRuntimeState {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_else(|_| self.cfg.oem_icon_label.clone());
-        let icon_count = self.oem_icons.lock().map(|g| g.len()).unwrap_or(0);
-        let key = (night, wifi_mac, bt_mac, oem_label, icon_count);
+        let oem_gen = self.oem_icons_gen.load(Ordering::Acquire);
+        let key = (night, wifi_mac, bt_mac, oem_label, oem_gen);
 
         if let Ok(g) = self.info_cache.lock()
             && let Some((ref cached_key, ref bytes)) = *g
@@ -1163,16 +1211,31 @@ impl SharedRuntimeState {
     }
 
     fn load_oem_icons_if_empty(&self) {
-        let icons = load_oem_icons_from_dir(&self.cfg.oem_icon_dir);
+        let (icons, errs) = load_oem_icons_from_dir_with_errors(&self.cfg.oem_icon_dir);
+        for (path, err) in errs {
+            cprx_err!("OEM_ICON_ERR: source=dir path={:?} err={err}", path);
+        }
         if !icons.is_empty()
             && let Ok(mut g) = self.oem_icons.lock()
             && g.is_empty()
         {
+            let count = icons.len();
+            let total_bytes: usize = icons.iter().map(|ic| ic.png_bytes.len()).sum();
             *g = icons;
             drop(g);
+            self.oem_icons_gen.fetch_add(1, Ordering::AcqRel);
             if let Ok(mut c) = self.info_cache.lock() {
                 *c = None;
             }
+            let label = self
+                .oem_label
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| self.cfg.oem_icon_label.clone());
+            cprx_life!(
+                "OEM_ICONS_READY",
+                "source=dir label={label:?} count={count} total_bytes={total_bytes}"
+            );
         }
     }
 
@@ -1284,20 +1347,39 @@ impl SharedRuntimeState {
             }
             ContinuityCommand::SetOemIcons { label, icons } => {
                 if let Ok(mut g) = self.oem_label.lock() {
-                    *g = label;
+                    *g = label.clone();
                 }
                 let mut loaded = Vec::new();
                 for desc in icons {
-                    if let Some(p) = desc.path.as_deref()
-                        && let Ok(ic) = load_oem_icon_file(Path::new(p), desc.prerendered)
-                    {
-                        loaded.push(ic);
+                    match desc.path.as_deref() {
+                        Some(p) => match load_oem_icon_file(Path::new(p), desc.prerendered) {
+                            Ok(ic) => loaded.push(ic),
+                            Err(err) => {
+                                cprx_err!("OEM_ICON_ERR: source=ipc path={p:?} err={err}");
+                            }
+                        },
+                        None => {
+                            cprx_err!(
+                                "OEM_ICON_ERR: source=ipc path=None err=\"missing icon path\""
+                            );
+                        }
                     }
                 }
-                if !loaded.is_empty()
-                    && let Ok(mut g) = self.oem_icons.lock()
-                {
-                    *g = loaded;
+                if !loaded.is_empty() {
+                    let count = loaded.len();
+                    let total_bytes: usize = loaded.iter().map(|ic| ic.png_bytes.len()).sum();
+                    if let Ok(mut g) = self.oem_icons.lock() {
+                        *g = loaded;
+                    }
+                    self.oem_icons_gen.fetch_add(1, Ordering::AcqRel);
+                    cprx_life!(
+                        "OEM_ICONS_READY",
+                        "source=ipc label={label:?} count={count} total_bytes={total_bytes}"
+                    );
+                } else {
+                    cprx_err!(
+                        "OEM_ICON_ERR: source=ipc label={label:?} err=\"no valid OEM icons loaded\""
+                    );
                 }
                 if let Ok(mut c) = self.info_cache.lock() {
                     *c = None;
@@ -1628,6 +1710,20 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn info_bplist_bytes(&self) -> Vec<u8> {
+        let icon_count = self.state.oem_icons.lock().map(|g| g.len()).unwrap_or(0);
+        if icon_count == 0 {
+            let label = self
+                .state
+                .oem_label
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| self.state.cfg.oem_icon_label.clone());
+            cprx_life!(
+                "OEM_ICONS_EMPTY",
+                "dir={:?} label={label:?} detail=\"sending /info without oemIcons\"",
+                self.state.cfg.oem_icon_dir
+            );
+        }
         self.state.cached_info_bplist_bytes()
     }
 
@@ -1859,6 +1955,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         };
         let state_kf = Arc::clone(&self.state);
         let state_idr = Arc::clone(&self.state);
+        let state_cad = Arc::clone(&self.state);
         let state_act = Arc::clone(&self.state);
         let (port, handle) = spawn_screen_receiver(
             scfg,
@@ -1875,8 +1972,16 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                     state_idr.session_ctl.start_wifi_iap2();
                 }
             },
-            |cadence| {
-                cprx_life!("SCREEN_CADENCE", "{cadence}");
+            move |cadence| {
+                let (kplv_rx, ts_rx) = state_cad
+                    .session_ctl
+                    .liveness_snapshot()
+                    .map(|s| (s.keepalive_rx, s.timesync_rx))
+                    .unwrap_or((0, 0));
+                cprx_life!(
+                    "SCREEN_CADENCE",
+                    "{cadence} kplv_rx={kplv_rx} ts_rx={ts_rx}"
+                );
             },
             move || {
                 state_kf.request_keyframe();
@@ -1928,20 +2033,28 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             mic_tx_sndbuf: self.state.cfg.mic_tx_sndbuf,
         };
         let (port, handle) = spawn_rtp_audio_stream(rtp_cfg, mixer, |msg| {
-            if msg.starts_with("CARPLAY_AUDIO_") || msg.starts_with("CARPLAY_MIC_") {
+            if msg.starts_with("AUDIO_RX_ERR:") {
+                cprx_err!("{msg}");
+            } else if msg.starts_with("CARPLAY_AUDIO_") || msg.starts_with("CARPLAY_MIC_") {
                 cprx_life!("AUDIO_DATA", "{msg}");
             } else {
                 cprx_err!("AUDIO_STREAM: {msg}");
             }
         })?;
+        let all_keys = setup.raw_keys.join(",");
         cprx_life!(
             "CARPLAY_OPEN_AUDIO",
-            "stream_type={} audio_type={} duplex={} format=0x{:x} spf={} lane={:?} data_port={}",
+            "stream_type={} audio_type={} duplex={} format=0x{:x} spf={} latency_ms={} ct={:?} peer_data_port={:?} peer_ctrl_port={:?} audio_buf_sz={:?} lane={:?} data_port={} all_keys={all_keys}",
             setup.stream_type,
             setup.audio_type,
             setup.input,
             setup.audio_format,
             setup.spf,
+            setup.audio_latency_ms,
+            setup.ct,
+            setup.peer_data_port,
+            setup.peer_control_port,
+            setup.audio_buffer_size,
             handle.lane,
             port
         );
@@ -2039,19 +2152,33 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_disable_bluetooth(&self, device_id: &str) {
-        cprx_life!("DISABLE_BLUETOOTH", "device_id={device_id}");
-        if self.state.cfg.bt_disable_on_iap2 {
-            #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-            if let Ok(g) = self.state.bt_ctl.lock()
-                && let Some(ref ctl) = *g
-            {
-                let mac = if device_id.is_empty() {
-                    None
-                } else {
-                    Some(device_id.to_string())
-                };
-                ctl.request_disconnect(mac, false);
-            }
+        let disconnect_acl = self.state.cfg.bt_disable_on_iap2;
+        let action = if disconnect_acl {
+            "disconnect_acl_and_suppress_paging"
+        } else {
+            "suppress_paging_only"
+        };
+        let safe_id: String = device_id
+            .chars()
+            .take(64)
+            .map(|c| if c.is_ascii_graphic() { c } else { '.' })
+            .collect();
+        cprx_life!(
+            "DISABLE_BLUETOOTH",
+            "device_id={safe_id} action={action} manage_disc={}",
+            self.state.cfg.bt_manage_discoverable
+        );
+        self.state.pause_bt_paging(Duration::from_secs(10));
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Ok(g) = self.state.bt_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            let mac = if device_id.is_empty() {
+                None
+            } else {
+                Some(device_id.to_string())
+            };
+            ctl.disable_bluetooth_for_session(mac, disconnect_acl);
         }
         self.state
             .continuity_out
@@ -3211,6 +3338,180 @@ mod tests {
         tx.close();
         assert!(!tx.send_hid_report(HID_KNOB_UUID, &[0, 0, 0, 1]));
         assert!(!tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0, 0, 0, 0], true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn oem_icons_monotonic_gen_invalidates_info_cache_and_logs_empty_ready_err() {
+        use crate::ipc::OemIconDescriptor;
+        use crate::oem_icons::png_crc32;
+
+        fn make_valid_png_with_idat(px: u32, payload_byte: u8) -> Vec<u8> {
+            let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+            let mut ihdr = Vec::new();
+            ihdr.extend_from_slice(b"IHDR");
+            ihdr.extend_from_slice(&px.to_be_bytes());
+            ihdr.extend_from_slice(&px.to_be_bytes());
+            ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+            out.extend_from_slice(&13u32.to_be_bytes());
+            out.extend_from_slice(&ihdr);
+            out.extend_from_slice(&png_crc32(&ihdr).to_be_bytes());
+
+            let idat = [b'I', b'D', b'A', b'T', 0x78, 0x9c, payload_byte, 0x00, 0x01];
+            out.extend_from_slice(&((idat.len() - 4) as u32).to_be_bytes());
+            out.extend_from_slice(&idat);
+            out.extend_from_slice(&png_crc32(&idat).to_be_bytes());
+
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(b"IEND");
+            out.extend_from_slice(&png_crc32(b"IEND").to_be_bytes());
+            out
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "cprxd-oem-gen-test-{}-{}",
+            std::process::id(),
+            log::mono_us()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = EnvConfig::from_env();
+        cfg.homekit_path = dir.join("homekit.bin");
+        cfg.bt_cache_path = dir.join("bt-last.txt");
+        cfg.oem_icon_dir = dir.join("empty-assets");
+        assert!(!cfg.advertise_aac_lc, "AAC-LC 102 must default off");
+        assert_eq!(
+            airplay_features_for_config(false) & crate::AIRPLAY_FEATURE_AUDIO_AAC_LC,
+            0
+        );
+        assert_ne!(
+            airplay_features_for_config(true) & crate::AIRPLAY_FEATURE_AUDIO_AAC_LC,
+            0
+        );
+
+        let store = Arc::new(Mutex::new(
+            PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
+        ));
+        let st = SharedRuntimeState::new(
+            cfg,
+            Arc::new(AtomicBool::new(false)),
+            "02:11:22:33:44:58".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x58],
+            "02:11:22:33:44:58".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x58],
+            store,
+            ActiveSessionControl::new(),
+        );
+        let rtsp_cb = DaemonRtspCallbacks {
+            state: Arc::clone(&st),
+        };
+
+        // 1) GET /info with 0 icons must log OEM_ICONS_EMPTY loudly and omit stream_type=102
+        let empty_info = rtsp_cb.info_bplist_bytes();
+        let dec_empty = bplist::decode(&empty_info).expect("decode empty-icon /info");
+        assert!(dec_empty.get("oemIcons").is_none());
+        let fmts = dec_empty
+            .get("audioFormats")
+            .and_then(cprx_rtsp::bplist::Plist::as_array)
+            .unwrap();
+        assert_eq!(fmts.len(), 8);
+
+        // 2) SetOemIcons with 1 valid icon + 1 missing icon logs both OEM_ICON_ERR & OEM_ICONS_READY
+        let icon_a = dir.join("icon-a-120.png");
+        let icon_b = dir.join("icon-b-120.png");
+        let bytes_a = make_valid_png_with_idat(120, 0x63);
+        let bytes_b = make_valid_png_with_idat(120, 0x77);
+        std::fs::write(&icon_a, &bytes_a).unwrap();
+        std::fs::write(&icon_b, &bytes_b).unwrap();
+
+        st.handle_continuity_command(ContinuityCommand::SetOemIcons {
+            label: "Vehicle".into(),
+            icons: vec![
+                OemIconDescriptor {
+                    width_px: 120,
+                    height_px: 120,
+                    prerendered: true,
+                    path: Some(icon_a.to_string_lossy().into_owned()),
+                    byte_len: bytes_a.len(),
+                },
+                OemIconDescriptor {
+                    width_px: 180,
+                    height_px: 180,
+                    prerendered: true,
+                    path: Some(
+                        dir.join("does-not-exist.png")
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    byte_len: 0,
+                },
+            ],
+        });
+        assert_eq!(st.oem_icons_gen.load(Ordering::Acquire), 1);
+        let info_a = rtsp_cb.info_bplist_bytes();
+        assert!(
+            info_a
+                .windows(bytes_a.len())
+                .any(|w| w == bytes_a.as_slice())
+        );
+
+        // 3) Replacing 1 icon with a DIFFERENT 1 icon (same count=1, same label="Vehicle") MUST
+        //    bump oem_icons_gen and invalidate info_cache!
+        st.handle_continuity_command(ContinuityCommand::SetOemIcons {
+            label: "Vehicle".into(),
+            icons: vec![OemIconDescriptor {
+                width_px: 120,
+                height_px: 120,
+                prerendered: true,
+                path: Some(icon_b.to_string_lossy().into_owned()),
+                byte_len: bytes_b.len(),
+            }],
+        });
+        assert_eq!(st.oem_icons_gen.load(Ordering::Acquire), 2);
+        let info_b = rtsp_cb.info_bplist_bytes();
+        assert_ne!(info_a, info_b);
+        assert!(
+            info_b
+                .windows(bytes_b.len())
+                .any(|w| w == bytes_b.as_slice())
+        );
+
+        // 4) on_disable_bluetooth emits explicit action log & ContinuityEvent::DisableBluetooth
+        rtsp_cb.on_disable_bluetooth("aa:bb:cc:dd:ee:ff");
+        let evs = st.continuity_out.drain_all();
+        assert!(evs.iter().any(|e| matches!(
+            e,
+            ContinuityEvent::DisableBluetooth { device_id } if device_id == "aa:bb:cc:dd:ee:ff"
+        )));
+
+        let diag = log::snapshot_diag(0);
+        assert!(
+            diag.lines.iter().any(|l| l.contains("OEM_ICONS_EMPTY:")),
+            "expected OEM_ICONS_EMPTY in flight recorder: {:?}",
+            diag.lines
+        );
+        assert!(
+            diag.lines
+                .iter()
+                .any(|l| l.contains("OEM_ICON_ERR: source=ipc")),
+            "expected OEM_ICON_ERR in flight recorder: {:?}",
+            diag.lines
+        );
+        assert!(
+            diag.lines
+                .iter()
+                .any(|l| l.contains("OEM_ICONS_READY: source=ipc label=\"Vehicle\" count=1")),
+            "expected OEM_ICONS_READY in flight recorder: {:?}",
+            diag.lines
+        );
+        assert!(
+            diag.lines
+                .iter()
+                .any(|l| l.contains("DISABLE_BLUETOOTH: device_id=aa:bb:cc:dd:ee:ff action=")),
+            "expected explicit DISABLE_BLUETOOTH action log: {:?}",
+            diag.lines
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

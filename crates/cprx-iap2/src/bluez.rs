@@ -3,6 +3,55 @@
 //! (`docs/WIRE_SPEC.md` §5.1).
 
 use crate::bt_cache::parse_mac;
+use std::time::{Duration, Instant};
+
+/// Maximum synchronous wait for BlueZ `Device1.Connected=false` after `WifiCredentialsSent`
+/// so `LMP_DETACH` completes over the air while `bt_coex_state=1` is still enabled.
+pub const POST_WIFI_DISCONNECT_WAIT: Duration = Duration::from_millis(400);
+pub const BT_DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
+
+/// Returns `true` if a BlueZ `Device1.Disconnect()` D-Bus error indicates the peer ACL is
+/// already disconnected or absent.
+pub fn is_already_disconnected_dbus_err(msg: &str) -> bool {
+    msg.contains("NotConnected") || msg.contains("DoesNotExist") || msg.contains("UnknownObject")
+}
+
+/// Synchronously polls `is_connected` up to `timeout` (in `poll_interval` steps) until the
+/// peer reports disconnected. Returns `(confirmed_disconnected, elapsed)`.
+pub fn wait_for_bt_disconnect<F>(
+    timeout: Duration,
+    poll_interval: Duration,
+    mut is_connected: F,
+) -> (bool, Duration)
+where
+    F: FnMut() -> bool,
+{
+    let start = Instant::now();
+    if !is_connected() {
+        return (true, start.elapsed());
+    }
+    let step = poll_interval.max(Duration::from_millis(1));
+    while start.elapsed() < timeout {
+        let rem = timeout.saturating_sub(start.elapsed());
+        if rem.is_zero() {
+            break;
+        }
+        std::thread::sleep(step.min(rem));
+        if !is_connected() {
+            return (true, start.elapsed());
+        }
+    }
+    (!is_connected(), start.elapsed())
+}
+
+/// Outcome of a synchronous BlueZ `Device1.Disconnect()` + `Connected=false` wait.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtAclDisconnectResult {
+    pub peer_mac: Option<String>,
+    pub confirmed: bool,
+    pub elapsed_ms: u64,
+    pub error: Option<String>,
+}
 
 /// Builds the ordered, deduplicated Bluetooth peer paging candidate list while strictly rejecting
 /// malformed MACs and our own local `hci0` adapter MAC (e.g., when a supervisor exports `CPRX_BT_MAC`
@@ -313,12 +362,29 @@ pub mod dbus_impl {
 
     #[derive(Debug, Clone)]
     pub enum BtStatusEvent {
-        HciReady { adapter_mac: String },
+        HciReady {
+            adapter_mac: String,
+        },
         ProfilesReady,
-        AdapterPairingWindow { active: bool },
-        PageSent { peer_mac: String },
-        AclConnected { peer_mac: String },
-        Iap2Event { peer_mac: String, event: Iap2Event },
+        AdapterPairingWindow {
+            active: bool,
+        },
+        PageSent {
+            peer_mac: String,
+        },
+        AclConnected {
+            peer_mac: String,
+        },
+        AclDisconnected {
+            peer_mac: String,
+            confirmed: bool,
+            elapsed_ms: u64,
+            error: Option<String>,
+        },
+        Iap2Event {
+            peer_mac: String,
+            event: Iap2Event,
+        },
         Error(String),
     }
 
@@ -354,6 +420,7 @@ pub mod dbus_impl {
         last_connected_mac: Arc<Mutex<Option<String>>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
         disconnect_req: DisconnectReqSlot,
+        disable_bt_for_session: Arc<AtomicBool>,
         immediate_page: Arc<AtomicBool>,
         next_page_at: Arc<Mutex<Instant>>,
     }
@@ -467,6 +534,53 @@ pub mod dbus_impl {
             }
         }
 
+        /// Handles CarPlay `disableBluetooth` while a wireless session is active:
+        /// drops outbound BT paging & inbound profile re-triggers, requests non-discoverable /
+        /// non-pairable when `manage_discoverable` is enabled, and disconnects the peer BT ACL
+        /// (preserving `bt-last.txt`).
+        pub fn disable_bluetooth_for_session(&self, mac: Option<String>, disconnect_acl: bool) {
+            self.wifi_carplay_active.store(true, Ordering::SeqCst);
+            self.immediate_page.store(false, Ordering::SeqCst);
+            self.disable_bt_for_session.store(true, Ordering::SeqCst);
+            self.pause_paging_for(Duration::from_secs(10));
+            if disconnect_acl {
+                self.request_disconnect(mac, false);
+            }
+        }
+
+        /// Synchronously disconnects the target peer BT ACL via BlueZ `Device1.Disconnect()` and
+        /// waits up to `timeout` for `Device1.Connected == false` so `LMP_DETACH` completes over
+        /// the air BEFORE `bt_coex_state=0` cuts BT airtime. Runs on the caller's thread using a
+        /// dedicated D-Bus connection so the main `cprx-bluez` dispatch loop never blocks.
+        pub fn disconnect_and_wait(
+            &self,
+            mac: Option<String>,
+            clear_cache: bool,
+            timeout: Duration,
+        ) -> super::BtAclDisconnectResult {
+            if clear_cache {
+                clear_bt_last(&self.bt_cache_path);
+                if let Ok(mut g) = self.last_connected_mac.lock() {
+                    *g = None;
+                }
+                self.immediate_page.store(false, Ordering::SeqCst);
+                self.pause_paging_for(Duration::from_secs(2));
+            }
+            let target_mac = mac
+                .filter(|m| parse_mac(m).is_some())
+                .or_else(|| self.last_connected_mac.lock().ok().and_then(|g| g.clone()))
+                .or_else(|| read_bt_last(&self.bt_cache_path));
+            let Some(peer_mac) = target_mac else {
+                return super::BtAclDisconnectResult {
+                    peer_mac: None,
+                    confirmed: true,
+                    elapsed_ms: 0,
+                    error: None,
+                };
+            };
+            disconnect_peer_sync(&self.hci, &peer_mac, timeout)
+        }
+
         /// Disconnects the target BT peer and arms explicit user-disconnect suppression:
         /// - If `preserve_pairing_bound` is `true` and a bounded `SetPairingMode(true)` window
         ///   is already active, updates the suppressed peer within that bounded window.
@@ -521,6 +635,62 @@ pub mod dbus_impl {
         )
     }
 
+    fn disconnect_peer_sync(
+        hci: &str,
+        peer_mac: &str,
+        timeout: Duration,
+    ) -> super::BtAclDisconnectResult {
+        let start = Instant::now();
+        let dev_path = mac_to_device_path(hci, peer_mac);
+        let conn = match Connection::new_system() {
+            Ok(c) => c,
+            Err(e) => {
+                return super::BtAclDisconnectResult {
+                    peer_mac: Some(peer_mac.to_string()),
+                    confirmed: false,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    error: Some(format!("dbus connect failed: {e}")),
+                };
+            }
+        };
+        let dbus_timeout = timeout
+            .max(Duration::from_millis(250))
+            .min(Duration::from_secs(2));
+        let dev_proxy = conn.with_proxy("org.bluez", &dev_path, dbus_timeout);
+        if let Err(e) = dev_proxy.method_call::<(), _, _, _>("org.bluez.Device1", "Disconnect", ())
+        {
+            let msg = e.to_string();
+            if super::is_already_disconnected_dbus_err(&msg) {
+                return super::BtAclDisconnectResult {
+                    peer_mac: Some(peer_mac.to_string()),
+                    confirmed: true,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                    error: None,
+                };
+            }
+            return super::BtAclDisconnectResult {
+                peer_mac: Some(peer_mac.to_string()),
+                confirmed: false,
+                elapsed_ms: start.elapsed().as_millis() as u64,
+                error: Some(msg),
+            };
+        }
+        let rem = timeout.saturating_sub(start.elapsed());
+        let (confirmed, _) =
+            super::wait_for_bt_disconnect(rem, super::BT_DISCONNECT_POLL_INTERVAL, || {
+                match dev_proxy.get::<bool>("org.bluez.Device1", "Connected") {
+                    Ok(conn_state) => conn_state,
+                    Err(e) => !super::is_already_disconnected_dbus_err(&e.to_string()),
+                }
+            });
+        super::BtAclDisconnectResult {
+            peer_mac: Some(peer_mac.to_string()),
+            confirmed,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+            error: None,
+        }
+    }
+
     /// Starts the BlueZ D-Bus thread (profile + EIR + SSP agent + active reconnect pager).
     pub fn spawn_bluez_manager<F>(
         cfg: BluezConfig,
@@ -537,6 +707,7 @@ pub mod dbus_impl {
         let last_connected_mac: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let disconnect_hold = Arc::new(Mutex::new(super::DisconnectHoldState::default()));
         let disconnect_req: DisconnectReqSlot = Arc::new(Mutex::new(None));
+        let disable_bt_for_session = Arc::new(AtomicBool::new(false));
         let immediate_page = Arc::new(AtomicBool::new(false));
         let next_page_at = Arc::new(Mutex::new(Instant::now()));
 
@@ -549,6 +720,7 @@ pub mod dbus_impl {
             last_connected_mac: Arc::clone(&last_connected_mac),
             disconnect_hold: Arc::clone(&disconnect_hold),
             disconnect_req: Arc::clone(&disconnect_req),
+            disable_bt_for_session: Arc::clone(&disable_bt_for_session),
             immediate_page: Arc::clone(&immediate_page),
             next_page_at: Arc::clone(&next_page_at),
         };
@@ -567,6 +739,7 @@ pub mod dbus_impl {
                     last_connected_mac,
                     disconnect_hold,
                     disconnect_req,
+                    disable_bt_for_session,
                     immediate_page,
                     next_page_at,
                     on_status,
@@ -588,6 +761,7 @@ pub mod dbus_impl {
         last_connected_mac: Arc<Mutex<Option<String>>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
         disconnect_req: DisconnectReqSlot,
+        disable_bt_for_session: Arc<AtomicBool>,
         immediate_page: Arc<AtomicBool>,
         next_page_at: Arc<Mutex<Instant>>,
         on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
@@ -1076,15 +1250,19 @@ pub mod dbus_impl {
             }
 
             let wifi_now = wifi_carplay_active.load(Ordering::Relaxed);
-            if wifi_now != prev_wifi_active {
+            let disable_bt_edge = disable_bt_for_session.swap(false, Ordering::SeqCst);
+            if wifi_now != prev_wifi_active || disable_bt_edge {
+                let wifi_changed = wifi_now != prev_wifi_active;
                 prev_wifi_active = wifi_now;
                 if cfg.manage_discoverable {
                     let adapter_proxy =
                         conn.with_proxy("org.bluez", &adapter_path, Duration::from_secs(1));
-                    // Disable BT discoverability while Wi-Fi CarPlay is live to preserve 2.4 GHz airtime
+                    // Drop BT inquiry/page scan while Wi-Fi CarPlay is live (and explicitly on
+                    // iOS `disableBluetooth`) to preserve 2.4 GHz airtime; restore on session end.
                     let _ = adapter_proxy.set("org.bluez.Adapter1", "Discoverable", !wifi_now);
+                    let _ = adapter_proxy.set("org.bluez.Adapter1", "Pairable", !wifi_now);
                 }
-                if !wifi_now {
+                if wifi_changed && !wifi_now {
                     backoff_idx = 0;
                     primary_attempts = 0;
                     rr_index = 1;
@@ -1110,16 +1288,19 @@ pub mod dbus_impl {
                     rr_index = 1;
                 }
                 if let Some(mac) = target_mac {
-                    let dev_path = mac_to_device_path(&cfg.hci, &mac);
+                    let hci = cfg.hci.clone();
+                    let on_status_disc = Arc::clone(&on_status);
                     let _ = thread::Builder::new()
                         .name("cprx-bt-disc".into())
                         .spawn(move || {
-                            if let Ok(c) = Connection::new_system() {
-                                let dev_proxy =
-                                    c.with_proxy("org.bluez", &dev_path, Duration::from_secs(2));
-                                let _: Result<(), _> =
-                                    dev_proxy.method_call("org.bluez.Device1", "Disconnect", ());
-                            }
+                            let res =
+                                disconnect_peer_sync(&hci, &mac, super::POST_WIFI_DISCONNECT_WAIT);
+                            on_status_disc(BtStatusEvent::AclDisconnected {
+                                peer_mac: mac,
+                                confirmed: res.confirmed,
+                                elapsed_ms: res.elapsed_ms,
+                                error: res.error,
+                            });
                         });
                 }
             }
@@ -1437,5 +1618,44 @@ mod tests {
         assert!(!hold.on_device_connected("AA:BB:CC:DD:EE:03", after_25s, false));
         assert!(hold.on_device_connected("AA:BB:CC:DD:EE:03", after_25s, true));
         assert!(!hold.is_paging_suppressed(after_25s));
+    }
+
+    #[test]
+    fn wait_for_bt_disconnect_handles_immediate_delayed_and_timeout_paths() {
+        assert!(is_already_disconnected_dbus_err(
+            "org.bluez.Error.NotConnected: Device is not connected"
+        ));
+        assert!(is_already_disconnected_dbus_err(
+            "org.freedesktop.DBus.Error.UnknownObject"
+        ));
+        assert!(!is_already_disconnected_dbus_err(
+            "org.freedesktop.DBus.Error.NoReply"
+        ));
+
+        // 1) Already disconnected -> returns true immediately without sleeping
+        let (ok, elapsed) = wait_for_bt_disconnect(
+            Duration::from_millis(200),
+            Duration::from_millis(10),
+            || false,
+        );
+        assert!(ok);
+        assert!(elapsed < Duration::from_millis(50));
+
+        // 2) Transitions Connected: true -> false on 3rd poll
+        let mut polls = 0u32;
+        let (ok2, _) =
+            wait_for_bt_disconnect(Duration::from_millis(200), Duration::from_millis(5), || {
+                polls += 1;
+                polls < 3
+            });
+        assert!(ok2);
+        assert_eq!(polls, 3);
+
+        // 3) Remains connected past timeout -> returns false bounded cleanly by timeout
+        let (ok3, elapsed3) =
+            wait_for_bt_disconnect(Duration::from_millis(25), Duration::from_millis(5), || true);
+        assert!(!ok3);
+        assert!(elapsed3 >= Duration::from_millis(20));
+        assert!(elapsed3 < Duration::from_millis(200));
     }
 }

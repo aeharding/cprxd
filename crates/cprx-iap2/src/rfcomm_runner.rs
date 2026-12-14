@@ -11,6 +11,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const RFCOMM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+/// Grace after `WifiCredentialsSent` once the peer has ACKed `0x5703` so iOS `carkitd`
+/// finishes absorbing credentials before RFCOMM closes and BT ACL disconnects.
+pub const POST_WIFI_CREDS_ACKED_CLOSE_DELAY: Duration = Duration::from_millis(220);
+/// Hard upper bound to close RFCOMM after `WifiCredentialsSent` even if the final link ACK is lost.
+pub const POST_WIFI_CREDS_MAX_CLOSE_DELAY: Duration = Duration::from_millis(450);
+
+/// Returns `true` when the bootstrap RFCOMM channel should close cleanly after `WifiCredentialsSent`.
+pub fn should_close_after_wifi_creds(elapsed: Duration, unacked_count: usize) -> bool {
+    (unacked_count == 0 && elapsed >= POST_WIFI_CREDS_ACKED_CLOSE_DELAY)
+        || elapsed >= POST_WIFI_CREDS_MAX_CLOSE_DELAY
+}
 
 fn write_all_fd(fd: RawFd, mut data: &[u8], stop: &AtomicBool) -> io::Result<()> {
     let deadline = Instant::now() + RFCOMM_WRITE_TIMEOUT;
@@ -109,7 +120,9 @@ where
     let mut wifi_sent_at: Option<Instant> = None;
 
     while !stop.load(Ordering::Relaxed) && link.phase() != LinkPhase::Closed {
-        let poll_ms = if link.phase() == LinkPhase::Detecting {
+        let poll_ms = if wifi_sent_at.is_some() {
+            20
+        } else if link.phase() == LinkPhase::Detecting {
             50
         } else {
             200
@@ -194,13 +207,38 @@ where
             write_all_fd(fd, &resend, &stop).map_err(|e| format!("RFCOMM resend: {e}"))?;
         }
 
-        // Stay alive briefly after Wi-Fi credentials are sent so iOS receives final ACK cleanly
+        // Close RFCOMM promptly once iOS ACKs `0x5703` (220 ms acked / 450 ms hard cap) so the
+        // subsequent synchronous BT ACL `Device1.Disconnect()` finishes `LMP_DETACH` cleanly while
+        // `bt_coex_state=1` is still enabled.
         if let Some(t) = wifi_sent_at
-            && t.elapsed() >= Duration::from_secs(15)
+            && should_close_after_wifi_creds(t.elapsed(), link.unacked_count())
         {
             break;
         }
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn post_wifi_creds_rfcomm_close_waits_for_ack_and_bounds_timeout() {
+        // Before 220 ms: stay open even if ACKed so iOS absorbs 0x5703 cleanly.
+        assert!(!should_close_after_wifi_creds(
+            Duration::from_millis(100),
+            0
+        ));
+        // At 220 ms with ACK received: close promptly before synchronous BT ACL disconnect.
+        assert!(should_close_after_wifi_creds(Duration::from_millis(220), 0));
+        // At 250 ms with unacked frame still in flight: wait until cap.
+        assert!(!should_close_after_wifi_creds(
+            Duration::from_millis(250),
+            1
+        ));
+        // At 450 ms cap: always close even if peer dropped ACK.
+        assert!(should_close_after_wifi_creds(Duration::from_millis(450), 1));
+    }
 }
