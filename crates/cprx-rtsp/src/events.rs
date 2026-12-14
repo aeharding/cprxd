@@ -81,7 +81,7 @@ impl ReverseEventSender {
     }
 
     pub fn send_command(&self, cmd_type: &str, params: Plist, priority: EventPriority) {
-        self.send_command_inner(cmd_type, params, priority, None);
+        let _ = self.send_command_inner(cmd_type, params, priority, None);
     }
 
     fn send_command_inner(
@@ -90,12 +90,12 @@ impl ReverseEventSender {
         params: Plist,
         priority: EventPriority,
         touch_tip_mask: Option<u8>,
-    ) {
+    ) -> bool {
         let Ok(mut st) = self.inner.0.lock() else {
-            return;
+            return false;
         };
         if st.closed {
-            return;
+            return false;
         }
         let item = OutboundCommand {
             cmd_type: cmd_type.to_string(),
@@ -112,7 +112,7 @@ impl ReverseEventSender {
                     // Coalesce stale mid-drag touch frame in-place without dropping press/release edges
                     *back = item;
                     self.inner.1.notify_one();
-                    return;
+                    return true;
                 }
                 if st.hid.len() >= 64 {
                     st.hid.pop_front();
@@ -133,9 +133,11 @@ impl ReverseEventSender {
             }
         }
         self.inner.1.notify_one();
+        true
     }
 
-    pub fn send_hid_report(&self, uuid: &str, report: &[u8]) {
+    /// Queues a `hidSendReport` onto the open reverse event channel. Returns `false` if closed.
+    pub fn send_hid_report(&self, uuid: &str, report: &[u8]) -> bool {
         self.send_command_inner(
             "hidSendReport",
             Plist::dict(vec![
@@ -144,12 +146,13 @@ impl ReverseEventSender {
             ]),
             EventPriority::Hid,
             None,
-        );
+        )
     }
 
     /// Sends a touch HID report (5B single-touch or 24B 4-slot multi-touch), optionally coalescing
     /// back-to-back moves that preserve the exact same tip-switch contact bitmask.
-    pub fn send_touch_hid_report(&self, uuid: &str, report: &[u8], coalesce: bool) {
+    /// Returns `false` if the reverse event channel is closed.
+    pub fn send_touch_hid_report(&self, uuid: &str, report: &[u8], coalesce: bool) -> bool {
         let tip_mask = if coalesce {
             touch_tip_bitmask(report)
         } else {
@@ -163,7 +166,7 @@ impl ReverseEventSender {
             ]),
             EventPriority::Hid,
             tip_mask,
-        );
+        )
     }
 
     pub fn send_force_keyframe(&self, display_uuid: &str) {

@@ -114,12 +114,18 @@ pub fn parse_hid_datagram(raw: &str) -> Option<HidDatagram> {
 
 /// Sink trait delivering resampled touch/knob reports to the AirPlay session.
 pub trait HidOutputSink: Send + 'static {
-    fn send_touch_report(&self, report: &[u8]);
-    fn send_knob_report(&self, report: &[u8; 4]);
+    /// Queues a touch HID report onto an active session channel.
+    /// Returns `true` iff queued onto an open session channel (`false` if dropped).
+    fn send_touch_report(&self, report: &[u8]) -> bool;
+    /// Queues a 4-byte rotary knob HID report onto an active session channel.
+    /// Returns `true` iff queued onto an open session channel (`false` if dropped).
+    fn send_knob_report(&self, report: &[u8; 4]) -> bool;
     /// Returns monotonic count of acknowledged outbound HID commands (for knob stop-and-wait drain).
     fn hid_ack_counter(&self) -> u32;
     /// Returns true if the session was reset since last check (resets resampler & knob state).
     fn take_session_reset(&self) -> bool;
+    /// Called when an incoming HID datagram fails UTF-8 or grammar/bounds validation.
+    fn on_parse_error(&self, _raw: &[u8]) {}
 }
 
 fn mono_us() -> u64 {
@@ -228,16 +234,21 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
                 if cur_ack != last_ack {
                     last_ack = cur_ack;
                     let g = knob.session_gen();
-                    if let Some(rep) = knob.on_ack(g) {
-                        sink.send_knob_report(&rep);
+                    if let Some(rep) = knob.on_ack(g)
+                        && !sink.send_knob_report(&rep)
+                    {
+                        knob.on_send_failed();
                     }
                 }
 
                 let now = mono_us();
+                // Tighten poll timeout to 2 ms while a stop-and-wait knob report is in flight so
+                // rapid rotary spins drain with <2 ms latency instead of up to 20 ms!
+                let base_timeout_us: u64 = if knob.is_inflight() { 2_000 } else { 20_000 };
                 let timeout_us: u64 = if let Some(t) = next_tick {
-                    t.saturating_sub(now).min(20_000)
+                    t.saturating_sub(now).min(base_timeout_us)
                 } else {
-                    20_000
+                    base_timeout_us
                 };
 
                 let mut pfd = libc::pollfd {
@@ -262,29 +273,32 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
                 // Drain all queued Unix SOCK_DGRAM HID datagrams immediately (< 50 us edge latency)
                 while let Ok(n) = sock.recv(&mut buf) {
                     let rx_us = mono_us();
-                    if let Ok(s) = std::str::from_utf8(&buf[..n])
-                        && let Some(msg) = parse_hid_datagram_bounds(
-                            s,
-                            rs_cfg.display_width,
-                            rs_cfg.display_height,
-                        )
-                    {
-                        match msg {
-                            HidDatagram::Touch(contacts) => {
-                                if let Some(rep) = resampler.feed(&contacts, rx_us) {
-                                    sink.send_touch_report(&rep);
-                                }
-                                if resampler.any_streaming(rx_us) {
-                                    if next_tick.is_none() {
-                                        next_tick = Some(pll.next_tick_us(rx_us, 2_000, phase_us));
-                                    }
-                                } else {
-                                    next_tick = None;
-                                }
+                    let Some(msg) = std::str::from_utf8(&buf[..n]).ok().and_then(|s| {
+                        parse_hid_datagram_bounds(s, rs_cfg.display_width, rs_cfg.display_height)
+                    }) else {
+                        sink.on_parse_error(&buf[..n]);
+                        continue;
+                    };
+                    match msg {
+                        HidDatagram::Touch(contacts) => {
+                            if let Some(rep) = resampler.feed(&contacts, rx_us) {
+                                let _ = sink.send_touch_report(&rep);
                             }
-                            HidDatagram::Knob { buttons, wheel } => {
-                                if let Some(rep) = knob.feed(buttons, wheel) {
-                                    sink.send_knob_report(&rep);
+                            if resampler.any_streaming(rx_us) {
+                                if next_tick.is_none() {
+                                    next_tick = Some(pll.next_tick_us(rx_us, 2_000, phase_us));
+                                }
+                            } else {
+                                next_tick = None;
+                            }
+                        }
+                        HidDatagram::Knob { buttons, wheel } => {
+                            if let Some(rep) = knob.feed(buttons, wheel) {
+                                // Snapshot ACK counter before queueing so a prior touch ACK cannot
+                                // prematurely complete this newly dispatched knob report.
+                                last_ack = sink.hid_ack_counter();
+                                if !sink.send_knob_report(&rep) {
+                                    knob.on_send_failed();
                                 }
                             }
                         }
@@ -297,7 +311,7 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
                     && tick_now >= t
                 {
                     if let Some(rep) = resampler.tick(tick_now) {
-                        sink.send_touch_report(&rep);
+                        let _ = sink.send_touch_report(&rep);
                     }
                     if resampler.any_streaming(tick_now) {
                         next_tick = Some(pll.next_tick_us(tick_now, 2_000, phase_us));
@@ -422,6 +436,220 @@ mod tests {
         drop(s1);
         let _s2 = bind_unix_dgram_safe(&sock_path).unwrap();
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct MockHidState {
+        accept_sends: AtomicBool,
+        acks: std::sync::atomic::AtomicU32,
+        reset: AtomicBool,
+        knob_attempts: std::sync::Mutex<Vec<([u8; 4], bool)>>,
+        parse_errors: std::sync::Mutex<Vec<Vec<u8>>>,
+    }
+
+    struct MockHidSink {
+        state: Arc<MockHidState>,
+    }
+
+    impl MockHidSink {
+        fn new(accept: bool) -> (Self, Arc<MockHidState>) {
+            let state = Arc::new(MockHidState {
+                accept_sends: AtomicBool::new(accept),
+                acks: std::sync::atomic::AtomicU32::new(0),
+                reset: AtomicBool::new(false),
+                knob_attempts: std::sync::Mutex::new(Vec::new()),
+                parse_errors: std::sync::Mutex::new(Vec::new()),
+            });
+            (
+                Self {
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl HidOutputSink for MockHidSink {
+        fn send_touch_report(&self, _report: &[u8]) -> bool {
+            self.state.accept_sends.load(Ordering::Acquire)
+        }
+
+        fn send_knob_report(&self, report: &[u8; 4]) -> bool {
+            let ok = self.state.accept_sends.load(Ordering::Acquire);
+            self.state.knob_attempts.lock().unwrap().push((*report, ok));
+            ok
+        }
+
+        fn hid_ack_counter(&self) -> u32 {
+            self.state.acks.load(Ordering::Acquire)
+        }
+
+        fn take_session_reset(&self) -> bool {
+            self.state.reset.swap(false, Ordering::AcqRel)
+        }
+
+        fn on_parse_error(&self, raw: &[u8]) {
+            self.state.parse_errors.lock().unwrap().push(raw.to_vec());
+        }
+    }
+
+    fn wait_for_len<T>(m: &std::sync::Mutex<Vec<T>>, target: usize) {
+        for _ in 0..200 {
+            if m.lock().unwrap().len() >= target {
+                return;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
+    fn failed_knob_send_never_wedges_coalescer_and_next_report_dispatches_immediately() {
+        let dir = std::env::temp_dir().join(format!(
+            "cprx-hid-unwedge-{}-{}",
+            std::process::id(),
+            mono_us()
+        ));
+        let sock_path = dir.join("hid.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sink, st) = MockHidSink::new(false);
+
+        spawn_hid_bridge(
+            &sock_path,
+            TouchResamplerConfig::default(),
+            0,
+            Arc::new(VideoFramePll::new()),
+            sink,
+            Arc::clone(&stop),
+        )
+        .unwrap();
+
+        let client = UnixDatagram::unbound().unwrap();
+
+        // 1) Send a K report while no session is active (`send_knob_report` returns `false`).
+        client.send_to(b"K 0 0 0 0 0 1", &sock_path).unwrap();
+        wait_for_len(&st.knob_attempts, 1);
+        assert_eq!(
+            *st.knob_attempts.lock().unwrap(),
+            vec![([0, 0, 0, 1], false)]
+        );
+
+        // 2) Session comes alive WITHOUT any reset or ACK increment -> next K report MUST
+        //    dispatch immediately (proving KnobCoalescer was NOT wedged in inflight=true!).
+        st.accept_sends.store(true, Ordering::Release);
+        client.send_to(b"K 0 0 0 0 0 2", &sock_path).unwrap();
+        wait_for_len(&st.knob_attempts, 2);
+        assert_eq!(
+            *st.knob_attempts.lock().unwrap(),
+            vec![([0, 0, 0, 1], false), ([0, 0, 0, 2], true)]
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        thread::sleep(std::time::Duration::from_millis(30));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rapid_knob_spin_and_select_drains_cleanly_via_hid_ack_counter() {
+        let dir = std::env::temp_dir().join(format!(
+            "cprx-hid-spin-{}-{}",
+            std::process::id(),
+            mono_us()
+        ));
+        let sock_path = dir.join("hid.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sink, st) = MockHidSink::new(true);
+
+        spawn_hid_bridge(
+            &sock_path,
+            TouchResamplerConfig::default(),
+            0,
+            Arc::new(VideoFramePll::new()),
+            sink,
+            Arc::clone(&stop),
+        )
+        .unwrap();
+
+        let client = UnixDatagram::unbound().unwrap();
+
+        // First detent dispatches immediately; subsequent 3 detents + Select coalesce while inflight.
+        client.send_to(b"K 0 0 0 0 0 1", &sock_path).unwrap();
+        wait_for_len(&st.knob_attempts, 1);
+        client.send_to(b"K 0 0 0 0 0 1", &sock_path).unwrap();
+        client.send_to(b"K 0 0 0 0 0 1", &sock_path).unwrap();
+        client.send_to(b"K 0 0 0 0 0 1", &sock_path).unwrap();
+        client.send_to(b"K 1 0 0 0 0 0", &sock_path).unwrap();
+        // Give the bridge thread a brief slice to ingest all 4 queued datagrams before ACK #1.
+        thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(st.knob_attempts.lock().unwrap().len(), 1);
+
+        // ACK #1 -> MUST flush coalesced +3 wheel with neutral buttons BEFORE Select!
+        st.acks.fetch_add(1, Ordering::AcqRel);
+        wait_for_len(&st.knob_attempts, 2);
+
+        // ACK #2 -> THEN emit Select press with wheel=0!
+        st.acks.fetch_add(1, Ordering::AcqRel);
+        wait_for_len(&st.knob_attempts, 3);
+
+        // ACK #3 -> idle (no spurious extra reports)
+        st.acks.fetch_add(1, Ordering::AcqRel);
+        thread::sleep(std::time::Duration::from_millis(15));
+
+        assert_eq!(
+            *st.knob_attempts.lock().unwrap(),
+            vec![
+                ([0, 0, 0, 1], true),
+                ([0, 0, 0, 3], true),
+                ([1, 0, 0, 0], true),
+            ]
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        thread::sleep(std::time::Duration::from_millis(30));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn malformed_hid_datagrams_invoke_parse_error_hook() {
+        let dir =
+            std::env::temp_dir().join(format!("cprx-hid-bad-{}-{}", std::process::id(), mono_us()));
+        let sock_path = dir.join("hid.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let (sink, st) = MockHidSink::new(true);
+
+        spawn_hid_bridge(
+            &sock_path,
+            TouchResamplerConfig::default(),
+            0,
+            Arc::new(VideoFramePll::new()),
+            sink,
+            Arc::clone(&stop),
+        )
+        .unwrap();
+
+        let client = UnixDatagram::unbound().unwrap();
+        let bad_payloads: &[&[u8]] =
+            &[b"M keyframe", b"T 1 999 240", &[0xff, 0xfe, 0x00], b"K 1 0"];
+        for payload in bad_payloads {
+            client.send_to(payload, &sock_path).unwrap();
+        }
+        wait_for_len(&st.parse_errors, bad_payloads.len());
+
+        // Subsequent valid K report still dispatches cleanly.
+        client.send_to(b"K 0 0 0 0 0 -1", &sock_path).unwrap();
+        wait_for_len(&st.knob_attempts, 1);
+
+        let recorded = st.parse_errors.lock().unwrap().clone();
+        assert_eq!(recorded.len(), bad_payloads.len());
+        for (got, want) in recorded.iter().zip(bad_payloads.iter()) {
+            assert_eq!(got.as_slice(), *want);
+        }
+        assert_eq!(
+            *st.knob_attempts.lock().unwrap(),
+            vec![([0, 0, 0, (-1i8) as u8], true)]
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        thread::sleep(std::time::Duration::from_millis(30));
         let _ = fs::remove_dir_all(&dir);
     }
 }

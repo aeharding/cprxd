@@ -56,6 +56,21 @@ impl KnobCoalescer {
         self.sess_gen
     }
 
+    /// Returns `true` while a knob HID report is awaiting its stop-and-wait ACK.
+    pub fn is_inflight(&self) -> bool {
+        self.inflight
+    }
+
+    /// Clears in-flight, button, and queued follow-up state when an outbound knob report could not
+    /// be queued (e.g. no active session or channel closed during teardown) so the coalescer never
+    /// wedges waiting for an ACK that will never arrive and never leaks stale button edges.
+    pub fn on_send_failed(&mut self) {
+        self.inflight = false;
+        self.active_buttons = KnobButtons::default();
+        self.pending_wheel = 0;
+        self.pending_buttons = None;
+    }
+
     pub fn reset(&mut self) {
         self.sess_gen = self.sess_gen.wrapping_add(1).max(1);
         self.inflight = false;
@@ -157,5 +172,27 @@ mod tests {
         // Stale ack from old session generation is ignored
         kc.reset();
         assert_eq!(kc.on_ack(g), None);
+    }
+
+    #[test]
+    fn on_send_failed_clears_inflight_and_prevents_wedge() {
+        let mut kc = KnobCoalescer::new();
+        let neutral = KnobButtons::default();
+        let select_down = KnobButtons {
+            select: true,
+            ..Default::default()
+        };
+
+        assert!(!kc.is_inflight());
+        assert_eq!(kc.feed(select_down, 1), Some([0, 0, 0, 1]));
+        assert!(kc.is_inflight());
+
+        // Simulate dropped send (e.g. before session live): must immediately unwedge!
+        kc.on_send_failed();
+        assert!(!kc.is_inflight());
+
+        // Next report dispatches immediately without waiting for any ACK!
+        assert_eq!(kc.feed(neutral, 2), Some([0, 0, 0, 2]));
+        assert!(kc.is_inflight());
     }
 }

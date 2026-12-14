@@ -453,6 +453,16 @@ impl PhoneTimeTracker {
     }
 }
 
+const HID_WARN_LOG_INTERVAL: Duration = Duration::from_secs(5);
+
+#[derive(Default)]
+struct HidLogLimits {
+    last_parse_err: Option<Instant>,
+    suppressed_parse_errs: u32,
+    last_drop_no_session: Option<Instant>,
+    suppressed_drops: u32,
+}
+
 pub struct SharedRuntimeState {
     pub cfg: EnvConfig,
     #[allow(dead_code)]
@@ -470,6 +480,9 @@ pub struct SharedRuntimeState {
     pub location_mask: Mutex<LocationMask>,
     pub pll: Arc<VideoFramePll>,
     pub hid_session_reset: AtomicBool,
+    hid_first_touch: AtomicBool,
+    hid_first_knob: AtomicBool,
+    hid_log_limits: Mutex<HidLogLimits>,
     pub screen_handle: Mutex<Option<ScreenStreamHandle>>,
     pub audio_mixer: Mutex<Option<AudioMixerHandle>>,
     pub audio_streams: Mutex<Vec<RtpAudioStreamHandle>>,
@@ -520,6 +533,9 @@ impl SharedRuntimeState {
             location_mask: Mutex::new(LocationMask::default()),
             pll: Arc::new(VideoFramePll::new()),
             hid_session_reset: AtomicBool::new(false),
+            hid_first_touch: AtomicBool::new(false),
+            hid_first_knob: AtomicBool::new(false),
+            hid_log_limits: Mutex::new(HidLogLimits::default()),
             screen_handle: Mutex::new(None),
             audio_mixer: Mutex::new(None),
             audio_streams: Mutex::new(Vec::new()),
@@ -539,6 +555,60 @@ impl SharedRuntimeState {
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             bt_ctl: Mutex::new(None),
         })
+    }
+
+    pub fn reset_hid_session_flags(&self) {
+        self.hid_first_touch.store(false, Ordering::Release);
+        self.hid_first_knob.store(false, Ordering::Release);
+    }
+
+    pub fn log_hid_drop_no_session(&self, kind: &str) {
+        let suppressed = {
+            let Ok(mut g) = self.hid_log_limits.lock() else {
+                return;
+            };
+            if g.last_drop_no_session
+                .is_some_and(|t| t.elapsed() < HID_WARN_LOG_INTERVAL)
+            {
+                g.suppressed_drops = g.suppressed_drops.saturating_add(1);
+                return;
+            }
+            g.last_drop_no_session = Some(Instant::now());
+            std::mem::take(&mut g.suppressed_drops)
+        };
+        cprx_life!("HID_DROP_NO_SESSION", "kind={kind} suppressed={suppressed}");
+    }
+
+    pub fn log_hid_parse_error(&self, raw: &[u8]) {
+        let suppressed = {
+            let Ok(mut g) = self.hid_log_limits.lock() else {
+                return;
+            };
+            if g.last_parse_err
+                .is_some_and(|t| t.elapsed() < HID_WARN_LOG_INTERVAL)
+            {
+                g.suppressed_parse_errs = g.suppressed_parse_errs.saturating_add(1);
+                return;
+            }
+            g.last_parse_err = Some(Instant::now());
+            std::mem::take(&mut g.suppressed_parse_errs)
+        };
+        let preview: String = raw
+            .iter()
+            .take(48)
+            .map(|&b| {
+                if b.is_ascii_graphic() || b == b' ' {
+                    b as char
+                } else {
+                    '.'
+                }
+            })
+            .collect();
+        cprx_life!(
+            "HID_PARSE_ERR",
+            "len={} preview={preview:?} suppressed={suppressed}",
+            raw.len()
+        );
     }
 
     #[allow(dead_code)]
@@ -1650,6 +1720,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_rtsp_setup_start(&self, device_name: Option<&str>) {
         log::emit_boot_stage("rtsp_setup", device_name);
+        self.state.reset_hid_session_flags();
         self.state.pause_bt_paging(Duration::from_secs(10));
         cprx_life!("RTSP_SETUP", "device={device_name:?}");
     }
@@ -1742,6 +1813,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         }
         self.state.location_active.store(false, Ordering::SeqCst);
         self.state.pll.reset();
+        self.state.reset_hid_session_flags();
         self.state.hid_session_reset.store(true, Ordering::Release);
         if let Ok(mut g) = self.state.audio_streams.lock() {
             for h in g.drain(..) {
@@ -2170,16 +2242,41 @@ pub struct HidBridgeSink {
 }
 
 impl HidOutputSink for HidBridgeSink {
-    fn send_touch_report(&self, report: &[u8]) {
-        if let Some(tx) = self.state.session_ctl.event_sender() {
-            tx.send_touch_hid_report(HID_TOUCH_UUID, report, self.state.cfg.touch_coalesce);
+    fn send_touch_report(&self, report: &[u8]) -> bool {
+        let sent = self.state.session_ctl.event_sender().is_some_and(|tx| {
+            tx.send_touch_hid_report(HID_TOUCH_UUID, report, self.state.cfg.touch_coalesce)
+        });
+        if sent {
+            if !self.state.hid_first_touch.swap(true, Ordering::AcqRel) {
+                cprx_life!("HID_FIRST_TOUCH", "len={}", report.len());
+            }
+        } else {
+            self.state.log_hid_drop_no_session("touch");
         }
+        sent
     }
 
-    fn send_knob_report(&self, report: &[u8; 4]) {
-        if let Some(tx) = self.state.session_ctl.event_sender() {
-            tx.send_hid_report(HID_KNOB_UUID, report);
+    fn send_knob_report(&self, report: &[u8; 4]) -> bool {
+        let sent = self
+            .state
+            .session_ctl
+            .event_sender()
+            .is_some_and(|tx| tx.send_hid_report(HID_KNOB_UUID, report));
+        if sent {
+            if !self.state.hid_first_knob.swap(true, Ordering::AcqRel) {
+                cprx_life!(
+                    "HID_FIRST_KNOB",
+                    "btn=0x{:02x} dx={} dy={} wheel={}",
+                    report[0],
+                    report[1] as i8,
+                    report[2] as i8,
+                    report[3] as i8
+                );
+            }
+        } else {
+            self.state.log_hid_drop_no_session("knob");
         }
+        sent
     }
 
     fn hid_ack_counter(&self) -> u32 {
@@ -2192,6 +2289,10 @@ impl HidOutputSink for HidBridgeSink {
 
     fn take_session_reset(&self) -> bool {
         self.state.hid_session_reset.swap(false, Ordering::AcqRel)
+    }
+
+    fn on_parse_error(&self, raw: &[u8]) {
+        self.state.log_hid_parse_error(raw);
     }
 }
 
@@ -3043,6 +3144,74 @@ mod tests {
         );
 
         stop.store(true, Ordering::SeqCst);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hid_bridge_sink_returns_false_when_idle_and_logs_drops_and_parse_errors_rate_limited() {
+        let dir = std::env::temp_dir().join(format!(
+            "cprxd-hid-obs-test-{}-{}",
+            std::process::id(),
+            log::mono_us()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let mut cfg = EnvConfig::from_env();
+        cfg.homekit_path = dir.join("homekit.bin");
+        cfg.bt_cache_path = dir.join("bt-last.txt");
+        let store = Arc::new(Mutex::new(
+            PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let st = SharedRuntimeState::new(
+            cfg,
+            stop,
+            "02:11:22:33:44:57".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x57],
+            "02:11:22:33:44:57".into(),
+            [2, 0x11, 0x22, 0x33, 0x44, 0x57],
+            store,
+            ActiveSessionControl::new(),
+        );
+        let sink = HidBridgeSink {
+            state: Arc::clone(&st),
+        };
+
+        // No active session -> both touch & knob MUST return false (never wedging KnobCoalescer).
+        assert!(!sink.send_knob_report(&[0, 0, 0, 1]));
+        assert!(!sink.send_touch_report(&[1, 0, 0, 0, 0]));
+        assert!(!sink.send_knob_report(&[0, 0, 0, 2]));
+        sink.on_parse_error(b"M keyframe\x00bad");
+        sink.on_parse_error(b"T 1 999 240");
+
+        let diag = log::snapshot_diag(0);
+        assert!(
+            diag.lines
+                .iter()
+                .any(|l| l.contains("HID_DROP_NO_SESSION: kind=knob suppressed=0")),
+            "expected HID_DROP_NO_SESSION marker in flight recorder: {:?}",
+            diag.lines
+        );
+        assert!(
+            diag.lines.iter().any(
+                |l| l.contains("HID_PARSE_ERR: len=14 preview=\"M keyframe.bad\" suppressed=0")
+            ),
+            "expected sanitized HID_PARSE_ERR marker in flight recorder: {:?}",
+            diag.lines
+        );
+        // Verify rate limiter suppressed back-to-back repeats instead of spamming.
+        let limits = st.hid_log_limits.lock().unwrap();
+        assert_eq!(limits.suppressed_drops, 2);
+        assert_eq!(limits.suppressed_parse_errs, 1);
+        drop(limits);
+
+        // Verify ReverseEventSender::send_hid_report returns true while open and false after close.
+        let tx = ReverseEventSender::new();
+        assert!(tx.send_hid_report(HID_KNOB_UUID, &[0, 0, 0, 1]));
+        assert!(tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0, 0, 0, 0], true));
+        tx.close();
+        assert!(!tx.send_hid_report(HID_KNOB_UUID, &[0, 0, 0, 1]));
+        assert!(!tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0, 0, 0, 0], true));
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
