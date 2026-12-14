@@ -139,6 +139,7 @@ Multi-byte integers are **big-endian**.
    - Use single-message `I2C_RDWR` (`ioctl(fd, 0x0707, &rdwr)` with `nmsgs = 1`):
      - **Write register:** `flags = 0`, payload = `[reg, data...]`. Retry on `ENXIO`/`EREMOTEIO`/`EIO` NACK (`1 ms`, up to `150` attempts) and use stepped backoff (`2 -> 5 -> 10 ms`, bounded to `600 ms`) on `EAGAIN`/`EBUSY`/`ETIMEDOUT` bus-busy / arbitration errors.
      - **Read register:** First write `[reg]` (`flags = 0`), wait `500 µs` turnaround, then issue a separate read (`flags = I2C_M_RD = 0x0001`). Re-select `[reg]` before retrying `I2C_M_RD` on any `EAGAIN`/`EBUSY`/`ETIMEDOUT` error or after `4` consecutive read NACKs so the coprocessor register pointer never goes stale after bus recovery or auto-sleep.
+     - **2-byte block info reads (`ver=0x03` silicon quirk):** Read `0x00` as **2 bytes** (`[DEVICE_VERSION, FIRMWARE_VERSION]`) and `0x02` as **2 bytes** (`[AUTH_PROTO_MAJOR, AUTH_PROTO_MINOR]`) instead of standalone 1-byte reads of `0x01`/`0x03` — on `ver=0x03` CP 2.0C silicon on i.MX6 `i2c-imx`, a standalone 1-byte `I2C_M_RD` of `0x01` deterministically drives `SDA` LOW and wedges the bus in `-EAGAIN` until hardware reset.
      - **Boot-probe & lazy recovery:** Retry full `open_cached` init up to `3` times with fresh `GPIO1_IO16` wake pulses on failure (zero extra delay when attempt #1 succeeds), and never permanently poison the lazy MFi provider on a transient startup error — allow bounded single-flight lazy re-initialization on later session calls.
 2. **Certificate read & boot-once caching:**
    - Read `0x30` (`CERT_DATA_LEN`, 2 B BE). Reject if `< 64` or `> 1280`.
@@ -148,7 +149,7 @@ Multi-byte integers are **big-endian**.
    1. Write `0x20` (`CHALLENGE_LEN`) = `(challenge.len() as u16).to_be_bytes()`.
    2. Write `0x21` (`CHALLENGE_DATA`) = `challenge`.
    3. Write `0x10` (`AUTH_CTRL_STATUS`) = `[0x01]`.
-   4. Sleep `20 ms` (typical CP 2.0C RSA-1024 sign time is 15–35 ms), then poll `0x10` (with retry-on-NACK; the chip NACKs I2C while computing the signature).
+   4. Sleep `15 ms`, then poll `0x10` for `>= 1,000 ms` total budget (`10 × 5 ms` fast polls for fast CP 2.0C/3.0 revisions, then `10 ms` steady polls up to `120` polls / `1,155 ms`, covering `ver=0x03` CP 2.0C's ~`220 ms` RSA-1024 latency and tolerating transient I2C NACKs while computing).
    5. Check status byte: if `(status & 0x80) != 0`, read `0x05` (`ERROR_CODE`) and return error.
    6. Read `0x11` (`CHALLENGE_RESP_LEN`, 2 B BE); validate `1 <= sig_len <= 256`.
    7. Read `0x12` (`CHALLENGE_RESP_DATA`, `sig_len` bytes).

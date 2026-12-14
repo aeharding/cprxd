@@ -371,16 +371,22 @@ impl MfiProvider for LazyMfiProvider {
     }
 }
 
+/// Reads MFi 2.0C metadata registers (`0x00..=0x04` and `0x30`).
+///
+/// Silicon quirk (`ver=0x03` Apple MFi 2.0C on i.MX6 `i2c-imx`): issuing a standalone 1-byte
+/// `I2C_M_RD` on `REG_FIRMWARE_VERSION` (`0x01`) deterministically drives `SDA` LOW and wedges
+/// the I2C bus in `-EAGAIN` until the next `GPIO1_IO16` hardware reset. Reading `(0x00, 2 B)`
+/// (`[device_version, firmware_version]`) and `(0x02, 2 B)` (`[proto_major, proto_minor]`)
+/// avoids standalone `0x01`/`0x03` 1-byte reads completely and succeeds on attempt #1.
 fn probe_chip_info<B: MfiBus>(bus: &mut B) -> Result<MfiChipInfo, MfiError> {
-    let mut b = [0u8; 1];
-    bus.read_reg(REG_DEVICE_VERSION, &mut b)?;
-    let device_version = b[0];
-    bus.read_reg(REG_FIRMWARE_VERSION, &mut b)?;
-    let firmware_version = b[0];
-    bus.read_reg(REG_AUTH_PROTO_MAJOR, &mut b)?;
-    let proto_major = b[0];
-    bus.read_reg(REG_AUTH_PROTO_MINOR, &mut b)?;
-    let proto_minor = b[0];
+    let mut ver = [0u8; 2];
+    bus.read_reg(REG_DEVICE_VERSION, &mut ver)?;
+    let device_version = ver[0];
+    let firmware_version = ver[1];
+    let mut proto = [0u8; 2];
+    bus.read_reg(REG_AUTH_PROTO_MAJOR, &mut proto)?;
+    let proto_major = proto[0];
+    let proto_minor = proto[1];
     let mut dev_id = [0u8; 4];
     bus.read_reg(REG_DEVICE_ID, &mut dev_id)?;
     let device_id = u32::from_be_bytes(dev_id);
@@ -415,19 +421,49 @@ fn read_certificate_pages<B: MfiBus>(bus: &mut B, cert_len: u16) -> Result<Vec<u
     Ok(cert)
 }
 
+const SIGN_INITIAL_WAIT: Duration = Duration::from_millis(15);
+const SIGN_FAST_POLLS: usize = 10;
+const SIGN_FAST_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const SIGN_STEADY_POLL_INTERVAL: Duration = Duration::from_millis(10);
+/// 15 ms initial + 10 × 5 ms fast + 109 × 10 ms steady = 1,155 ms poll budget (>= 1,000 ms),
+/// covering both fast CP 2.0C/3.0 revisions (15-35 ms) and `ver=0x03` CP 2.0C (~220 ms).
+const SIGN_MAX_POLLS: usize = 120;
+const SIGN_MAX_CONSECUTIVE_IO_ERRORS: usize = 3;
+
 fn sign_challenge_on_bus<B: MfiBus>(bus: &mut B, challenge: &[u8]) -> Result<Vec<u8>, MfiError> {
     let clen = (challenge.len() as u16).to_be_bytes();
     bus.write_reg(REG_CHALLENGE_LEN, &clen)?;
     bus.write_reg(REG_CHALLENGE_DATA, challenge)?;
     bus.write_reg(REG_AUTH_CTRL_STATUS, &[0x01])?;
 
-    // CP 2.0C typically computes RSA-1024 PKCS#1 v1.5 in 15-35 ms.
-    bus.sign_wait(Duration::from_millis(15));
+    // Fast CP 2.0C/3.0 revisions finish in 15-35 ms; `ver=0x03` CP 2.0C completes around ~220 ms.
+    bus.sign_wait(SIGN_INITIAL_WAIT);
 
     let mut last_status = 0u8;
-    for _ in 0..100 {
+    let mut consecutive_io_errs: usize = 0;
+    for poll_idx in 0..SIGN_MAX_POLLS {
         let mut status = [0u8; 1];
-        bus.read_reg(REG_AUTH_CTRL_STATUS, &mut status)?;
+        match bus.read_reg(REG_AUTH_CTRL_STATUS, &mut status) {
+            Ok(()) => {
+                consecutive_io_errs = 0;
+            }
+            Err(MfiError::Io(msg)) => {
+                consecutive_io_errs += 1;
+                if consecutive_io_errs >= SIGN_MAX_CONSECUTIVE_IO_ERRORS {
+                    return Err(MfiError::Io(msg));
+                }
+                if poll_idx + 1 < SIGN_MAX_POLLS {
+                    let wait = if poll_idx < SIGN_FAST_POLLS {
+                        SIGN_FAST_POLL_INTERVAL
+                    } else {
+                        SIGN_STEADY_POLL_INTERVAL
+                    };
+                    bus.sign_wait(wait);
+                }
+                continue;
+            }
+            Err(other) => return Err(other),
+        }
         last_status = status[0];
         if (last_status & 0x80) != 0 {
             let mut err = [0u8; 1];
@@ -449,7 +485,14 @@ fn sign_challenge_on_bus<B: MfiBus>(bus: &mut B, challenge: &[u8]) -> Result<Vec
             bus.read_reg(REG_CHALLENGE_RESP_DATA, &mut sig)?;
             return Ok(sig);
         }
-        bus.sign_wait(Duration::from_millis(2));
+        if poll_idx + 1 < SIGN_MAX_POLLS {
+            let wait = if poll_idx < SIGN_FAST_POLLS {
+                SIGN_FAST_POLL_INTERVAL
+            } else {
+                SIGN_STEADY_POLL_INTERVAL
+            };
+            bus.sign_wait(wait);
+        }
     }
 
     Err(MfiError::SignTimeout { last_status })
@@ -847,12 +890,16 @@ mod tests {
     use super::*;
 
     struct FakeMfiBus {
+        device_version: u8,
         cert: Vec<u8>,
         challenge: Vec<u8>,
         sig: Vec<u8>,
         status_polls_before_ready: usize,
+        status_io_errors_before_ok: usize,
         inject_error: Option<u8>,
         cert_page_reads: usize,
+        read_log: Vec<(u8, usize)>,
+        sign_waits: Mutex<Vec<Duration>>,
     }
 
     impl FakeMfiBus {
@@ -860,12 +907,16 @@ mod tests {
             let cert: Vec<u8> = (0..cert_len).map(|i| (i * 31 + 7) as u8).collect();
             let sig: Vec<u8> = (0..128).map(|i| (0xA0u8).wrapping_add(i as u8)).collect();
             Self {
+                device_version: 0x05,
                 cert,
                 challenge: Vec::new(),
                 sig,
                 status_polls_before_ready: 1,
+                status_io_errors_before_ok: 0,
                 inject_error: None,
                 cert_page_reads: 0,
+                read_log: Vec::new(),
+                sign_waits: Mutex::new(Vec::new()),
             }
         }
     }
@@ -882,15 +933,34 @@ mod tests {
         }
 
         fn read_reg(&mut self, reg: u8, buf: &mut [u8]) -> Result<(), MfiError> {
+            self.read_log.push((reg, buf.len()));
             match reg {
-                REG_DEVICE_VERSION => buf[0] = 0x05,
-                REG_FIRMWARE_VERSION => buf[0] = 0x01,
-                REG_AUTH_PROTO_MAJOR => buf[0] = 0x02,
-                REG_AUTH_PROTO_MINOR => buf[0] = 0x00,
+                REG_DEVICE_VERSION => {
+                    assert_eq!(buf.len(), 2, "must read 0x00 as 2-byte block");
+                    buf.copy_from_slice(&[self.device_version, 0x01]);
+                }
+                REG_FIRMWARE_VERSION => {
+                    return Err(MfiError::Io(
+                        "standalone read of reg 0x01 wedges ver=0x03 SDA".into(),
+                    ));
+                }
+                REG_AUTH_PROTO_MAJOR => {
+                    assert_eq!(buf.len(), 2, "must read 0x02 as 2-byte block");
+                    buf.copy_from_slice(&[0x02, 0x00]);
+                }
+                REG_AUTH_PROTO_MINOR => {
+                    return Err(MfiError::Io(
+                        "standalone read of reg 0x03 must not be issued".into(),
+                    ));
+                }
                 REG_DEVICE_ID => buf.copy_from_slice(&0x0000_0200u32.to_be_bytes()),
                 REG_CERT_DATA_LEN => buf.copy_from_slice(&(self.cert.len() as u16).to_be_bytes()),
                 REG_ERROR_CODE => buf[0] = self.inject_error.unwrap_or(0),
                 REG_AUTH_CTRL_STATUS => {
+                    if self.status_io_errors_before_ok > 0 {
+                        self.status_io_errors_before_ok -= 1;
+                        return Err(MfiError::Io("transient busy NACK on 0x10".into()));
+                    }
                     if self.inject_error.is_some() {
                         buf[0] = 0x80;
                     } else if self.status_polls_before_ready > 0 {
@@ -915,7 +985,9 @@ mod tests {
             Ok(())
         }
 
-        fn sign_wait(&self, _dur: Duration) {}
+        fn sign_wait(&self, dur: Duration) {
+            self.sign_waits.lock().unwrap().push(dur);
+        }
     }
 
     #[test]
@@ -1065,10 +1137,29 @@ mod tests {
                 return Err(io::Error::other("I2C NACK"));
             }
             match reg {
-                REG_DEVICE_VERSION => buf[0] = 0x05,
-                REG_FIRMWARE_VERSION => buf[0] = 0x01,
-                REG_AUTH_PROTO_MAJOR => buf[0] = 0x02,
-                REG_AUTH_PROTO_MINOR => buf[0] = 0x00,
+                REG_DEVICE_VERSION => {
+                    if buf.len() == 2 {
+                        buf.copy_from_slice(&[0x03, 0x01]);
+                    } else {
+                        buf[0] = 0x03;
+                    }
+                }
+                REG_FIRMWARE_VERSION => {
+                    // Models the real ver=0x03 CP 2.0C silicon quirk: standalone 1-byte read of
+                    // 0x01 wedges SDA LOW until a GPIO reset!
+                    self.always_eagain = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::WouldBlock,
+                        "Resource temporarily unavailable (reg 0x01 SDA wedge)",
+                    ));
+                }
+                REG_AUTH_PROTO_MAJOR => {
+                    if buf.len() == 2 {
+                        buf.copy_from_slice(&[0x02, 0x00]);
+                    } else {
+                        buf[0] = 0x02;
+                    }
+                }
                 REG_DEVICE_ID => buf.copy_from_slice(&0x0000_0200u32.to_be_bytes()),
                 REG_CERT_DATA_LEN => buf.copy_from_slice(&(self.cert.len() as u16).to_be_bytes()),
                 r if (REG_CERT_DATA_PAGE0..=0x3A).contains(&r) => {
@@ -1089,25 +1180,105 @@ mod tests {
     }
 
     #[test]
+    fn probe_chip_info_uses_2byte_block_reads_and_never_reads_reg_0x01_directly() {
+        let mut bus = FakeMfiBus::new(908);
+        bus.device_version = 0x03;
+        let expected_cert = bus.cert.clone();
+
+        let mfi = CachedMfi::init(bus).expect("2-byte block probe must succeed on ver=0x03");
+        let info = mfi.chip_info();
+        assert_eq!(info.device_version, 0x03);
+        assert_eq!(info.firmware_version, 0x01);
+        assert_eq!(info.proto_major, 0x02);
+        assert_eq!(info.proto_minor, 0x00);
+        assert_eq!(info.device_id, 0x0000_0200);
+        assert_eq!(info.cert_len, 908);
+        assert_eq!(mfi.certificate_der(), expected_cert.as_slice());
+
+        let inner = mfi.bus.lock().unwrap();
+        assert_eq!(
+            &inner.read_log[..4],
+            &[
+                (REG_DEVICE_VERSION, 2),
+                (REG_AUTH_PROTO_MAJOR, 2),
+                (REG_DEVICE_ID, 4),
+                (REG_CERT_DATA_LEN, 2),
+            ]
+        );
+        assert!(
+            !inner
+                .read_log
+                .iter()
+                .any(|&(r, _)| r == REG_FIRMWARE_VERSION || r == REG_AUTH_PROTO_MINOR),
+            "probe_chip_info must NEVER issue direct reads of 0x01 or 0x03: {:?}",
+            inner.read_log
+        );
+    }
+
+    #[test]
+    fn sign_challenge_poll_budget_exceeds_one_second_and_tolerates_slow_rsa() {
+        // Real ver=0x03 CP 2.0C takes ~221 ms for RSA-1024; simulate 30 busy polls (~265 ms)
+        // plus 1 transient I/O NACK error before status=0x10 ready.
+        let mut slow_bus = FakeMfiBus::new(908);
+        slow_bus.device_version = 0x03;
+        slow_bus.status_polls_before_ready = 30;
+        slow_bus.status_io_errors_before_ok = 1;
+        let expected_sig = slow_bus.sig.clone();
+
+        let mfi = CachedMfi::init(slow_bus).unwrap();
+        let sig = mfi
+            .sign_challenge(&[0x5A; 20])
+            .expect("slow ~265 ms ver=0x03 RSA sign must succeed cleanly");
+        assert_eq!(sig, expected_sig);
+
+        // Verify total poll wait budget comfortably exceeds 1,000 ms before SignTimeout.
+        let mut timeout_bus = FakeMfiBus::new(256);
+        timeout_bus.status_polls_before_ready = usize::MAX;
+        let mfi_to = CachedMfi::init(timeout_bus).unwrap();
+        assert!(matches!(
+            mfi_to.sign_challenge(&[0x5B; 20]),
+            Err(MfiError::SignTimeout { last_status: 0x00 })
+        ));
+        let total_wait: Duration = mfi_to
+            .bus
+            .lock()
+            .unwrap()
+            .sign_waits
+            .lock()
+            .unwrap()
+            .iter()
+            .copied()
+            .sum();
+        assert!(
+            total_wait >= Duration::from_millis(1_000),
+            "sign poll budget must cover >= 1,000 ms, got {total_wait:?}"
+        );
+    }
+
+    #[test]
     fn read_reg_reselects_and_recovers_after_transient_eagain_with_wider_backoff() {
-        // Reproduces live silicon failure: reg 0x00 succeeds, select reg 0x01 succeeds,
-        // then I2C_M_RD hits EAGAIN 8 times and requires re-select before reading succeeds.
+        // Simulates transient i.MX6 i2c-imx EAGAIN mid-probe on 2-byte read of reg 0x02:
+        // reg 0x00 (2 B) succeeds, select reg 0x02 succeeds, then I2C_M_RD hits EAGAIN 8 times
+        // and requires re-select before reading succeeds.
         let mut raw = MockRawI2c::new(256);
         let expected_cert = raw.cert.clone();
-        raw.eagain_reg = Some(REG_FIRMWARE_VERSION);
+        raw.eagain_reg = Some(REG_AUTH_PROTO_MAJOR);
         raw.eagain_remaining = 8;
 
         let mfi = CachedMfi::init(RetryingI2cBus::new(raw))
-            .expect("transient EAGAIN on reg 0x01 must recover via re-select + backoff");
-        assert_eq!(mfi.chip_info().device_version, 0x05);
+            .expect("transient EAGAIN on reg 0x02 must recover via re-select + backoff");
+        assert_eq!(mfi.chip_info().device_version, 0x03);
         assert_eq!(mfi.chip_info().firmware_version, 0x01);
+        assert_eq!(mfi.chip_info().proto_major, 0x02);
+        assert_eq!(mfi.chip_info().proto_minor, 0x00);
         assert_eq!(mfi.certificate_der(), expected_cert.as_slice());
 
         let bus = mfi.bus.lock().unwrap();
-        // Healthy reg 0x00 selected exactly once; reg 0x01 re-selected after every EAGAIN!
+        // Healthy reg 0x00 selected once; reg 0x01 NEVER selected; reg 0x02 re-selected after every EAGAIN!
         assert_eq!(bus.raw.select_counts[usize::from(REG_DEVICE_VERSION)], 1);
+        assert_eq!(bus.raw.select_counts[usize::from(REG_FIRMWARE_VERSION)], 0);
         assert_eq!(
-            bus.raw.select_counts[usize::from(REG_FIRMWARE_VERSION)],
+            bus.raw.select_counts[usize::from(REG_AUTH_PROTO_MAJOR)],
             1 + 8
         );
         // Verify stepped bus-busy backoff widened beyond 1 ms (2 -> 5 -> 10 ms).
@@ -1135,17 +1306,17 @@ mod tests {
 
     #[test]
     fn read_reg_reselects_after_persistent_nacks_and_bounds_sleep_budget() {
-        // Subcase A: 5 normal NACKs on reg 0x01 -> first 3 retries stay bare I2C_M_RD at 1 ms,
+        // Subcase A: 5 normal NACKs on reg 0x02 -> first 3 retries stay bare I2C_M_RD at 1 ms,
         // 4th NACK triggers a register re-select, and read succeeds cleanly.
         let mut raw = MockRawI2c::new(128);
-        raw.nack_reg = Some(REG_FIRMWARE_VERSION);
+        raw.nack_reg = Some(REG_AUTH_PROTO_MAJOR);
         raw.nack_remaining = 5;
         let mut bus = RetryingI2cBus::new(raw);
-        let mut b = [0u8; 1];
-        bus.read_reg(REG_FIRMWARE_VERSION, &mut b)
+        let mut proto = [0u8; 2];
+        bus.read_reg(REG_AUTH_PROTO_MAJOR, &mut proto)
             .expect("persistent NACK should recover after re-select");
-        assert_eq!(b[0], 0x01);
-        assert_eq!(bus.raw.select_counts[usize::from(REG_FIRMWARE_VERSION)], 2);
+        assert_eq!(proto, [0x02, 0x00]);
+        assert_eq!(bus.raw.select_counts[usize::from(REG_AUTH_PROTO_MAJOR)], 2);
         let retry_sleeps: Vec<Duration> = bus
             .raw
             .sleeps
@@ -1160,9 +1331,9 @@ mod tests {
         wedged.always_eagain = true;
         let mut wedged_bus = RetryingI2cBus::new(wedged);
         let err = wedged_bus
-            .read_reg(REG_FIRMWARE_VERSION, &mut b)
+            .read_reg(REG_AUTH_PROTO_MAJOR, &mut proto)
             .expect_err("wedged bus must fail cleanly");
-        assert!(err.to_string().contains("select reg 0x01 failed"));
+        assert!(err.to_string().contains("select reg 0x02 failed"));
         let total_slept: Duration = wedged_bus.raw.sleeps.iter().copied().sum();
         assert_eq!(total_slept, MAX_REG_SLEEP_BUDGET);
     }
