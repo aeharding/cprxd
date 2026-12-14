@@ -137,8 +137,9 @@ Multi-byte integers are **big-endian**.
 1. **Separate STOP-START transactions (CRITICAL on i.MX6 `i2c-imx`):**
    - Do **NOT** use combined repeated-START (`nmsgs=2`) `I2C_RDWR` calls. CP 2.0C sleeps between I2C transactions and NACKs the first address phase while waking.
    - Use single-message `I2C_RDWR` (`ioctl(fd, 0x0707, &rdwr)` with `nmsgs = 1`):
-     - **Write register:** `flags = 0`, payload = `[reg, data...]`. Retry up to `80` attempts with `5 ms` sleep on `ENXIO`/`EREMOTEIO`/`EIO` NACK.
-     - **Read register:** First write `[reg]` (`flags = 0`, retry up to `80 × 5 ms`), then issue a separate read (`flags = I2C_M_RD = 0x0001`, retry up to `80 × 5 ms`).
+     - **Write register:** `flags = 0`, payload = `[reg, data...]`. Retry on `ENXIO`/`EREMOTEIO`/`EIO` NACK (`1 ms`, up to `150` attempts) and use stepped backoff (`2 -> 5 -> 10 ms`, bounded to `600 ms`) on `EAGAIN`/`EBUSY`/`ETIMEDOUT` bus-busy / arbitration errors.
+     - **Read register:** First write `[reg]` (`flags = 0`), wait `500 µs` turnaround, then issue a separate read (`flags = I2C_M_RD = 0x0001`). Re-select `[reg]` before retrying `I2C_M_RD` on any `EAGAIN`/`EBUSY`/`ETIMEDOUT` error or after `4` consecutive read NACKs so the coprocessor register pointer never goes stale after bus recovery or auto-sleep.
+     - **Boot-probe & lazy recovery:** Retry full `open_cached` init up to `3` times with fresh `GPIO1_IO16` wake pulses on failure (zero extra delay when attempt #1 succeeds), and never permanently poison the lazy MFi provider on a transient startup error — allow bounded single-flight lazy re-initialization on later session calls.
 2. **Certificate read & boot-once caching:**
    - Read `0x30` (`CERT_DATA_LEN`, 2 B BE). Reject if `< 64` or `> 1280`.
    - Read `CERT_DATA_LEN` bytes starting at register `0x31` (either a single sequential read from `0x31` if supported by the adapter, or chunked 128-byte reads from registers `0x31`, `0x32`, ... up to `ceil(len / 128)` pages — chunking by 128-byte page registers `0x31 + page_idx` works universally across all I2C controllers).

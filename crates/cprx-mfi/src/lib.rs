@@ -1,17 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Hardware Apple MFi 2.0C Authentication Coprocessor driver (`/dev/i2c-2 @ 0x10`).
 //!
-//! Implements the exact wire protocol specified in `docs/WIRE_SPEC.md` §2:
+//! Implements the exact wire protocol specified in `docs/WIRE_SPEC.md` §3:
 //! - Wake/reset pulse on `GPIO1_IO16` (`0` for 30 ms, then `1` for 35 ms).
-//! - Separate STOP-START single-message `I2C_RDWR` transactions with retry-on-NACK
-//!   (up to 80 attempts × 5 ms) for i.MX6 `i2c-imx` compatibility.
-//! - Boot-once cached DER X.509 certificate read (128-byte page reads `0x31..=0x3A`).
+//! - Separate STOP-START single-message `I2C_RDWR` transactions with fast retry-on-NACK
+//!   (`1 ms`), stepped bus-busy backoff (`2 -> 5 -> 10 ms` on `EAGAIN`/`EBUSY`/`ETIMEDOUT`
+//!   up to `600 ms`), and automatic register re-select on bus-busy errors or persistent read
+//!   NACKs for i.MX6 `i2c-imx` compatibility.
+//! - Bounded multi-attempt `open_cached` initialization (up to 3 attempts with fresh wake
+//!   pulses on failure; zero extra overhead when attempt #1 succeeds).
+//! - Boot-once cached DER X.509 certificate read (128-byte page reads `0x31..=0x3A`) behind
+//!   a non-poisoning `LazyMfiProvider` that recovers lazily after transient boot failures.
 //! - Mutex-serialized hardware RSA challenge signing (`0x20`/`0x21`/`0x10`/`0x11`/`0x12`).
 
 use std::fmt;
+use std::io;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const DEFAULT_MFI_I2C_DEV: &str = "/dev/i2c-2";
 pub const MFI_I2C_ADDR: u16 = 0x10;
@@ -153,66 +159,191 @@ impl<B: MfiBus> MfiProvider for CachedMfi<B> {
     }
 }
 
+/// Default minimum interval between lazy recovery attempts after a startup/recovery failure.
+/// Long enough that back-to-back calls within one failed handshake (`chip_info` + `sign_challenge`
+/// or `certificate_der`) share the cached error without hammering the bus, yet short enough that a
+/// CarPlay session connecting shortly after early-boot I2C recovery succeeds on the first try.
+pub const DEFAULT_LAZY_RETRY_COOLDOWN: Duration = Duration::from_millis(500);
+
+type LazyInitFn = dyn Fn() -> Result<Arc<dyn MfiProvider>, String> + Send + Sync;
+type LazyDoneFn = dyn Fn(&Result<Arc<dyn MfiProvider>, String>) + Send + Sync;
+
+struct LazyInitState {
+    in_flight: bool,
+    attempt_gen: u32,
+    last_error: Option<String>,
+    last_attempt_at: Option<Instant>,
+}
+
+struct InFlightGuard<'a> {
+    state: &'a (Mutex<LazyInitState>, Condvar),
+    disarmed: bool,
+}
+
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        if !self.disarmed {
+            let (lock, cv) = self.state;
+            let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+            st.in_flight = false;
+            st.attempt_gen = st.attempt_gen.wrapping_add(1);
+            st.last_attempt_at = Some(Instant::now());
+            if st.last_error.is_none() {
+                st.last_error = Some("MFi initialization aborted".to_string());
+            }
+            cv.notify_all();
+        }
+    }
+}
+
 /// Background-initialized MFi provider that hides the ~325 ms GPIO wake + I2C cert read
 /// off the cold-boot critical path while transparently blocking callers only if MFi is
 /// actually needed before initialization completes.
+///
+/// Once initialization succeeds, the provider is stored permanently in a lock-free `OnceLock`.
+/// If background startup fails transiently (e.g. early-boot `EAGAIN` on `/dev/i2c-2`), the
+/// provider is **not** permanently poisoned: subsequent session calls perform single-flight,
+/// cooldown-bounded lazy re-initialization until MFi succeeds.
 pub struct LazyMfiProvider {
-    ready: Arc<OnceLock<Result<Arc<dyn MfiProvider>, String>>>,
-    wait: Arc<(Mutex<bool>, Condvar)>,
+    ready: Arc<OnceLock<Arc<dyn MfiProvider>>>,
+    state: Arc<(Mutex<LazyInitState>, Condvar)>,
+    init_fn: Arc<LazyInitFn>,
+    on_done: Arc<LazyDoneFn>,
+    retry_cooldown: Duration,
 }
 
 impl LazyMfiProvider {
     pub fn spawn<FInit, FDone>(init_fn: FInit, on_done: FDone) -> Arc<Self>
     where
-        FInit: FnOnce() -> Result<Arc<dyn MfiProvider>, String> + Send + 'static,
-        FDone: FnOnce(&Result<Arc<dyn MfiProvider>, String>) + Send + 'static,
+        FInit: Fn() -> Result<Arc<dyn MfiProvider>, String> + Send + Sync + 'static,
+        FDone: Fn(&Result<Arc<dyn MfiProvider>, String>) + Send + Sync + 'static,
     {
-        let ready = Arc::new(OnceLock::new());
-        let wait = Arc::new((Mutex::new(false), Condvar::new()));
-        let ready_t = Arc::clone(&ready);
-        let wait_t = Arc::clone(&wait);
+        Self::spawn_with_cooldown(init_fn, on_done, DEFAULT_LAZY_RETRY_COOLDOWN)
+    }
 
+    pub fn spawn_with_cooldown<FInit, FDone>(
+        init_fn: FInit,
+        on_done: FDone,
+        retry_cooldown: Duration,
+    ) -> Arc<Self>
+    where
+        FInit: Fn() -> Result<Arc<dyn MfiProvider>, String> + Send + Sync + 'static,
+        FDone: Fn(&Result<Arc<dyn MfiProvider>, String>) + Send + Sync + 'static,
+    {
+        let provider = Arc::new(Self {
+            ready: Arc::new(OnceLock::new()),
+            state: Arc::new((
+                Mutex::new(LazyInitState {
+                    in_flight: true,
+                    attempt_gen: 0,
+                    last_error: None,
+                    last_attempt_at: None,
+                }),
+                Condvar::new(),
+            )),
+            init_fn: Arc::new(init_fn),
+            on_done: Arc::new(on_done),
+            retry_cooldown,
+        });
+
+        let bg = Arc::clone(&provider);
         if let Err(e) = thread::Builder::new()
             .name("cprx-mfi-init".into())
-            .spawn(move || {
-                let res = init_fn();
-                on_done(&res);
-                let _ = ready_t.set(res);
-                let (lock, cv) = &*wait_t;
-                let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
-                *done = true;
-                cv.notify_all();
-            })
+            .spawn(move || bg.run_attempt())
         {
-            let _ = ready.set(Err(format!("spawn cprx-mfi-init failed: {e}")));
-            let (lock, cv) = &*wait;
-            let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
-            *done = true;
+            let err_msg = format!("spawn cprx-mfi-init failed: {e}");
+            let res: Result<Arc<dyn MfiProvider>, String> = Err(err_msg.clone());
+            (provider.on_done)(&res);
+            let (lock, cv) = &*provider.state;
+            let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+            st.in_flight = false;
+            st.last_error = Some(err_msg);
+            // Leave `last_attempt_at = None` so the first caller can immediately initialize inline.
+            st.last_attempt_at = None;
             cv.notify_all();
         }
 
-        Arc::new(Self { ready, wait })
+        provider
     }
 
-    fn wait_ready(&self) -> &Result<Arc<dyn MfiProvider>, String> {
-        if let Some(res) = self.ready.get() {
-            return res;
+    fn run_attempt(&self) {
+        let mut guard = InFlightGuard {
+            state: &self.state,
+            disarmed: false,
+        };
+        let res = (self.init_fn)();
+        if let Ok(ref p) = res {
+            let _ = self.ready.set(Arc::clone(p));
         }
-        let (lock, cv) = &*self.wait;
-        let mut done = lock.lock().unwrap_or_else(|p| p.into_inner());
-        while !*done {
-            done = cv.wait(done).unwrap_or_else(|p| p.into_inner());
+        (self.on_done)(&res);
+
+        let (lock, cv) = &*self.state;
+        let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+        st.in_flight = false;
+        st.attempt_gen = st.attempt_gen.wrapping_add(1);
+        st.last_attempt_at = Some(Instant::now());
+        st.last_error = res.err();
+        guard.disarmed = true;
+        cv.notify_all();
+    }
+
+    fn ensure_ready(&self) -> Result<&Arc<dyn MfiProvider>, String> {
+        if let Some(p) = self.ready.get() {
+            return Ok(p);
         }
-        // Guaranteed set before `*done = true`
-        self.ready
-            .get()
-            .expect("LazyMfiProvider signaled without value")
+
+        let (lock, cv) = &*self.state;
+        let should_run = {
+            let mut st = lock.lock().unwrap_or_else(|p| p.into_inner());
+            if let Some(p) = self.ready.get() {
+                return Ok(p);
+            }
+            if st.in_flight {
+                let observed_gen = st.attempt_gen;
+                while st.in_flight {
+                    st = cv.wait(st).unwrap_or_else(|p| p.into_inner());
+                }
+                if let Some(p) = self.ready.get() {
+                    return Ok(p);
+                }
+                if st.attempt_gen != observed_gen {
+                    return Err(st
+                        .last_error
+                        .clone()
+                        .unwrap_or_else(|| "MFi initialization failed".to_string()));
+                }
+            }
+            if let Some(last) = st.last_attempt_at
+                && last.elapsed() < self.retry_cooldown
+            {
+                return Err(st
+                    .last_error
+                    .clone()
+                    .unwrap_or_else(|| "MFi initialization failed".to_string()));
+            }
+            st.in_flight = true;
+            true
+        };
+
+        if should_run {
+            self.run_attempt();
+        }
+
+        if let Some(p) = self.ready.get() {
+            Ok(p)
+        } else {
+            let st = lock.lock().unwrap_or_else(|p| p.into_inner());
+            Err(st
+                .last_error
+                .clone()
+                .unwrap_or_else(|| "MFi initialization failed".to_string()))
+        }
     }
 }
 
 impl MfiProvider for LazyMfiProvider {
     fn chip_info(&self) -> MfiChipInfo {
-        match self.wait_ready() {
+        match self.ensure_ready() {
             Ok(p) => p.chip_info(),
             Err(_) => MfiChipInfo {
                 device_version: 0,
@@ -226,16 +357,16 @@ impl MfiProvider for LazyMfiProvider {
     }
 
     fn certificate_der(&self) -> &[u8] {
-        match self.wait_ready() {
+        match self.ensure_ready() {
             Ok(p) => p.certificate_der(),
             Err(_) => &[],
         }
     }
 
     fn sign_challenge(&self, challenge: &[u8]) -> Result<Vec<u8>, MfiError> {
-        match self.wait_ready() {
+        match self.ensure_ready() {
             Ok(p) => p.sign_challenge(challenge),
-            Err(msg) => Err(MfiError::Io(msg.clone())),
+            Err(msg) => Err(MfiError::Io(msg)),
         }
     }
 }
@@ -324,6 +455,231 @@ fn sign_challenge_on_bus<B: MfiBus>(bus: &mut B, challenge: &[u8]) -> Result<Vec
     Err(MfiError::SignTimeout { last_status })
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MAX_NACK_RETRIES: usize = 150;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const NACK_RETRY_SLEEP: Duration = Duration::from_millis(1);
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const SELECT_TO_READ_DELAY: Duration = Duration::from_micros(500);
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const READ_RESELECT_AFTER_NACKS: usize = 4;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const MAX_REG_SLEEP_BUDGET: Duration = Duration::from_millis(600);
+pub const MAX_OPEN_INIT_ATTEMPTS: usize = 3;
+const OPEN_RETRY_BACKOFFS: [Duration; 2] = [Duration::from_millis(50), Duration::from_millis(150)];
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn is_bus_busy_err(err: &io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::ResourceBusy
+    ) {
+        return true;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(
+        err.raw_os_error(),
+        Some(code) if code == libc::EAGAIN || code == libc::EBUSY || code == libc::ETIMEDOUT
+    ) {
+        return true;
+    }
+    #[cfg(not(target_os = "linux"))]
+    if matches!(err.raw_os_error(), Some(11 | 16 | 110)) {
+        return true;
+    }
+    false
+}
+
+/// Computes the next retry delay for a failed I2C transaction:
+/// - Normal CP 2.0C sleep NACK (`ENXIO`/`EREMOTEIO`/`EIO`): fast `1 ms` sleep.
+/// - Bus-busy / arbitration loss (`EAGAIN`/`EBUSY`/`ETIMEDOUT` on i.MX6 `i2c-imx`):
+///   stepped backoff `2 ms -> 5 ms -> 10 ms` so we do not saturate a recovering bus.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn retry_delay_for_err(err: &io::Error, busy_streak: &mut usize) -> Duration {
+    if is_bus_busy_err(err) {
+        *busy_streak = busy_streak.saturating_add(1);
+        match *busy_streak {
+            1..=2 => Duration::from_millis(2),
+            3..=6 => Duration::from_millis(5),
+            _ => Duration::from_millis(10),
+        }
+    } else {
+        *busy_streak = 0;
+        NACK_RETRY_SLEEP
+    }
+}
+
+/// Low-level single-message STOP-START I2C transport (real Linux `I2C_RDWR` or deterministic mock).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+trait RawI2cTransport: Send {
+    fn xfer_write(&mut self, buf: &mut [u8]) -> io::Result<()>;
+    fn xfer_read(&mut self, buf: &mut [u8]) -> io::Result<()>;
+    fn sleep(&mut self, dur: Duration) {
+        thread::sleep(dur);
+    }
+    fn sign_wait(&self, dur: Duration) {
+        thread::sleep(dur);
+    }
+}
+
+/// Shared STOP-START retry, bus-busy backoff, and register re-select state machine over any
+/// [`RawI2cTransport`]. Used directly by [`linux::LinuxMfiI2c`] and unit-tested deterministically.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+struct RetryingI2cBus<T: RawI2cTransport> {
+    raw: T,
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+impl<T: RawI2cTransport> RetryingI2cBus<T> {
+    fn new(raw: T) -> Self {
+        Self { raw }
+    }
+}
+
+impl<T: RawI2cTransport> MfiBus for RetryingI2cBus<T> {
+    fn write_reg(&mut self, reg: u8, data: &[u8]) -> Result<(), MfiError> {
+        let mut payload = Vec::with_capacity(1 + data.len());
+        payload.push(reg);
+        payload.extend_from_slice(data);
+
+        let mut busy_streak: usize = 0;
+        let mut slept = Duration::ZERO;
+        let mut attempts: usize = 0;
+        let mut last_err;
+
+        loop {
+            attempts += 1;
+            match self.raw.xfer_write(&mut payload) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let delay = retry_delay_for_err(&e, &mut busy_streak);
+                    last_err = e;
+                    let remaining = MAX_REG_SLEEP_BUDGET.saturating_sub(slept);
+                    if attempts >= MAX_NACK_RETRIES || remaining.is_zero() {
+                        break;
+                    }
+                    let sleep_for = delay.min(remaining);
+                    self.raw.sleep(sleep_for);
+                    slept = slept.saturating_add(sleep_for);
+                }
+            }
+        }
+
+        Err(MfiError::Io(format!(
+            "write reg 0x{reg:02x} failed after {attempts} attempts ({} ms): {last_err}",
+            slept.as_millis()
+        )))
+    }
+
+    fn read_reg(&mut self, reg: u8, buf: &mut [u8]) -> Result<(), MfiError> {
+        let mut need_select = true;
+        let mut read_nacks_since_select: usize = 0;
+        let mut busy_streak: usize = 0;
+        let mut slept = Duration::ZERO;
+        let mut attempts: usize = 0;
+        let mut last_stage;
+        let mut last_err;
+
+        loop {
+            attempts += 1;
+            if need_select {
+                last_stage = "select";
+                let mut reg_b = [reg];
+                match self.raw.xfer_write(&mut reg_b) {
+                    Ok(()) => {
+                        need_select = false;
+                        read_nacks_since_select = 0;
+                        // MFi 2.0C needs ~500 us turnaround after register select to ACK on try #1
+                        self.raw.sleep(SELECT_TO_READ_DELAY);
+                    }
+                    Err(e) => {
+                        let delay = retry_delay_for_err(&e, &mut busy_streak);
+                        last_err = e;
+                        let remaining = MAX_REG_SLEEP_BUDGET.saturating_sub(slept);
+                        if attempts >= MAX_NACK_RETRIES || remaining.is_zero() {
+                            break;
+                        }
+                        let sleep_for = delay.min(remaining);
+                        self.raw.sleep(sleep_for);
+                        slept = slept.saturating_add(sleep_for);
+                        continue;
+                    }
+                }
+            }
+
+            last_stage = "read";
+            match self.raw.xfer_read(buf) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let busy = is_bus_busy_err(&e);
+                    let delay = retry_delay_for_err(&e, &mut busy_streak);
+                    last_err = e;
+                    if busy {
+                        // On EAGAIN/EBUSY/ETIMEDOUT (i.MX6 i2c-imx bus busy or arbitration loss),
+                        // re-select `reg` before retrying I2C_M_RD so CP 2.0C's register pointer
+                        // is never stale after a bus recovery or sleep transition.
+                        need_select = true;
+                    } else {
+                        read_nacks_since_select += 1;
+                        if read_nacks_since_select >= READ_RESELECT_AFTER_NACKS {
+                            need_select = true;
+                        }
+                    }
+                    let remaining = MAX_REG_SLEEP_BUDGET.saturating_sub(slept);
+                    if attempts >= MAX_NACK_RETRIES || remaining.is_zero() {
+                        break;
+                    }
+                    let sleep_for = delay.min(remaining);
+                    self.raw.sleep(sleep_for);
+                    slept = slept.saturating_add(sleep_for);
+                }
+            }
+        }
+
+        Err(MfiError::Io(format!(
+            "{last_stage} reg 0x{reg:02x} failed after {attempts} attempts ({} ms): {last_err}",
+            slept.as_millis()
+        )))
+    }
+
+    fn sign_wait(&self, dur: Duration) {
+        self.raw.sign_wait(dur);
+    }
+}
+
+/// Runs bounded full MFi initialization retries (re-pulsing wake GPIO between attempts on
+/// failure), adding zero extra delay when attempt #1 succeeds.
+pub fn open_cached_with_retries<B, FWake, FOpen, FSleep>(
+    max_attempts: usize,
+    mut wake_fn: FWake,
+    mut open_fn: FOpen,
+    mut sleep_fn: FSleep,
+) -> Result<CachedMfi<B>, MfiError>
+where
+    B: MfiBus,
+    FWake: FnMut(usize),
+    FOpen: FnMut(usize) -> Result<B, MfiError>,
+    FSleep: FnMut(Duration),
+{
+    let attempts = max_attempts.max(1);
+    let mut last_err = MfiError::Io("MFi initialization failed".to_string());
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            let backoff = OPEN_RETRY_BACKOFFS
+                .get(attempt - 1)
+                .copied()
+                .unwrap_or(Duration::from_millis(150));
+            sleep_fn(backoff);
+        }
+        wake_fn(attempt);
+        match open_fn(attempt).and_then(CachedMfi::init) {
+            Ok(mfi) => return Ok(mfi),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
 #[cfg(target_os = "linux")]
 pub mod linux {
     use super::*;
@@ -332,9 +688,6 @@ pub mod linux {
 
     const I2C_RDWR: libc::c_ulong = 0x0707;
     const I2C_M_RD: u16 = 0x0001;
-    const MAX_NACK_RETRIES: usize = 150;
-    const NACK_RETRY_SLEEP: Duration = Duration::from_millis(1);
-    const SELECT_TO_READ_DELAY: Duration = Duration::from_micros(500);
 
     #[repr(C)]
     struct I2cMsg {
@@ -350,9 +703,44 @@ pub mod linux {
         nmsgs: u32,
     }
 
-    pub struct LinuxMfiI2c {
+    struct LinuxRawI2c {
         file: std::fs::File,
         addr: u16,
+    }
+
+    impl LinuxRawI2c {
+        fn xfer_one(&self, flags: u16, buf: &mut [u8]) -> io::Result<()> {
+            let mut msg = I2cMsg {
+                addr: self.addr,
+                flags,
+                len: buf.len() as u16,
+                buf: buf.as_mut_ptr(),
+            };
+            let mut rdwr = I2cRdwr {
+                msgs: &mut msg,
+                nmsgs: 1,
+            };
+            let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), I2C_RDWR as _, &mut rdwr) };
+            if rc < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    impl RawI2cTransport for LinuxRawI2c {
+        fn xfer_write(&mut self, buf: &mut [u8]) -> io::Result<()> {
+            self.xfer_one(0, buf)
+        }
+
+        fn xfer_read(&mut self, buf: &mut [u8]) -> io::Result<()> {
+            self.xfer_one(I2C_M_RD, buf)
+        }
+    }
+
+    pub struct LinuxMfiI2c {
+        inner: RetryingI2cBus<LinuxRawI2c>,
     }
 
     impl LinuxMfiI2c {
@@ -373,88 +761,35 @@ pub mod linux {
                 .write(true)
                 .open(dev)
                 .map_err(|e| MfiError::Io(format!("open {dev}: {e}")))?;
-            Ok(Self { file, addr })
+            Ok(Self {
+                inner: RetryingI2cBus::new(LinuxRawI2c { file, addr }),
+            })
         }
 
         /// Opens MFi 2.0C, pulsing `GPIO1_IO16` first if wake is enabled, and returns a
-        /// boot-once cached provider.
+        /// boot-once cached provider. Retries up to [`MAX_OPEN_INIT_ATTEMPTS`] times with a
+        /// fresh wake pulse on transient boot/bus failures (zero extra delay when try #1 wins).
         pub fn open_cached(dev: &str, wake_gpio: Option<u32>) -> Result<CachedMfi<Self>, MfiError> {
-            if let Some(gpio) = wake_gpio {
-                Self::wake_gpio_pulse(gpio);
-            }
-            let bus = Self::open(dev, MFI_I2C_ADDR)?;
-            CachedMfi::init(bus)
-        }
-
-        fn xfer_one(&self, flags: u16, buf: &mut [u8]) -> std::io::Result<()> {
-            let mut msg = I2cMsg {
-                addr: self.addr,
-                flags,
-                len: buf.len() as u16,
-                buf: buf.as_mut_ptr(),
-            };
-            let mut rdwr = I2cRdwr {
-                msgs: &mut msg,
-                nmsgs: 1,
-            };
-            let rc = unsafe { libc::ioctl(self.file.as_raw_fd(), I2C_RDWR as _, &mut rdwr) };
-            if rc < 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
+            open_cached_with_retries(
+                MAX_OPEN_INIT_ATTEMPTS,
+                |_| {
+                    if let Some(gpio) = wake_gpio {
+                        Self::wake_gpio_pulse(gpio);
+                    }
+                },
+                |_| Self::open(dev, MFI_I2C_ADDR),
+                thread::sleep,
+            )
         }
     }
 
     impl MfiBus for LinuxMfiI2c {
         fn write_reg(&mut self, reg: u8, data: &[u8]) -> Result<(), MfiError> {
-            let mut payload = Vec::with_capacity(1 + data.len());
-            payload.push(reg);
-            payload.extend_from_slice(data);
-            let mut last_err = std::io::Error::other("I2C NACK");
-            for _ in 0..MAX_NACK_RETRIES {
-                match self.xfer_one(0, &mut payload) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => last_err = e,
-                }
-                thread::sleep(NACK_RETRY_SLEEP);
-            }
-            Err(MfiError::Io(format!(
-                "write reg 0x{reg:02x} failed after {MAX_NACK_RETRIES} attempts: {last_err}"
-            )))
+            self.inner.write_reg(reg, data)
         }
 
         fn read_reg(&mut self, reg: u8, buf: &mut [u8]) -> Result<(), MfiError> {
-            let mut reg_b = [reg];
-            let mut selected = false;
-            let mut last_err = std::io::Error::other("I2C NACK");
-            for _ in 0..MAX_NACK_RETRIES {
-                match self.xfer_one(0, &mut reg_b) {
-                    Ok(()) => {
-                        selected = true;
-                        break;
-                    }
-                    Err(e) => last_err = e,
-                }
-                thread::sleep(NACK_RETRY_SLEEP);
-            }
-            if !selected {
-                return Err(MfiError::Io(format!(
-                    "select reg 0x{reg:02x} failed after {MAX_NACK_RETRIES} attempts: {last_err}"
-                )));
-            }
-            // MFi 2.0C needs ~500 us turnaround after register select to ACK on try #1
-            thread::sleep(SELECT_TO_READ_DELAY);
-            for _ in 0..MAX_NACK_RETRIES {
-                match self.xfer_one(I2C_M_RD, buf) {
-                    Ok(()) => return Ok(()),
-                    Err(e) => last_err = e,
-                }
-                thread::sleep(NACK_RETRY_SLEEP);
-            }
-            Err(MfiError::Io(format!(
-                "read reg 0x{reg:02x} failed after {MAX_NACK_RETRIES} attempts: {last_err}"
-            )))
+            self.inner.read_reg(reg, buf)
         }
     }
 }
@@ -639,11 +974,356 @@ mod tests {
         let lazy = LazyMfiProvider::spawn(
             move || {
                 thread::sleep(Duration::from_millis(10));
-                Ok(Arc::new(MockMfiProvider::new(cert_c, sig_c)) as Arc<dyn MfiProvider>)
+                Ok(
+                    Arc::new(MockMfiProvider::new(cert_c.clone(), sig_c.clone()))
+                        as Arc<dyn MfiProvider>,
+                )
             },
             |_| {},
         );
         assert_eq!(lazy.certificate_der(), cert.as_slice());
         assert_eq!(lazy.sign_challenge(&[0xAA; 20]).unwrap(), sig);
+    }
+
+    struct MockRawI2c {
+        cert: Vec<u8>,
+        selected_reg: Option<u8>,
+        select_counts: [usize; 64],
+        sleeps: Vec<Duration>,
+        /// When set, `xfer_read` for `eagain_reg` returns `EAGAIN` this many times and clears
+        /// `selected_reg` to model CP 2.0C sleep / i.MX6 `i2c-imx` bus-recovery pointer loss.
+        eagain_reg: Option<u8>,
+        eagain_remaining: usize,
+        /// When set, `xfer_read` for `nack_reg` returns a standard NACK (`ErrorKind::Other`)
+        /// this many times.
+        nack_reg: Option<u8>,
+        nack_remaining: usize,
+        /// If true, every read/write returns `EAGAIN` forever (tests bounded sleep budget).
+        always_eagain: bool,
+    }
+
+    impl MockRawI2c {
+        fn new(cert_len: usize) -> Self {
+            let cert: Vec<u8> = (0..cert_len).map(|i| (i * 19 + 3) as u8).collect();
+            Self {
+                cert,
+                selected_reg: None,
+                select_counts: [0; 64],
+                sleeps: Vec::new(),
+                eagain_reg: None,
+                eagain_remaining: 0,
+                nack_reg: None,
+                nack_remaining: 0,
+                always_eagain: false,
+            }
+        }
+    }
+
+    impl RawI2cTransport for MockRawI2c {
+        fn xfer_write(&mut self, buf: &mut [u8]) -> io::Result<()> {
+            if self.always_eagain {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Resource temporarily unavailable",
+                ));
+            }
+            if buf.len() == 1 {
+                let reg = buf[0];
+                self.selected_reg = Some(reg);
+                if usize::from(reg) < self.select_counts.len() {
+                    self.select_counts[usize::from(reg)] += 1;
+                }
+            }
+            Ok(())
+        }
+
+        fn xfer_read(&mut self, buf: &mut [u8]) -> io::Result<()> {
+            if self.always_eagain {
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Resource temporarily unavailable",
+                ));
+            }
+            let Some(reg) = self.selected_reg else {
+                // Simulates reading without a valid register select after a bus glitch!
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "missing register select after bus glitch",
+                ));
+            };
+            if self.eagain_reg == Some(reg) && self.eagain_remaining > 0 {
+                self.eagain_remaining -= 1;
+                // Bus glitch / CP 2.0C sleep drops the latched register pointer until re-selected!
+                self.selected_reg = None;
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "Resource temporarily unavailable",
+                ));
+            }
+            if self.nack_reg == Some(reg) && self.nack_remaining > 0 {
+                self.nack_remaining -= 1;
+                return Err(io::Error::other("I2C NACK"));
+            }
+            match reg {
+                REG_DEVICE_VERSION => buf[0] = 0x05,
+                REG_FIRMWARE_VERSION => buf[0] = 0x01,
+                REG_AUTH_PROTO_MAJOR => buf[0] = 0x02,
+                REG_AUTH_PROTO_MINOR => buf[0] = 0x00,
+                REG_DEVICE_ID => buf.copy_from_slice(&0x0000_0200u32.to_be_bytes()),
+                REG_CERT_DATA_LEN => buf.copy_from_slice(&(self.cert.len() as u16).to_be_bytes()),
+                r if (REG_CERT_DATA_PAGE0..=0x3A).contains(&r) => {
+                    let page = usize::from(r - REG_CERT_DATA_PAGE0);
+                    let start = page * MFI_CERT_PAGE_BYTES;
+                    buf.copy_from_slice(&self.cert[start..start + buf.len()]);
+                }
+                _ => return Err(io::Error::other(format!("unexpected reg 0x{reg:02x}"))),
+            }
+            Ok(())
+        }
+
+        fn sleep(&mut self, dur: Duration) {
+            self.sleeps.push(dur);
+        }
+
+        fn sign_wait(&self, _dur: Duration) {}
+    }
+
+    #[test]
+    fn read_reg_reselects_and_recovers_after_transient_eagain_with_wider_backoff() {
+        // Reproduces live silicon failure: reg 0x00 succeeds, select reg 0x01 succeeds,
+        // then I2C_M_RD hits EAGAIN 8 times and requires re-select before reading succeeds.
+        let mut raw = MockRawI2c::new(256);
+        let expected_cert = raw.cert.clone();
+        raw.eagain_reg = Some(REG_FIRMWARE_VERSION);
+        raw.eagain_remaining = 8;
+
+        let mfi = CachedMfi::init(RetryingI2cBus::new(raw))
+            .expect("transient EAGAIN on reg 0x01 must recover via re-select + backoff");
+        assert_eq!(mfi.chip_info().device_version, 0x05);
+        assert_eq!(mfi.chip_info().firmware_version, 0x01);
+        assert_eq!(mfi.certificate_der(), expected_cert.as_slice());
+
+        let bus = mfi.bus.lock().unwrap();
+        // Healthy reg 0x00 selected exactly once; reg 0x01 re-selected after every EAGAIN!
+        assert_eq!(bus.raw.select_counts[usize::from(REG_DEVICE_VERSION)], 1);
+        assert_eq!(
+            bus.raw.select_counts[usize::from(REG_FIRMWARE_VERSION)],
+            1 + 8
+        );
+        // Verify stepped bus-busy backoff widened beyond 1 ms (2 -> 5 -> 10 ms).
+        let retry_sleeps: Vec<Duration> = bus
+            .raw
+            .sleeps
+            .iter()
+            .copied()
+            .filter(|&d| d != SELECT_TO_READ_DELAY)
+            .collect();
+        assert_eq!(
+            retry_sleeps,
+            vec![
+                Duration::from_millis(2),
+                Duration::from_millis(2),
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(5),
+                Duration::from_millis(10),
+                Duration::from_millis(10),
+            ]
+        );
+    }
+
+    #[test]
+    fn read_reg_reselects_after_persistent_nacks_and_bounds_sleep_budget() {
+        // Subcase A: 5 normal NACKs on reg 0x01 -> first 3 retries stay bare I2C_M_RD at 1 ms,
+        // 4th NACK triggers a register re-select, and read succeeds cleanly.
+        let mut raw = MockRawI2c::new(128);
+        raw.nack_reg = Some(REG_FIRMWARE_VERSION);
+        raw.nack_remaining = 5;
+        let mut bus = RetryingI2cBus::new(raw);
+        let mut b = [0u8; 1];
+        bus.read_reg(REG_FIRMWARE_VERSION, &mut b)
+            .expect("persistent NACK should recover after re-select");
+        assert_eq!(b[0], 0x01);
+        assert_eq!(bus.raw.select_counts[usize::from(REG_FIRMWARE_VERSION)], 2);
+        let retry_sleeps: Vec<Duration> = bus
+            .raw
+            .sleeps
+            .iter()
+            .copied()
+            .filter(|&d| d != SELECT_TO_READ_DELAY)
+            .collect();
+        assert_eq!(retry_sleeps, vec![Duration::from_millis(1); 5]);
+
+        // Subcase B: permanent EAGAIN storm terminates cleanly at exact MAX_REG_SLEEP_BUDGET.
+        let mut wedged = MockRawI2c::new(128);
+        wedged.always_eagain = true;
+        let mut wedged_bus = RetryingI2cBus::new(wedged);
+        let err = wedged_bus
+            .read_reg(REG_FIRMWARE_VERSION, &mut b)
+            .expect_err("wedged bus must fail cleanly");
+        assert!(err.to_string().contains("select reg 0x01 failed"));
+        let total_slept: Duration = wedged_bus.raw.sleeps.iter().copied().sum();
+        assert_eq!(total_slept, MAX_REG_SLEEP_BUDGET);
+    }
+
+    #[test]
+    fn open_cached_retries_with_fresh_wake_pulse_on_transient_init_failure() {
+        // Healthy attempt #0 succeeds with 1 wake pulse and 0 retry sleeps.
+        let mut healthy_wakes = Vec::new();
+        let mut healthy_sleeps = Vec::new();
+        let ok = open_cached_with_retries(
+            MAX_OPEN_INIT_ATTEMPTS,
+            |attempt| healthy_wakes.push(attempt),
+            |_| Ok(FakeMfiBus::new(128)),
+            |d| healthy_sleeps.push(d),
+        )
+        .expect("healthy open_cached should succeed immediately");
+        assert_eq!(ok.chip_info().device_version, 0x05);
+        assert_eq!(healthy_wakes, vec![0]);
+        assert!(healthy_sleeps.is_empty());
+
+        // Attempt #0 hits persistent EAGAIN -> fresh wake pulse on attempt #1 recovers cleanly!
+        let mut retry_wakes = Vec::new();
+        let mut retry_sleeps = Vec::new();
+        let recovered = open_cached_with_retries(
+            MAX_OPEN_INIT_ATTEMPTS,
+            |attempt| retry_wakes.push(attempt),
+            |attempt| {
+                let mut raw = MockRawI2c::new(256);
+                if attempt == 0 {
+                    raw.always_eagain = true;
+                }
+                Ok(RetryingI2cBus::new(raw))
+            },
+            |d| retry_sleeps.push(d),
+        )
+        .expect("open_cached should recover on attempt #1 after fresh wake pulse");
+        assert_eq!(recovered.chip_info().firmware_version, 0x01);
+        assert_eq!(recovered.certificate_der().len(), 256);
+        assert_eq!(retry_wakes, vec![0, 1]);
+        assert_eq!(retry_sleeps, vec![Duration::from_millis(50)]);
+    }
+
+    #[test]
+    fn lazy_mfi_provider_recovers_after_transient_startup_failure_and_respects_cooldown() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cert = vec![0x30u8; 256];
+        let sig = vec![0x77u8; 128];
+        let cert_c = cert.clone();
+        let sig_c = sig.clone();
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let init_calls_c = Arc::clone(&init_calls);
+        let done_outcomes: Arc<Mutex<Vec<bool>>> = Arc::new(Mutex::new(Vec::new()));
+        let done_outcomes_c = Arc::clone(&done_outcomes);
+
+        let lazy = LazyMfiProvider::spawn_with_cooldown(
+            move || {
+                let n = init_calls_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err("transient EAGAIN on reg 0x01".to_string())
+                } else {
+                    Ok(
+                        Arc::new(MockMfiProvider::new(cert_c.clone(), sig_c.clone()))
+                            as Arc<dyn MfiProvider>,
+                    )
+                }
+            },
+            move |res| {
+                done_outcomes_c.lock().unwrap().push(res.is_ok());
+            },
+            Duration::from_millis(40),
+        );
+
+        // Wait for background startup failure to complete.
+        for _ in 0..50 {
+            if !done_outcomes.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(*done_outcomes.lock().unwrap(), vec![false]);
+        assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+
+        // Within cooldown: calls return cached failure without hammering init_fn again.
+        assert!(lazy.certificate_der().is_empty());
+        assert!(lazy.sign_challenge(&[0x11; 20]).is_err());
+        assert_eq!(init_calls.load(Ordering::SeqCst), 1);
+
+        // Once cooldown elapses, the next CarPlay session call lazily recovers MFi permanently!
+        thread::sleep(Duration::from_millis(55));
+        assert_eq!(lazy.certificate_der(), cert.as_slice());
+        assert_eq!(lazy.chip_info().device_version, 0x05);
+        assert_eq!(lazy.sign_challenge(&[0x22; 20]).unwrap(), sig);
+        assert_eq!(init_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(*done_outcomes.lock().unwrap(), vec![false, true]);
+
+        // Subsequent calls stay on lock-free OnceLock and never invoke init_fn again.
+        thread::sleep(Duration::from_millis(55));
+        assert_eq!(lazy.certificate_der(), cert.as_slice());
+        assert_eq!(lazy.sign_challenge(&[0x33; 20]).unwrap(), sig);
+        assert_eq!(init_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn lazy_mfi_provider_deduplicates_concurrent_recovery_attempts() {
+        use std::sync::Barrier;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cert = vec![0x30u8; 192];
+        let sig = vec![0x55u8; 128];
+        let cert_c = cert.clone();
+        let sig_c = sig.clone();
+        let init_calls = Arc::new(AtomicUsize::new(0));
+        let init_calls_c = Arc::clone(&init_calls);
+        let done_count = Arc::new(AtomicUsize::new(0));
+        let done_count_c = Arc::clone(&done_count);
+
+        let lazy = LazyMfiProvider::spawn_with_cooldown(
+            move || {
+                let n = init_calls_c.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Err("startup EAGAIN".to_string())
+                } else {
+                    thread::sleep(Duration::from_millis(25));
+                    Ok(
+                        Arc::new(MockMfiProvider::new(cert_c.clone(), sig_c.clone()))
+                            as Arc<dyn MfiProvider>,
+                    )
+                }
+            },
+            move |_| {
+                done_count_c.fetch_add(1, Ordering::SeqCst);
+            },
+            Duration::from_millis(10),
+        );
+
+        for _ in 0..50 {
+            if done_count.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        thread::sleep(Duration::from_millis(20));
+
+        let barrier = Arc::new(Barrier::new(4));
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let l = Arc::clone(&lazy);
+            let b = Arc::clone(&barrier);
+            let exp_cert = cert.clone();
+            let exp_sig = sig.clone();
+            handles.push(thread::spawn(move || {
+                b.wait();
+                assert_eq!(l.certificate_der(), exp_cert.as_slice());
+                assert_eq!(l.sign_challenge(&[0xAB; 20]).unwrap(), exp_sig);
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // 1 failed startup + exactly 1 shared single-flight recovery across all 4 callers!
+        assert_eq!(init_calls.load(Ordering::SeqCst), 2);
     }
 }
