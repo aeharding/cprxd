@@ -750,6 +750,32 @@ pub mod dbus_impl {
         control
     }
 
+    fn set_adapter_bool(
+        proxy: &dbus::blocking::Proxy<'_, &Connection>,
+        prop: &str,
+        val: bool,
+        on_status: &dyn Fn(BtStatusEvent),
+    ) {
+        if let Err(e) = proxy.set("org.bluez.Adapter1", prop, val) {
+            on_status(BtStatusEvent::Error(format!(
+                "Adapter1.Set({prop}={val}) failed: {e}"
+            )));
+        }
+    }
+
+    fn set_adapter_string(
+        proxy: &dbus::blocking::Proxy<'_, &Connection>,
+        prop: &str,
+        val: &str,
+        on_status: &dyn Fn(BtStatusEvent),
+    ) {
+        if let Err(e) = proxy.set("org.bluez.Adapter1", prop, val.to_string()) {
+            on_status(BtStatusEvent::Error(format!(
+                "Adapter1.Set({prop}={val:?}) failed: {e}"
+            )));
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn run_bluez_loop(
         cfg: BluezConfig,
@@ -786,11 +812,11 @@ pub mod dbus_impl {
             if let Ok(addr) = proxy.get::<String>("org.bluez.Adapter1", "Address")
                 && parse_mac(&addr).is_some()
             {
-                let _ = proxy.set("org.bluez.Adapter1", "Powered", true);
+                set_adapter_bool(&proxy, "Powered", true, on_status.as_ref());
                 if cfg.manage_discoverable {
-                    let _ = proxy.set("org.bluez.Adapter1", "Alias", cfg.alias.clone());
-                    let _ = proxy.set("org.bluez.Adapter1", "Pairable", true);
-                    let _ = proxy.set("org.bluez.Adapter1", "Discoverable", true);
+                    set_adapter_string(&proxy, "Alias", &cfg.alias, on_status.as_ref());
+                    set_adapter_bool(&proxy, "Pairable", true, on_status.as_ref());
+                    set_adapter_bool(&proxy, "Discoverable", true, on_status.as_ref());
                 }
                 let d = proxy
                     .get::<bool>("org.bluez.Adapter1", "Discoverable")
@@ -833,7 +859,11 @@ pub mod dbus_impl {
             let pairing_tr_sig = Arc::clone(&pairing_tracker);
             let on_status_sig = Arc::clone(&on_status);
             let mr = MatchRule::new_signal("org.freedesktop.DBus.Properties", "PropertiesChanged");
-            let _ = conn.add_match_no_cb(&mr.match_str());
+            if let Err(e) = conn.add_match_no_cb(&mr.match_str()) {
+                on_status(BtStatusEvent::Error(format!(
+                    "D-Bus add_match(PropertiesChanged) failed: {e}"
+                )));
+            }
             conn.start_receive(
                 mr,
                 Box::new(move |msg, _conn| {
@@ -1029,7 +1059,11 @@ pub mod dbus_impl {
                                     if parse_mac(&peer_mac).is_some()
                                         && peer_mac != "00:00:00:00:00:00"
                                     {
-                                        let _ = write_bt_last(&bt_cache_c, &peer_mac);
+                                        if let Err(e) = write_bt_last(&bt_cache_c, &peer_mac) {
+                                            on_status_c(BtStatusEvent::Error(format!(
+                                                "write bt_last cache failed: {e}"
+                                            )));
+                                        }
                                         if let Ok(mut g) = last_mac_c.lock() {
                                             *g = Some(peer_mac.clone());
                                         }
@@ -1123,16 +1157,24 @@ pub mod dbus_impl {
         if cfg.manage_agent
             && let Ok(agent_path) = dbus::Path::new(AGENT_PATH)
         {
-            let _: Result<(), _> = bluez_root.method_call(
+            if let Err(e) = bluez_root.method_call::<(), _, _, _>(
                 "org.bluez.AgentManager1",
                 "RegisterAgent",
                 (agent_path.clone(), "NoInputNoOutput"),
-            );
-            let _: Result<(), _> = bluez_root.method_call(
+            ) {
+                on_status(BtStatusEvent::Error(format!(
+                    "AgentManager1.RegisterAgent failed: {e}"
+                )));
+            }
+            if let Err(e) = bluez_root.method_call::<(), _, _, _>(
                 "org.bluez.AgentManager1",
                 "RequestDefaultAgent",
                 (agent_path,),
-            );
+            ) {
+                on_status(BtStatusEvent::Error(format!(
+                    "AgentManager1.RequestDefaultAgent failed: {e}"
+                )));
+            }
         }
 
         // Register iAP2 Accessory Server Profile (inbound from iPhone, ch 19 + SDP XML)
@@ -1203,11 +1245,15 @@ pub mod dbus_impl {
                 "Name".into(),
                 Variant(Box::new("CarPlay".to_string()) as Box<dyn RefArg>),
             );
-            let _: Result<(), _> = bluez_root.method_call(
+            if let Err(e) = bluez_root.method_call::<(), _, _, _>(
                 "org.bluez.ProfileManager1",
                 "RegisterProfile",
                 (eir_path, CARPLAY_ACCESSORY_EIR_UUID, eir_opts),
-            );
+            ) {
+                on_status(BtStatusEvent::Error(format!(
+                    "RegisterProfile CarPlay EIR failed: {e}"
+                )));
+            }
         }
 
         on_status(BtStatusEvent::ProfilesReady);
@@ -1240,11 +1286,12 @@ pub mod dbus_impl {
                 if cfg.manage_discoverable {
                     let adapter_proxy =
                         conn.with_proxy("org.bluez", &adapter_path, Duration::from_secs(1));
-                    let _ = adapter_proxy.set("org.bluez.Adapter1", "Pairable", true);
-                    let _ = adapter_proxy.set(
-                        "org.bluez.Adapter1",
+                    set_adapter_bool(&adapter_proxy, "Pairable", true, on_status.as_ref());
+                    set_adapter_bool(
+                        &adapter_proxy,
                         "Discoverable",
                         pairing_now || !wifi_carplay_active.load(Ordering::Relaxed),
+                        on_status.as_ref(),
                     );
                 }
             }
@@ -1259,8 +1306,13 @@ pub mod dbus_impl {
                         conn.with_proxy("org.bluez", &adapter_path, Duration::from_secs(1));
                     // Drop BT inquiry/page scan while Wi-Fi CarPlay is live (and explicitly on
                     // iOS `disableBluetooth`) to preserve 2.4 GHz airtime; restore on session end.
-                    let _ = adapter_proxy.set("org.bluez.Adapter1", "Discoverable", !wifi_now);
-                    let _ = adapter_proxy.set("org.bluez.Adapter1", "Pairable", !wifi_now);
+                    set_adapter_bool(
+                        &adapter_proxy,
+                        "Discoverable",
+                        !wifi_now,
+                        on_status.as_ref(),
+                    );
+                    set_adapter_bool(&adapter_proxy, "Pairable", !wifi_now, on_status.as_ref());
                 }
                 if wifi_changed && !wifi_now {
                     backoff_idx = 0;
@@ -1290,18 +1342,27 @@ pub mod dbus_impl {
                 if let Some(mac) = target_mac {
                     let hci = cfg.hci.clone();
                     let on_status_disc = Arc::clone(&on_status);
-                    let _ = thread::Builder::new()
-                        .name("cprx-bt-disc".into())
-                        .spawn(move || {
-                            let res =
-                                disconnect_peer_sync(&hci, &mac, super::POST_WIFI_DISCONNECT_WAIT);
-                            on_status_disc(BtStatusEvent::AclDisconnected {
-                                peer_mac: mac,
-                                confirmed: res.confirmed,
-                                elapsed_ms: res.elapsed_ms,
-                                error: res.error,
-                            });
-                        });
+                    if let Err(e) =
+                        thread::Builder::new()
+                            .name("cprx-bt-disc".into())
+                            .spawn(move || {
+                                let res = disconnect_peer_sync(
+                                    &hci,
+                                    &mac,
+                                    super::POST_WIFI_DISCONNECT_WAIT,
+                                );
+                                on_status_disc(BtStatusEvent::AclDisconnected {
+                                    peer_mac: mac,
+                                    confirmed: res.confirmed,
+                                    elapsed_ms: res.elapsed_ms,
+                                    error: res.error,
+                                });
+                            })
+                    {
+                        on_status(BtStatusEvent::Error(format!(
+                            "spawn cprx-bt-disc thread failed: {e}"
+                        )));
+                    }
                 }
             }
 
@@ -1397,67 +1458,70 @@ pub mod dbus_impl {
                     let pif = Arc::clone(&page_in_flight);
                     let npa = Arc::clone(&next_page_at);
                     let imm = Arc::clone(&immediate_page);
-                    if thread::Builder::new()
-                        .name("cprx-bt-page".into())
-                        .spawn(move || {
-                            let delay = if let Ok(c) = Connection::new_system() {
-                                let dev_proxy = c.with_proxy(
-                                    "org.bluez",
-                                    &dev_path,
-                                    Duration::from_millis(2500),
-                                );
-                                let res: Result<(), dbus::Error> = dev_proxy.method_call(
-                                    "org.bluez.Device1",
-                                    "ConnectProfile",
-                                    (IAP2_PHONE_UUID,),
-                                );
-                                match res {
-                                    Ok(()) => Duration::from_millis(1200),
-                                    Err(e) => {
-                                        let msg = e.to_string();
-                                        if msg.contains("InProgress") || msg.contains("busy") {
-                                            // ACL bring-up in flight -> retry fast
-                                            Duration::from_millis(150)
-                                        } else if msg.contains("UnknownObject") {
-                                            Duration::from_millis(300)
-                                        } else if msg.contains("Authentication") {
-                                            Duration::from_secs(3)
-                                        } else if msg.contains("DoesNotExist")
-                                            || msg.contains("NotSupported")
-                                        {
-                                            // Only invoke generic Device1.Connect() if ACL is not already up
-                                            let already_conn = dev_proxy
-                                                .get::<bool>("org.bluez.Device1", "Connected")
-                                                .unwrap_or(false);
-                                            if !already_conn {
-                                                let _: Result<(), _> = dev_proxy.method_call(
-                                                    "org.bluez.Device1",
-                                                    "Connect",
-                                                    (),
-                                                );
+                    if let Err(e) =
+                        thread::Builder::new()
+                            .name("cprx-bt-page".into())
+                            .spawn(move || {
+                                let delay = if let Ok(c) = Connection::new_system() {
+                                    let dev_proxy = c.with_proxy(
+                                        "org.bluez",
+                                        &dev_path,
+                                        Duration::from_millis(2500),
+                                    );
+                                    let res: Result<(), dbus::Error> = dev_proxy.method_call(
+                                        "org.bluez.Device1",
+                                        "ConnectProfile",
+                                        (IAP2_PHONE_UUID,),
+                                    );
+                                    match res {
+                                        Ok(()) => Duration::from_millis(1200),
+                                        Err(e) => {
+                                            let msg = e.to_string();
+                                            if msg.contains("InProgress") || msg.contains("busy") {
+                                                // ACL bring-up in flight -> retry fast
+                                                Duration::from_millis(150)
+                                            } else if msg.contains("UnknownObject") {
+                                                Duration::from_millis(300)
+                                            } else if msg.contains("Authentication") {
+                                                Duration::from_secs(3)
+                                            } else if msg.contains("DoesNotExist")
+                                                || msg.contains("NotSupported")
+                                            {
+                                                // Only invoke generic Device1.Connect() if ACL is not already up
+                                                let already_conn = dev_proxy
+                                                    .get::<bool>("org.bluez.Device1", "Connected")
+                                                    .unwrap_or(false);
+                                                if !already_conn {
+                                                    let _: Result<(), _> = dev_proxy.method_call(
+                                                        "org.bluez.Device1",
+                                                        "Connect",
+                                                        (),
+                                                    );
+                                                }
+                                                Duration::from_millis(250)
+                                            } else {
+                                                Duration::from_millis(wait_ms)
                                             }
-                                            Duration::from_millis(250)
-                                        } else {
-                                            Duration::from_millis(wait_ms)
                                         }
                                     }
+                                } else {
+                                    Duration::from_millis(wait_ms)
+                                };
+                                let final_delay = if imm.swap(false, Ordering::SeqCst) {
+                                    Duration::ZERO
+                                } else {
+                                    delay
+                                };
+                                if let Ok(mut g) = npa.lock() {
+                                    *g = Instant::now() + final_delay;
                                 }
-                            } else {
-                                Duration::from_millis(wait_ms)
-                            };
-                            let final_delay = if imm.swap(false, Ordering::SeqCst) {
-                                Duration::ZERO
-                            } else {
-                                delay
-                            };
-                            if let Ok(mut g) = npa.lock() {
-                                *g = Instant::now() + final_delay;
-                            }
-                            pif.store(false, Ordering::SeqCst);
-                        })
-                        .is_err()
+                                pif.store(false, Ordering::SeqCst);
+                            })
                     {
                         page_in_flight.store(false, Ordering::SeqCst);
+                        on_status(BtStatusEvent::Error(format!(
+                            "spawn cprx-bt-page thread failed: {e}"
+                        )));
                     }
                 } else if let Ok(mut g) = next_page_at.lock() {
                     *g = Instant::now() + Duration::from_millis(500);

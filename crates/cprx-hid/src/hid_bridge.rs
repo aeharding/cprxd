@@ -6,6 +6,7 @@ use crate::descriptors::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use crate::knob::{KnobButtons, KnobCoalescer};
 use crate::pll::VideoFramePll;
 use crate::resampler::{TouchContact, TouchResampler, TouchResamplerConfig};
+use crate::wake::WakeNotifier;
 use std::fs;
 use std::io;
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
@@ -126,6 +127,11 @@ pub trait HidOutputSink: Send + 'static {
     fn take_session_reset(&self) -> bool;
     /// Called when an incoming HID datagram fails UTF-8 or grammar/bounds validation.
     fn on_parse_error(&self, _raw: &[u8]) {}
+    /// Optional pollable wakeup handle signaled on HID ACK, session reset, or shutdown so
+    /// `hid_bridge` blocks in `poll`/`ppoll` with zero periodic ACK polling overhead.
+    fn wake_notifier(&self) -> Option<Arc<WakeNotifier>> {
+        None
+    }
 }
 
 fn mono_us() -> u64 {
@@ -220,8 +226,15 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
             let mut last_ack = sink.hid_ack_counter();
             let mut next_tick: Option<u64> = None;
             let mut buf = [0u8; 256];
+            let wake = sink.wake_notifier();
 
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.load(Ordering::Acquire) {
+                // Drain wake fd strictly BEFORE checking session_reset and hid_ack_counter so
+                // any signal arriving concurrently leaves wake fd readable (zero lost wakeups).
+                if let Some(ref w) = wake {
+                    w.drain();
+                }
+
                 if sink.take_session_reset() {
                     resampler.reset();
                     knob.reset();
@@ -229,7 +242,7 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
                     last_ack = sink.hid_ack_counter();
                 }
 
-                // Drain knob coalescer if an ACK arrived
+                // Drain knob coalescer immediately when an ACK arrived
                 let cur_ack = sink.hid_ack_counter();
                 if cur_ack != last_ack {
                     last_ack = cur_ack;
@@ -241,33 +254,56 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
                     }
                 }
 
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+
                 let now = mono_us();
-                // Tighten poll timeout to 2 ms while a stop-and-wait knob report is in flight so
-                // rapid rotary spins drain with <2 ms latency instead of up to 20 ms!
-                let base_timeout_us: u64 = if knob.is_inflight() { 2_000 } else { 20_000 };
+                // With an eventfd/pipe WakeNotifier, block with a long safety-net timeout when
+                // no 60 Hz touch tick is scheduled (0 idle/ACK polling wakeups; <0.2 ms ACK wake).
+                // Legacy mock sinks without a WakeNotifier fall back to 2 ms inflight / 20 ms idle.
+                let base_timeout_us: u64 = if wake.is_some() {
+                    if knob.is_inflight() {
+                        500_000
+                    } else {
+                        1_000_000
+                    }
+                } else if knob.is_inflight() {
+                    2_000
+                } else {
+                    20_000
+                };
                 let timeout_us: u64 = if let Some(t) = next_tick {
                     t.saturating_sub(now).min(base_timeout_us)
                 } else {
                     base_timeout_us
                 };
 
-                let mut pfd = libc::pollfd {
-                    fd: sock.as_raw_fd(),
-                    events: libc::POLLIN,
-                    revents: 0,
-                };
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: sock.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: wake.as_ref().map(|w| w.read_raw_fd()).unwrap_or(-1),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let nfds: libc::nfds_t = if wake.is_some() { 2 } else { 1 };
                 #[cfg(target_os = "linux")]
                 {
                     let ts = libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: (timeout_us * 1_000) as libc::c_long,
+                        tv_sec: (timeout_us / 1_000_000) as libc::time_t,
+                        tv_nsec: ((timeout_us % 1_000_000) * 1_000) as libc::c_long,
                     };
-                    let _ = unsafe { libc::ppoll(&mut pfd, 1, &ts, std::ptr::null()) };
+                    let _ = unsafe { libc::ppoll(pfds.as_mut_ptr(), nfds, &ts, std::ptr::null()) };
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
                     let timeout_ms = timeout_us.div_ceil(1_000) as libc::c_int;
-                    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+                    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
                 }
 
                 // Drain all queued Unix SOCK_DGRAM HID datagrams immediately (< 50 us edge latency)
@@ -449,10 +485,19 @@ mod tests {
 
     struct MockHidSink {
         state: Arc<MockHidState>,
+        wake: Option<Arc<WakeNotifier>>,
     }
 
     impl MockHidSink {
         fn new(accept: bool) -> (Self, Arc<MockHidState>) {
+            Self::new_inner(accept, None)
+        }
+
+        fn new_with_wake(accept: bool, wake: Arc<WakeNotifier>) -> (Self, Arc<MockHidState>) {
+            Self::new_inner(accept, Some(wake))
+        }
+
+        fn new_inner(accept: bool, wake: Option<Arc<WakeNotifier>>) -> (Self, Arc<MockHidState>) {
             let state = Arc::new(MockHidState {
                 accept_sends: AtomicBool::new(accept),
                 acks: std::sync::atomic::AtomicU32::new(0),
@@ -463,6 +508,7 @@ mod tests {
             (
                 Self {
                     state: Arc::clone(&state),
+                    wake,
                 },
                 state,
             )
@@ -490,6 +536,10 @@ mod tests {
 
         fn on_parse_error(&self, raw: &[u8]) {
             self.state.parse_errors.lock().unwrap().push(raw.to_vec());
+        }
+
+        fn wake_notifier(&self) -> Option<Arc<WakeNotifier>> {
+            self.wake.clone()
         }
     }
 
@@ -650,6 +700,78 @@ mod tests {
 
         stop.store(true, Ordering::SeqCst);
         thread::sleep(std::time::Duration::from_millis(30));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn event_driven_wake_notifier_drains_knob_acks_and_reset_without_polling() {
+        let dir = std::env::temp_dir().join(format!(
+            "cprx-hid-wake-{}-{}",
+            std::process::id(),
+            mono_us()
+        ));
+        let sock_path = dir.join("hid.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(WakeNotifier::new().expect("create WakeNotifier"));
+        let (sink, st) = MockHidSink::new_with_wake(true, Arc::clone(&wake));
+
+        spawn_hid_bridge(
+            &sock_path,
+            TouchResamplerConfig::default(),
+            0,
+            Arc::new(VideoFramePll::new()),
+            sink,
+            Arc::clone(&stop),
+        )
+        .unwrap();
+
+        let client = UnixDatagram::unbound().unwrap();
+
+        // Dispatch 1st detent (now inflight), queue 2nd detent while inflight.
+        client.send_to(b"K 0 0 0 0 0 1", &sock_path).unwrap();
+        wait_for_len(&st.knob_attempts, 1);
+        client.send_to(b"K 0 0 0 0 0 2", &sock_path).unwrap();
+        thread::sleep(std::time::Duration::from_millis(10));
+        assert_eq!(st.knob_attempts.lock().unwrap().len(), 1);
+
+        // With WakeNotifier attached, poll timeout is 500 ms inflight — signaling wake MUST flush
+        // the queued +2 detent well under 150 ms (proving eventfd/pipe wakeup, not polling).
+        let t0 = std::time::Instant::now();
+        st.acks.fetch_add(1, Ordering::Release);
+        wake.signal();
+        wait_for_len(&st.knob_attempts, 2);
+        let ack_wake_ms = t0.elapsed().as_millis();
+        assert!(
+            ack_wake_ms < 150,
+            "expected event-driven ACK wake < 150 ms (timeout=500 ms), got {ack_wake_ms} ms"
+        );
+        assert_eq!(
+            *st.knob_attempts.lock().unwrap(),
+            vec![([0, 0, 0, 1], true), ([0, 0, 0, 2], true)]
+        );
+
+        // Session reset signaled via wake clears inflight immediately even without another ACK.
+        st.reset.store(true, Ordering::Release);
+        wake.signal();
+        thread::sleep(std::time::Duration::from_millis(15));
+        client.send_to(b"K 0 0 0 0 0 -1", &sock_path).unwrap();
+        wait_for_len(&st.knob_attempts, 3);
+        assert_eq!(st.knob_attempts.lock().unwrap()[2], ([0, 0, 0, 0xff], true));
+
+        // Shutdown via wake removes the socket well under the 1000 ms idle safety-net timeout.
+        let t_stop = std::time::Instant::now();
+        stop.store(true, Ordering::SeqCst);
+        wake.signal();
+        for _ in 0..40 {
+            if !sock_path.exists() {
+                break;
+            }
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(
+            !sock_path.exists() && t_stop.elapsed().as_millis() < 250,
+            "hid_bridge did not exit promptly on wake-signaled shutdown"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

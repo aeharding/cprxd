@@ -33,7 +33,9 @@ getrandom = "0.2"
 zeroize = { version = "1", features = ["derive"] }
 subtle = { version = "2", default-features = false }
 dbus = "0.9"
-symphonia-core = { version = "0.5", default-features = false }
+# Enable `opt-simd-neon` so symphonia-core uses rustfft-backed MDCT instead of embedding
+# 516 KiB of unused static FFT_TWIDDLE_TABLE_{2048..65536} arrays into ELF `.data`.
+symphonia-core = { version = "0.5", default-features = false, features = ["opt-simd-neon"] }
 symphonia-codec-aac = { version = "0.5", default-features = false }
 opus-pure = "0.2"
 

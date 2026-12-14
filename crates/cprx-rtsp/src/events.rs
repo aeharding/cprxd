@@ -13,6 +13,7 @@ use crate::rtsp_wire::{
 use cprx_hap::HapError;
 use cprx_hap::hkdf::derive_event_keys;
 use cprx_hap::stream::HapStreamCipher;
+use cprx_hid::wake::WakeNotifier;
 use std::collections::VecDeque;
 use std::io;
 use std::os::unix::io::AsRawFd;
@@ -53,10 +54,15 @@ struct EventQueueState {
 pub struct ReverseEventSender {
     inner: Arc<(Mutex<EventQueueState>, Condvar)>,
     hid_acks: Arc<AtomicU32>,
+    hid_ack_wake: Option<Arc<WakeNotifier>>,
 }
 
 impl ReverseEventSender {
     pub fn new() -> Self {
+        Self::new_with_wake(None)
+    }
+
+    pub fn new_with_wake(hid_ack_wake: Option<Arc<WakeNotifier>>) -> Self {
         Self {
             inner: Arc::new((
                 Mutex::new(EventQueueState {
@@ -69,6 +75,7 @@ impl ReverseEventSender {
                 Condvar::new(),
             )),
             hid_acks: Arc::new(AtomicU32::new(0)),
+            hid_ack_wake,
         }
     }
 
@@ -256,12 +263,13 @@ pub fn spawn_reverse_event_channel(
     ac_vo_enabled: bool,
     stop: Arc<SessionStopSignal>,
     liveness: Arc<SessionLiveness>,
+    hid_ack_wake: Option<Arc<WakeNotifier>>,
 ) -> io::Result<(u16, ReverseEventSender)> {
     let listener = bind_dual_stack_tcp(0)?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
 
-    let sender = ReverseEventSender::new();
+    let sender = ReverseEventSender::new_with_wake(hid_ack_wake);
     let sender_t = sender.clone();
 
     thread::Builder::new()
@@ -349,6 +357,9 @@ pub fn spawn_reverse_event_channel(
                         liveness.record_event_ack(Instant::now());
                         if is_hid {
                             sender_t.hid_acks.fetch_add(1, Ordering::Release);
+                            if let Some(ref w) = sender_t.hid_ack_wake {
+                                w.signal();
+                            }
                         }
                     }
                     Ok(None) => {
@@ -437,6 +448,7 @@ mod tests {
             false,
             Arc::clone(&stop),
             Arc::clone(&liveness),
+            None,
         )
         .unwrap();
 
@@ -468,5 +480,83 @@ mod tests {
             "unexpected event drop reason: {:?}",
             stop.reason()
         );
+    }
+
+    #[test]
+    fn event_channel_signals_wake_notifier_immediately_on_hid_ack() {
+        use cprx_hap::hkdf::ChannelKeys;
+        use std::net::TcpStream;
+
+        let secret = [0x5au8; 32];
+        let stop = Arc::new(SessionStopSignal::new());
+        let liveness = Arc::new(SessionLiveness::new(Instant::now()));
+        let wake = Arc::new(WakeNotifier::new().expect("create WakeNotifier"));
+        let (port, tx) = spawn_reverse_event_channel(
+            secret,
+            false,
+            Arc::clone(&stop),
+            Arc::clone(&liveness),
+            Some(Arc::clone(&wake)),
+        )
+        .unwrap();
+
+        let peer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        peer.set_write_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        for _ in 0..40 {
+            if tx.is_connected() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(tx.is_connected());
+
+        // Peer uses the swapped Event HAP keys (peer reads with server_write_key, writes with server_read_key).
+        let acc_keys = derive_event_keys(&secret);
+        let peer_keys = ChannelKeys {
+            server_read_key: acc_keys.server_write_key,
+            server_write_key: acc_keys.server_read_key,
+        };
+        let peer_handle = thread::spawn(move || {
+            let mut peer_conn = RtspConn::new(peer);
+            peer_conn.upgrade_hap(HapStreamCipher::new(peer_keys));
+            let req = peer_conn
+                .read_request()
+                .expect("read encrypted POST /command")
+                .expect("expected request");
+            assert_eq!(req.method, "POST");
+            assert_eq!(req.uri, "/command");
+            let cseq = req.cseq();
+            let resp = format!("RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nContent-Length: 0\r\n\r\n");
+            peer_conn
+                .write_all_rtsp(resp.as_bytes())
+                .expect("write 200 OK");
+            // Keep socket open briefly until test finishes reading wake
+            thread::sleep(Duration::from_millis(50));
+        });
+
+        assert!(tx.send_hid_report("knob-uuid", &[0, 0, 0, 1]));
+
+        let mut pfd = libc::pollfd {
+            fd: wake.read_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let t0 = Instant::now();
+        let rc = unsafe { libc::poll(&mut pfd, 1, 1000) };
+        let elapsed_ms = t0.elapsed().as_millis();
+        assert_eq!(rc, 1, "expected WakeNotifier fd to become readable on ACK");
+        assert_ne!(pfd.revents & libc::POLLIN, 0);
+        assert!(
+            elapsed_ms < 250,
+            "expected immediate wake on HID 200 OK, got {elapsed_ms} ms"
+        );
+        assert_eq!(tx.hid_ack_count(), 1);
+        wake.drain();
+
+        stop.trigger(StopReason::DaemonShutdown);
+        tx.close();
+        peer_handle.join().unwrap();
     }
 }

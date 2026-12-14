@@ -1,0 +1,1110 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Integration & unit tests for the `cprxd` session coordinator, Continuity IPC loop,
+//! RTSP callbacks, HID sink observability, phone-time tracking, and OEM icon caching.
+
+use super::rtsp_callbacks::snapshot_from_wire_modes;
+use super::*;
+use crate::airplay_features_for_config;
+use crate::config::BtCoexMode;
+use crate::ipc::{
+    ContinuityCommand, ContinuityEnvelope, ContinuityEvent, Entity, OemIconDescriptor,
+    PhoneTimeSample, SpeechMode, SpeechState, TimeObservationSource,
+};
+use cprx_hid::descriptors::{HID_KNOB_UUID, HID_TOUCH_UUID};
+use cprx_hid::hid_bridge::HidOutputSink;
+use cprx_rtsp::bplist;
+use cprx_rtsp::events::ReverseEventSender;
+use cprx_rtsp::server::{RtspCallbacks, WireModesState};
+
+#[test]
+fn oem_return_icon_preserves_call_tbt_speech_and_audio() {
+    let modes = WireModesState {
+        screen_entity: 1,
+        screen_permanent: 1,
+        main_audio_entity: 1,
+        main_audio_permanent: 2,
+        speech_entity: 1,
+        speech_mode: 1,
+        phone_call_entity: 1,
+        turn_by_turn_entity: 1,
+    };
+    let snap = snapshot_from_wire_modes(&modes, true);
+    assert_eq!(snap.screen_owner, Entity::Accessory);
+    assert_eq!(snap.screen_permanent_owner, Entity::Accessory);
+    assert!(!snap.screen_borrowed);
+    assert_eq!(snap.main_audio_owner, Entity::Controller);
+    assert_eq!(snap.main_audio_permanent_owner, Entity::Accessory);
+    assert!(snap.main_audio_borrowed);
+    assert_eq!(snap.phone_call, Some(Entity::Controller));
+    assert_eq!(snap.turn_by_turn, Some(Entity::Controller));
+    assert_eq!(
+        snap.speech,
+        Some(SpeechState {
+            entity: Entity::Controller,
+            mode: SpeechMode::Speaking,
+        })
+    );
+}
+
+#[test]
+fn explicit_disconnect_suppresses_indefinitely_until_connect_session_while_pairing_stays_bounded() {
+    let dir = std::env::temp_dir().join(format!("cprx-p03-test-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let store = Arc::new(Mutex::new(
+        PairingStore::load_or_init(&dir.join("homekit.json")).unwrap(),
+    ));
+    let st = SharedRuntimeState::new(
+        EnvConfig::from_env(),
+        Arc::new(AtomicBool::new(false)),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        store,
+        ActiveSessionControl::new(),
+    );
+
+    // 1) Standalone explicit DisconnectSession arms indefinite user_disconnected suppression
+    assert!(!st.is_mdns_autoconnect_suppressed());
+    st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+        clear_bt_last: false,
+        bt_mac: Some("02:11:22:33:44:99".into()),
+    });
+    assert!(st.is_user_disconnected());
+    assert!(st.is_mdns_autoconnect_suppressed());
+
+    // Opening and canceling SetPairingMode afterward MUST NOT drop user_disconnected!
+    st.set_pairing_mode_for(true, Duration::from_secs(60));
+    assert!(st.is_mdns_autoconnect_suppressed());
+    st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: false });
+    assert!(st.is_user_disconnected());
+    assert!(st.is_mdns_autoconnect_suppressed());
+
+    // Explicit ConnectSession clears user_disconnected immediately!
+    st.handle_continuity_command(ContinuityCommand::ConnectSession {
+        bt_mac: Some("02:11:22:33:44:99".into()),
+    });
+    assert!(!st.is_user_disconnected());
+    assert!(!st.is_mdns_autoconnect_suppressed());
+
+    // 2) Pair New Phone sequence: SetPairingMode(true) -> DisconnectSession -> SetPairingMode(false)
+    //    MUST stay a bounded pairing hold and clear cleanly when pairing exits!
+    st.set_pairing_mode_for(true, Duration::from_secs(60));
+    st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+        clear_bt_last: false,
+        bt_mac: Some("02:11:22:33:44:99".into()),
+    });
+    assert!(!st.is_user_disconnected());
+    assert!(st.is_mdns_autoconnect_suppressed());
+    st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: false });
+    assert!(!st.is_mdns_autoconnect_suppressed());
+
+    // 3) Clear via fresh WifiCredentialsSent helper
+    st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+        clear_bt_last: false,
+        bt_mac: None,
+    });
+    assert!(st.is_user_disconnected());
+    st.clear_mdns_autoconnect_suppression();
+    assert!(!st.is_mdns_autoconnect_suppressed());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ios_wire_15_18_26_fixture_verifies_duck_db_opus_48k_radio_priority_and_pairing_rpcs() {
+    use cprx_media::codecs::{AudioFormatSpec, DownlinkDecoder, UplinkEncoder};
+    use cprx_media::mixer::{MixerCore, MixerLane, db_to_linear};
+
+    let raw_fixture = include_str!("../../../../fixtures/ios_wire_15_18_26.json");
+    let doc: serde_json::Value =
+        serde_json::from_str(raw_fixture).expect("valid ios_wire_15_18_26.json fixture");
+
+    // 1. Verify iOS 15/18/26 duckAudio dB -> linear gain conversion against MixerCore
+    for case in doc["duck_audio_cases"].as_array().unwrap() {
+        let db = case["volume_db"].as_f64().unwrap();
+        let dur_ms = case["duration_ms"].as_f64().unwrap();
+        let min_lin = case["expected_linear_min"].as_f64().unwrap() as f32;
+        let max_lin = case["expected_linear_max"].as_f64().unwrap() as f32;
+
+        let lin = db_to_linear(db);
+        assert!(
+            lin >= min_lin && lin <= max_lin,
+            "db_to_linear({db}) = {lin:.4} not in [{min_lin}, {max_lin}]"
+        );
+
+        let mut mixer = MixerCore::new(false);
+        mixer.on_duck_audio(db, dur_ms, 1_000);
+        // Feed steady 10_000 media tone and advance past ramp duration (250 ms = 12_000 frames)
+        let tone = vec![10_000i16; 480 * 2];
+        let mut out = vec![0i16; 480 * 2];
+        for step in 0..35u64 {
+            mixer.push_pcm(MixerLane::Media, &tone, 1_000 + step * 10);
+            let _ = mixer.mix_period(&mut out, 1_000 + step * 10);
+        }
+        let measured = f32::from(out[out.len() - 2]) / 10_000.0;
+        assert!(
+            measured >= min_lin && measured <= max_lin,
+            "duckAudio {db} dB ({}): measured linear {measured:.4} not in [{min_lin}, {max_lin}]",
+            case["ios_family"]
+        );
+    }
+
+    // 2. Verify iOS 15/18/26 48 kHz omitted-spf (20 ms & 40 ms) and 24 kHz Opus decoding
+    for case in doc["opus_48k_cases"].as_array().unwrap() {
+        let mask = case["audio_format_mask"].as_u64().unwrap();
+        let spf = case["spf_header"].as_u64().unwrap() as u32;
+        let rate = case["sample_rate_hz"].as_u64().unwrap() as u32;
+        let enc_samples = case["encode_frame_samples"].as_u64().unwrap() as usize;
+
+        let spec = AudioFormatSpec::from_airplay_mask(mask).expect("valid Opus mask");
+        assert_eq!(spec.sample_rate, rate);
+        let mut enc = UplinkEncoder::new(spec, enc_samples as u32).unwrap();
+        let mut dec = DownlinkDecoder::new(spec, spf).unwrap();
+
+        let pcm_in: Vec<i16> = (0..enc_samples)
+            .map(|i| (((i * 37) % 200) as i16 - 100) * 80)
+            .collect();
+        let mut opus_pkt = Vec::new();
+        enc.encode(&pcm_in, &mut opus_pkt).unwrap();
+        assert!(!opus_pkt.is_empty());
+
+        let mut decoded_pcm = Vec::new();
+        dec.decode(&opus_pkt, &mut decoded_pcm).unwrap();
+        assert_eq!(
+            decoded_pcm.len(),
+            enc_samples.min(960),
+            "Opus case {} decoded unexpected sample count",
+            case["ios_family"]
+        );
+    }
+
+    // 3. Verify RadioPriority edges under --bt-coex-path=none (ZERO sysfs touches!)
+    let dir = std::env::temp_dir().join(format!("cprx-ios-fix-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    cprx_iap2::bt_cache::write_bt_last(&cfg.bt_cache_path, "02:11:22:33:44:55").unwrap();
+
+    let mut store_init = PairingStore::load_or_init(&cfg.homekit_path).unwrap();
+    let pk1 = PairingStore::generate_fresh(dir.join("k1.bin"))
+        .unwrap()
+        .public_key_bytes();
+    let pk2 = PairingStore::generate_fresh(dir.join("k2.bin"))
+        .unwrap()
+        .public_key_bytes();
+    store_init
+        .upsert_controller("11111111-1111-4111-8111-111111111111".into(), pk1)
+        .unwrap();
+    store_init
+        .upsert_controller("22222222-2222-4222-8222-222222222222".into(), pk2)
+        .unwrap();
+    assert_eq!(store_init.paired_count(), 2);
+
+    let store = Arc::new(Mutex::new(store_init));
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = SharedRuntimeState::new(
+        cfg.clone(),
+        Arc::clone(&stop),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        Arc::clone(&store),
+        ActiveSessionControl::new(),
+    );
+
+    let mut last_wd_gen = 0u32;
+    for step in doc["radio_priority_edges"].as_array().unwrap() {
+        let action = step["action"].as_str().unwrap();
+        let expected = step["expected_wifi_priority"].as_bool();
+        match action {
+            "mdns_ctrl_found" => {
+                let (g, tr) = st
+                    .bt_coex
+                    .enter_off_if_needed("mdns_ctrl_found", &stop, || false);
+                last_wd_gen = g.unwrap();
+                if tr {
+                    st.emit_radio_priority(true);
+                }
+            }
+            "connect_watchdog" => {
+                if st
+                    .bt_coex
+                    .restore_if_gen(last_wd_gen, "connect_watchdog", || false)
+                {
+                    log::inc_coex_watchdog();
+                    st.emit_radio_priority(false);
+                }
+            }
+            "post_wifi_creds" => {
+                let g = st.bt_coex.allocate_handoff_gen();
+                let (run_wd, tr) =
+                    st.bt_coex
+                        .set_off_for_handoff(g, "post_wifi_creds", &stop, || false);
+                assert!(run_wd);
+                if tr {
+                    st.emit_radio_priority(true);
+                }
+            }
+            "session_live" => {
+                if st.bt_coex.enter_session_live(&stop) {
+                    st.emit_radio_priority(true);
+                }
+            }
+            "set_pairing_mode_true" => {
+                st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: true });
+            }
+            "set_pairing_mode_false" => {
+                st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: false });
+            }
+            "session_ended" => {
+                st.restore_bt_coex("session_ended");
+            }
+            other => panic!("unexpected radio_priority_edges action {other}"),
+        }
+        let drained = st.continuity_out.drain_all();
+        let got = drained.into_iter().find_map(|ev| match ev {
+            ContinuityEvent::RadioPriority { wifi_priority } => Some(wifi_priority),
+            _ => None,
+        });
+        assert_eq!(got, expected, "RadioPriority mismatch on action '{action}'");
+    }
+
+    // 4. Verify ForgetDevice removes target controller & bt-last.txt, suppresses mDNS
+    st.handle_continuity_command(ContinuityCommand::ForgetDevice {
+        bt_mac: Some("02:11:22:33:44:55".into()),
+        controller_id: Some("11111111-1111-4111-8111-111111111111".into()),
+    });
+    assert!(st.is_mdns_autoconnect_suppressed());
+    assert!(!cfg.bt_cache_path.exists());
+    assert_eq!(store.lock().unwrap().paired_count(), 1);
+    assert!(
+        store
+            .lock()
+            .unwrap()
+            .find_controller("22222222-2222-4222-8222-222222222222")
+            .is_some()
+    );
+
+    // 5. Verify ClearPairings clears ALL remaining controllers from PairingStore
+    st.handle_continuity_command(ContinuityCommand::ClearPairings);
+    assert_eq!(store.lock().unwrap().paired_count(), 0);
+    let reloaded = PairingStore::load_existing(&cfg.homekit_path).unwrap();
+    assert_eq!(reloaded.paired_count(), 0);
+
+    // 6. Verify DumpDiag emits bounded DiagDump (< 16 KiB) with recorded flight ring entries
+    log::emit_boot_stage("fixture_diag_marker", Some("ok"));
+    st.continuity_out.drain_all();
+    st.handle_continuity_command(ContinuityCommand::DumpDiag);
+    let diag_ev = st
+        .continuity_out
+        .drain_all()
+        .into_iter()
+        .find(|ev| matches!(ev, ContinuityEvent::DiagDump { .. }))
+        .expect("DumpDiag must emit ContinuityEvent::DiagDump");
+    let line = ContinuityEnvelope::event(999, diag_ev.clone())
+        .to_ndjson_line()
+        .expect("DiagDump line must stay <= 16 KiB");
+    assert!(line.len() <= crate::ipc::MAX_IPC_LINE_BYTES);
+    assert!(line.contains("fixture_diag_marker"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_pairing_mode_suppresses_rtsp_tcp_reconnect_expires_on_timeout_and_logs() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+
+    let dir = std::env::temp_dir().join(format!("cprx-pair-hold-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.json");
+    let store = Arc::new(Mutex::new(
+        PairingStore::load_or_init(&cfg.homekit_path).unwrap(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let session_ctl = ActiveSessionControl::new();
+
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::clone(&stop),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        Arc::clone(&store),
+        session_ctl.clone(),
+    );
+    let rtsp_cb = Arc::new(DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    });
+    assert!(!rtsp_cb.should_suppress_incoming_session());
+
+    let free_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    cprx_rtsp::server::spawn_rtsp_server(
+        free_port,
+        0,
+        Arc::clone(&store),
+        None,
+        Arc::clone(&rtsp_cb) as Arc<dyn RtspCallbacks>,
+        session_ctl,
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    // 1) Simulate live Wi-Fi priority, then enter SetPairingMode(true) with short 120 ms timeout
+    assert!(st.bt_coex.enter_session_live(&stop));
+    st.set_pairing_mode_for(true, Duration::from_millis(120));
+
+    assert!(st.is_mdns_autoconnect_suppressed());
+    assert!(rtsp_cb.should_suppress_incoming_session());
+    let evs = st.continuity_out.drain_all();
+    assert!(evs.contains(&ContinuityEvent::RadioPriority {
+        wifi_priority: false
+    }));
+
+    // 2) Real TCP reconnect to RTSP port MUST be dropped immediately while pairing_mode=true
+    let mut peer = TcpStream::connect(("127.0.0.1", free_port)).unwrap();
+    peer.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let _ = peer.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+    let mut buf = [0u8; 64];
+    let closed = match peer.read(&mut buf) {
+        Ok(0) => true,
+        Err(_) => true,
+        Ok(_) => false,
+    };
+    assert!(
+        closed,
+        "incoming RTSP TCP MUST be refused during pairing_mode=true"
+    );
+
+    let diag = log::snapshot_diag(0);
+    assert!(
+        diag.lines.iter().any(
+            |l| l.contains("pairing_mode=true: suppressing CarPlay auto-reconnect source=rtsp")
+        ),
+        "expected RTSP suppression marker in flight recorder: {:?}",
+        diag.lines
+    );
+
+    // 3) After bounded pairing timeout expires, suppression MUST clear and OPTIONS returns 200 OK
+    thread::sleep(Duration::from_millis(150));
+    assert!(!st.is_mdns_autoconnect_suppressed());
+    assert!(!rtsp_cb.should_suppress_incoming_session());
+
+    let mut peer2 = TcpStream::connect(("127.0.0.1", free_port)).unwrap();
+    peer2
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    peer2
+        .write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+        .unwrap();
+    let n = peer2.read(&mut buf).unwrap();
+    assert!(
+        std::str::from_utf8(&buf[..n])
+            .unwrap_or("")
+            .starts_with("RTSP/1.0 200 OK"),
+        "RTSP server MUST accept connections again after pairing timeout expires"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn phone_time_tracks_sources_independently_replays_when_live_and_invalidates_on_teardown() {
+    let dir = std::env::temp_dir().join(format!("cprxd-phone-time-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env_and_args(&[]).unwrap();
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+
+    let store = Arc::new(Mutex::new(
+        PairingStore::load_or_init(&cfg.homekit_path).unwrap(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let session_ctl = ActiveSessionControl::new();
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::clone(&stop),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        store,
+        session_ctl,
+    );
+    let rtsp_cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+
+    // 1) Teardown with no prior time observations emits NO spurious valid=false TimeObservation
+    rtsp_cb.on_session_ended("idle_test");
+    let idle_evs = st.continuity_out.drain_all();
+    assert!(
+        !idle_evs
+            .iter()
+            .any(|e| matches!(e, ContinuityEvent::TimeObservation { .. })),
+        "must not emit spurious time_observation on teardown when none was ever observed"
+    );
+
+    // 2) Record two independent sources (order reversed to verify deterministic replay sorting)
+    let ts_sample = PhoneTimeSample {
+        source: TimeObservationSource::AirplayTimesync,
+        observed_mono_ms: 2000,
+        utc_ms: 1_765_315_200_123,
+        utc_offset_min: None,
+        dst_offset_min: None,
+        uncertainty_ms: Some(4),
+    };
+    let iap2_sample = PhoneTimeSample {
+        source: TimeObservationSource::Iap2DeviceTime,
+        observed_mono_ms: 2010,
+        utc_ms: 1_765_315_200_000,
+        utc_offset_min: Some(-300),
+        dst_offset_min: Some(60),
+        uncertainty_ms: Some(1000),
+    };
+    st.record_phone_time(ts_sample);
+    st.record_phone_time(iap2_sample);
+
+    let emitted = st.continuity_out.drain_all();
+    assert_eq!(emitted, vec![ts_sample.to_event(), iap2_sample.to_event()]);
+
+    // 3) Late-joining control.sock client receives deterministic replay ONLY when session is active
+    let init_idle = st.initial_control_events_inner(false);
+    assert_eq!(init_idle.len(), 1);
+    assert!(matches!(
+        init_idle[0],
+        ContinuityEvent::RadioPriority { .. }
+    ));
+
+    let init = st.initial_control_events_inner(true);
+    assert_eq!(init.len(), 4);
+    assert!(matches!(init[0], ContinuityEvent::RadioPriority { .. }));
+    assert!(matches!(
+        init[1],
+        ContinuityEvent::SessionState {
+            connected: true,
+            ..
+        }
+    ));
+    assert_eq!(init[2], iap2_sample.to_event());
+    assert_eq!(init[3], ts_sample.to_event());
+
+    // 4) Single-source invalidation clears only that source and is idempotent on repeat
+    st.invalidate_phone_time_source(TimeObservationSource::AirplayTimesync);
+    st.invalidate_phone_time_source(TimeObservationSource::AirplayTimesync);
+    let inv1 = st.continuity_out.drain_all();
+    assert_eq!(inv1.len(), 1);
+    assert!(matches!(
+        inv1[0],
+        ContinuityEvent::TimeObservation {
+            source: TimeObservationSource::AirplayTimesync,
+            valid: false,
+            utc_ms: None,
+            utc_offset_min: None,
+            dst_offset_min: None,
+            uncertainty_ms: None,
+            ..
+        }
+    ));
+
+    // Remaining iAP2 source is still replayed to new clients
+    let init2 = st.initial_control_events_inner(true);
+    assert_eq!(init2.len(), 3);
+    assert_eq!(init2[2], iap2_sample.to_event());
+
+    // 5) Session teardown emits valid=false for remaining active source BEFORE SessionState(false)
+    //    and clears cache so subsequent clients see zero stale phone time.
+    rtsp_cb.on_session_ended("teardown");
+    let end_evs = st.continuity_out.drain_all();
+    let inv_pos = end_evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ContinuityEvent::TimeObservation {
+                    source: TimeObservationSource::Iap2DeviceTime,
+                    valid: false,
+                    utc_ms: None,
+                    ..
+                }
+            )
+        })
+        .expect("expected valid=false TimeObservation for iap2_device_time on teardown");
+    let disc_pos = end_evs
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                ContinuityEvent::SessionState {
+                    connected: false,
+                    ..
+                }
+            )
+        })
+        .expect("expected SessionState(false) on teardown");
+    assert!(inv_pos < disc_pos);
+
+    let after_end = st.initial_control_events_inner(true);
+    assert!(
+        !after_end
+            .iter()
+            .any(|e| matches!(e, ContinuityEvent::TimeObservation { .. })),
+        "cache must be empty after teardown"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn explicit_disconnect_refuses_rtsp_and_clears_ctrl_inviter_until_connect_session() {
+    use cprx_rtsp::mdns::CarPlayCtrlPeer;
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+
+    let dir = std::env::temp_dir().join(format!("cprx-disc-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.json");
+    let store = Arc::new(Mutex::new(
+        PairingStore::load_or_init(&cfg.homekit_path).unwrap(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let session_ctl = ActiveSessionControl::new();
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::clone(&stop),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        Arc::clone(&store),
+        session_ctl.clone(),
+    );
+
+    // Mock `_carplay-ctrl._tcp` peer HTTP listener
+    let ctrl_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ctrl_port = ctrl_listener.local_addr().unwrap().port();
+    ctrl_listener.set_nonblocking(true).unwrap();
+    let invite_hits = Arc::new(AtomicU32::new(0));
+    let hits_t = Arc::clone(&invite_hits);
+    let stop_t = Arc::clone(&stop);
+    let _ctrl_srv = thread::spawn(move || {
+        while !stop_t.load(Ordering::Relaxed) {
+            match ctrl_listener.accept() {
+                Ok((mut s, _)) => {
+                    hits_t.fetch_add(1, Ordering::SeqCst);
+                    let mut b = [0u8; 256];
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                    let _ = s.read(&mut b);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                }
+                Err(_) => thread::sleep(Duration::from_millis(10)),
+            }
+        }
+    });
+
+    let st_sup = Arc::clone(&st);
+    let inviter = CarPlayCtrlInviter::spawn(
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        0,
+        session_ctl.clone(),
+        Arc::clone(&stop),
+        move || st_sup.is_mdns_autoconnect_suppressed(),
+        |_| {},
+    );
+    st.set_ctrl_inviter(inviter.clone());
+
+    let rtsp_cb = Arc::new(DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    });
+    let rtsp_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    cprx_rtsp::server::spawn_rtsp_server(
+        rtsp_port,
+        0,
+        Arc::clone(&store),
+        None,
+        Arc::clone(&rtsp_cb) as Arc<dyn RtspCallbacks>,
+        session_ctl,
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    let peer = CarPlayCtrlPeer {
+        instance: "BenchSE._carplay-ctrl._tcp.local".into(),
+        bt_id: None,
+        port: ctrl_port,
+        addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    };
+
+    // 1) Explicit DisconnectSession wipes cached peers and suppresses BOTH RTSP and
+    //    CarPlayCtrlInviter (even if another peer discovery races in while suppressed).
+    inviter.pause_for(Duration::from_millis(50));
+    inviter.on_peer(peer.clone());
+    st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+        clear_bt_last: false,
+        bt_mac: Some("02:11:22:33:44:99".into()),
+    });
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        invite_hits.load(Ordering::SeqCst),
+        0,
+        "CarPlayCtrlInviter must not invite cached peer after DisconnectSession"
+    );
+    // Even a fresh peer fed directly into inviter while user_disconnected=true must not fire.
+    inviter.on_peer(peer.clone());
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        invite_hits.load(Ordering::SeqCst),
+        0,
+        "CarPlayCtrlInviter must stay suppressed while user_disconnected=true"
+    );
+    st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+        clear_bt_last: false,
+        bt_mac: Some("02:11:22:33:44:99".into()),
+    });
+
+    let mut tcp = TcpStream::connect(("127.0.0.1", rtsp_port)).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_millis(400)))
+        .unwrap();
+    let _ = tcp.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n");
+    let mut buf = [0u8; 64];
+    let refused = matches!(tcp.read(&mut buf), Ok(0) | Err(_));
+    assert!(
+        refused,
+        "RTSP must refuse reconnect while user_disconnected"
+    );
+
+    let diag = log::snapshot_diag(0);
+    assert!(
+        diag.lines
+            .iter()
+            .any(|l| l.contains("user_disconnected=true: suppressing CarPlay auto-reconnect")),
+        "expected user_disconnected suppression marker in flight recorder: {:?}",
+        diag.lines
+    );
+
+    // 2) ConnectSession clears suppression without firing stale pre-disconnect cache;
+    //    RTSP returns 200 OK & new peer discovery invites immediately after probe closes!
+    st.handle_continuity_command(ContinuityCommand::ConnectSession { bt_mac: None });
+    thread::sleep(Duration::from_millis(120));
+    assert_eq!(
+        invite_hits.load(Ordering::SeqCst),
+        0,
+        "stale pre-disconnect peer must have been cleared by DisconnectSession"
+    );
+    let mut tcp2 = TcpStream::connect(("127.0.0.1", rtsp_port)).unwrap();
+    tcp2.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    tcp2.write_all(b"OPTIONS * RTSP/1.0\r\nCSeq: 1\r\n\r\n")
+        .unwrap();
+    let n = tcp2.read(&mut buf).unwrap();
+    assert!(
+        std::str::from_utf8(&buf[..n])
+            .unwrap_or("")
+            .starts_with("RTSP/1.0 200 OK")
+    );
+    // Close the pre-auth OPTIONS probe -> on_rtsp_closed(false) clears handshake invite pause!
+    drop(tcp2);
+
+    inviter.on_peer(peer);
+    for _ in 0..40 {
+        if invite_hits.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        invite_hits.load(Ordering::SeqCst) > 0,
+        "CarPlayCtrlInviter must invite again after ConnectSession"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hid_bridge_sink_returns_false_when_idle_and_logs_drops_and_parse_errors_rate_limited() {
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-hid-obs-test-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::create_dir_all(&dir);
+    let mut cfg = EnvConfig::from_env();
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    let store = Arc::new(Mutex::new(
+        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = SharedRuntimeState::new(
+        cfg,
+        stop,
+        "02:11:22:33:44:57".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x57],
+        "02:11:22:33:44:57".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x57],
+        store,
+        ActiveSessionControl::new(),
+    );
+    let sink = HidBridgeSink {
+        state: Arc::clone(&st),
+    };
+    assert!(sink.wake_notifier().is_some());
+
+    // No active session -> both touch & knob MUST return false (never wedging KnobCoalescer).
+    assert!(!sink.send_knob_report(&[0, 0, 0, 1]));
+    assert!(!sink.send_touch_report(&[1, 0, 0, 0, 0]));
+    assert!(!sink.send_knob_report(&[0, 0, 0, 2]));
+    sink.on_parse_error(b"M keyframe\x00bad");
+    sink.on_parse_error(b"T 1 999 240");
+
+    let diag = log::snapshot_diag(0);
+    assert!(
+        diag.lines
+            .iter()
+            .any(|l| l.contains("HID_DROP_NO_SESSION: kind=knob suppressed=0")),
+        "expected HID_DROP_NO_SESSION marker in flight recorder: {:?}",
+        diag.lines
+    );
+    assert!(
+        diag.lines
+            .iter()
+            .any(|l| l.contains("HID_PARSE_ERR: len=14 preview=\"M keyframe.bad\" suppressed=0")),
+        "expected sanitized HID_PARSE_ERR marker in flight recorder: {:?}",
+        diag.lines
+    );
+    // Verify rate limiter suppressed back-to-back repeats instead of spamming.
+    let limits = st.hid_log_limits.lock().unwrap();
+    assert_eq!(limits.suppressed_drops, 2);
+    assert_eq!(limits.suppressed_parse_errs, 1);
+    drop(limits);
+
+    // Verify ReverseEventSender::send_hid_report returns true while open and false after close.
+    let tx = ReverseEventSender::new();
+    assert!(tx.send_hid_report(HID_KNOB_UUID, &[0, 0, 0, 1]));
+    assert!(tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0, 0, 0, 0], true));
+    tx.close();
+    assert!(!tx.send_hid_report(HID_KNOB_UUID, &[0, 0, 0, 1]));
+    assert!(!tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0, 0, 0, 0], true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn oem_icons_monotonic_gen_invalidates_info_cache_and_logs_empty_ready_err() {
+    use crate::oem_icons::png_crc32;
+
+    fn make_valid_png_with_idat(px: u32, payload_byte: u8) -> Vec<u8> {
+        let mut out = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(b"IHDR");
+        ihdr.extend_from_slice(&px.to_be_bytes());
+        ihdr.extend_from_slice(&px.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+        out.extend_from_slice(&13u32.to_be_bytes());
+        out.extend_from_slice(&ihdr);
+        out.extend_from_slice(&png_crc32(&ihdr).to_be_bytes());
+
+        let idat = [b'I', b'D', b'A', b'T', 0x78, 0x9c, payload_byte, 0x00, 0x01];
+        out.extend_from_slice(&((idat.len() - 4) as u32).to_be_bytes());
+        out.extend_from_slice(&idat);
+        out.extend_from_slice(&png_crc32(&idat).to_be_bytes());
+
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(b"IEND");
+        out.extend_from_slice(&png_crc32(b"IEND").to_be_bytes());
+        out
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-oem-gen-test-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    cfg.oem_icon_dir = dir.join("empty-assets");
+    assert!(!cfg.advertise_aac_lc, "AAC-LC 102 must default off");
+    assert_eq!(
+        airplay_features_for_config(false) & crate::AIRPLAY_FEATURE_AUDIO_AAC_LC,
+        0
+    );
+    assert_ne!(
+        airplay_features_for_config(true) & crate::AIRPLAY_FEATURE_AUDIO_AAC_LC,
+        0
+    );
+
+    let store = Arc::new(Mutex::new(
+        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
+    ));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::new(AtomicBool::new(false)),
+        "02:11:22:33:44:58".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x58],
+        "02:11:22:33:44:58".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x58],
+        store,
+        ActiveSessionControl::new(),
+    );
+    let rtsp_cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+    assert!(rtsp_cb.hid_ack_wake().is_some());
+
+    // 1) GET /info with 0 icons must log OEM_ICONS_EMPTY loudly and omit stream_type=102
+    let empty_info = rtsp_cb.info_bplist_bytes();
+    let dec_empty = bplist::decode(&empty_info).expect("decode empty-icon /info");
+    assert!(dec_empty.get("oemIcons").is_none());
+    let fmts = dec_empty
+        .get("audioFormats")
+        .and_then(cprx_rtsp::bplist::Plist::as_array)
+        .unwrap();
+    assert_eq!(fmts.len(), 8);
+
+    // 2) SetOemIcons with 1 valid icon + 1 missing icon logs both OEM_ICON_ERR & OEM_ICONS_READY
+    let icon_a = dir.join("icon-a-120.png");
+    let icon_b = dir.join("icon-b-120.png");
+    let bytes_a = make_valid_png_with_idat(120, 0x63);
+    let bytes_b = make_valid_png_with_idat(120, 0x77);
+    std::fs::write(&icon_a, &bytes_a).unwrap();
+    std::fs::write(&icon_b, &bytes_b).unwrap();
+
+    st.handle_continuity_command(ContinuityCommand::SetOemIcons {
+        label: "Vehicle".into(),
+        icons: vec![
+            OemIconDescriptor {
+                width_px: 120,
+                height_px: 120,
+                prerendered: true,
+                path: Some(icon_a.to_string_lossy().into_owned()),
+                byte_len: bytes_a.len(),
+            },
+            OemIconDescriptor {
+                width_px: 180,
+                height_px: 180,
+                prerendered: true,
+                path: Some(
+                    dir.join("does-not-exist.png")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                byte_len: 0,
+            },
+        ],
+    });
+    assert_eq!(st.oem_icons_gen.load(Ordering::Acquire), 1);
+    let info_a = rtsp_cb.info_bplist_bytes();
+    assert!(
+        info_a
+            .windows(bytes_a.len())
+            .any(|w| w == bytes_a.as_slice())
+    );
+
+    // 3) Replacing 1 icon with a DIFFERENT 1 icon (same count=1, same label="Vehicle") MUST
+    //    bump oem_icons_gen and invalidate info_cache!
+    st.handle_continuity_command(ContinuityCommand::SetOemIcons {
+        label: "Vehicle".into(),
+        icons: vec![OemIconDescriptor {
+            width_px: 120,
+            height_px: 120,
+            prerendered: true,
+            path: Some(icon_b.to_string_lossy().into_owned()),
+            byte_len: bytes_b.len(),
+        }],
+    });
+    assert_eq!(st.oem_icons_gen.load(Ordering::Acquire), 2);
+    let info_b = rtsp_cb.info_bplist_bytes();
+    assert_ne!(info_a, info_b);
+    assert!(
+        info_b
+            .windows(bytes_b.len())
+            .any(|w| w == bytes_b.as_slice())
+    );
+
+    // 4) on_disable_bluetooth emits explicit action log & ContinuityEvent::DisableBluetooth
+    rtsp_cb.on_disable_bluetooth("aa:bb:cc:dd:ee:ff");
+    let evs = st.continuity_out.drain_all();
+    assert!(evs.iter().any(|e| matches!(
+        e,
+        ContinuityEvent::DisableBluetooth { device_id } if device_id == "aa:bb:cc:dd:ee:ff"
+    )));
+
+    let diag = log::snapshot_diag(0);
+    assert!(
+        diag.lines.iter().any(|l| l.contains("OEM_ICONS_EMPTY:")),
+        "expected OEM_ICONS_EMPTY in flight recorder: {:?}",
+        diag.lines
+    );
+    assert!(
+        diag.lines
+            .iter()
+            .any(|l| l.contains("OEM_ICON_ERR: source=ipc")),
+        "expected OEM_ICON_ERR in flight recorder: {:?}",
+        diag.lines
+    );
+    assert!(
+        diag.lines
+            .iter()
+            .any(|l| l.contains("OEM_ICONS_READY: source=ipc label=\"Vehicle\" count=1")),
+        "expected OEM_ICONS_READY in flight recorder: {:?}",
+        diag.lines
+    );
+    assert!(
+        diag.lines
+            .iter()
+            .any(|l| l.contains("DISABLE_BLUETOOTH: device_id=aa:bb:cc:dd:ee:ff action=")),
+        "expected explicit DISABLE_BLUETOOTH action log: {:?}",
+        diag.lines
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn continuity_loop_wakes_immediately_on_eventfd_for_commands_and_events() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-ctl-poll-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    cfg.control_sock = dir.join("control.sock");
+
+    let store = Arc::new(Mutex::new(
+        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = SharedRuntimeState::new(
+        cfg.clone(),
+        Arc::clone(&stop),
+        "02:11:22:33:44:59".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x59],
+        "02:11:22:33:44:59".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x59],
+        store,
+        ActiveSessionControl::new(),
+    );
+
+    spawn_continuity_loop(Arc::clone(&st), Arc::clone(&stop));
+    for _ in 0..40 {
+        if cfg.control_sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(cfg.control_sock.exists(), "control.sock must be bound");
+
+    // 1) Connect -> listener fd wakes poll(2) immediately and sends Hello + RadioPriority (< 150 ms vs 500 ms timeout)
+    let t_conn = Instant::now();
+    let mut client = UnixStream::connect(&cfg.control_sock).unwrap();
+    client
+        .set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut reader = BufReader::new(client.try_clone().unwrap());
+
+    let mut line1 = String::new();
+    let mut line2 = String::new();
+    reader.read_line(&mut line1).unwrap();
+    reader.read_line(&mut line2).unwrap();
+    let conn_ms = t_conn.elapsed().as_millis();
+    assert!(line1.contains(r#""type":"hello""#), "line1={line1}");
+    assert!(
+        line2.contains(r#""type":"radio_priority""#),
+        "line2={line2}"
+    );
+    assert!(
+        conn_ms < 200,
+        "expected immediate poll accept < 200 ms (safety timeout=500 ms), got {conn_ms} ms"
+    );
+
+    // 2) Send SetNightMode -> client fd wakes poll(2) immediately and returns NightModeAck (< 150 ms)
+    let t_cmd = Instant::now();
+    client
+        .write_all(
+            b"{\"v\":1,\"ts_ms\":1,\"cmd\":{\"type\":\"set_night_mode\",\"enabled\":true}}\n",
+        )
+        .unwrap();
+    let mut ack_line = String::new();
+    reader.read_line(&mut ack_line).unwrap();
+    let cmd_ms = t_cmd.elapsed().as_millis();
+    assert!(
+        ack_line.contains(r#""type":"night_mode_ack""#) && ack_line.contains(r#""enabled":true"#),
+        "ack_line={ack_line}"
+    );
+    assert!(
+        cmd_ms < 200,
+        "expected immediate poll command dispatch < 200 ms, got {cmd_ms} ms"
+    );
+
+    // 3) Push outbound event from another thread -> WakeNotifier wakes poll(2) immediately (< 150 ms)
+    let t_ev = Instant::now();
+    st.continuity_out
+        .push(ContinuityEvent::AltAudioState { active: true });
+    let mut ev_line = String::new();
+    reader.read_line(&mut ev_line).unwrap();
+    let ev_ms = t_ev.elapsed().as_millis();
+    assert!(
+        ev_line.contains(r#""type":"alt_audio_state""#) && ev_line.contains(r#""active":true"#),
+        "ev_line={ev_line}"
+    );
+    assert!(
+        ev_ms < 200,
+        "expected immediate eventfd/pipe outbox wake < 200 ms, got {ev_ms} ms"
+    );
+
+    // 4) Shutdown wake removes control.sock well below the 500 ms poll timeout
+    let t_stop = Instant::now();
+    stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
+    for _ in 0..40 {
+        if !cfg.control_sock.exists() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(
+        !cfg.control_sock.exists() && t_stop.elapsed().as_millis() < 250,
+        "cprx-control did not exit promptly on wake-signaled shutdown"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

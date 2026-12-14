@@ -1,0 +1,412 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Event-driven Control NDJSON IPC server (`control.sock`) and command dispatcher.
+
+use super::hid_sink::dispatch_continuity_hid;
+use super::{DEFAULT_PAIRING_MODE_TIMEOUT, SharedRuntimeState};
+use crate::ipc::{
+    ContinuityCommand, ContinuityEvent, ControlServer, Entity, ModeTransferType,
+    ResourceConstraint, SpeechMode,
+};
+use crate::log;
+use crate::{cprx_err, cprx_info, cprx_life};
+use cprx_hid::wake::WakeNotifier;
+use cprx_iap2::bt_cache::clear_bt_last;
+use cprx_iap2::control::Iap2ControlSession;
+use cprx_rtsp::events::EventPriority;
+use cprx_rtsp::server::build_change_modes_plist;
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+/// Thread-safe outbound Continuity event queue flushed by the event-driven Control IPC thread.
+#[derive(Clone)]
+pub struct ContinuityOutbox {
+    queue: Arc<Mutex<VecDeque<ContinuityEvent>>>,
+    wake: Option<Arc<WakeNotifier>>,
+}
+
+impl Default for ContinuityOutbox {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ContinuityOutbox {
+    pub fn new() -> Self {
+        let wake = match WakeNotifier::new() {
+            Ok(w) => Some(Arc::new(w)),
+            Err(e) => {
+                cprx_err!("ContinuityOutbox WakeNotifier init failed (falling back to poll): {e}");
+                None
+            }
+        };
+        Self {
+            queue: Arc::new(Mutex::new(VecDeque::new())),
+            wake,
+        }
+    }
+
+    pub fn push(&self, evt: ContinuityEvent) {
+        if let Ok(mut q) = self.queue.lock() {
+            if q.len() >= 128 {
+                q.pop_front();
+            }
+            q.push_back(evt);
+        }
+        if let Some(ref w) = self.wake {
+            w.signal();
+        }
+    }
+
+    pub fn drain_all(&self) -> Vec<ContinuityEvent> {
+        self.queue
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.queue.lock().map(|q| q.is_empty()).unwrap_or(true)
+    }
+
+    pub fn wake_notifier(&self) -> Option<Arc<WakeNotifier>> {
+        self.wake.clone()
+    }
+
+    pub fn signal_wake(&self) {
+        if let Some(ref w) = self.wake {
+            w.signal();
+        }
+    }
+}
+
+pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: ContinuityCommand) {
+    match cmd {
+        ContinuityCommand::SetNightMode { enabled } => {
+            state.night_mode.store(enabled, Ordering::SeqCst);
+            if let Some(tx) = state.session_ctl.event_sender() {
+                tx.send_night_mode(enabled);
+            }
+            state
+                .continuity_out
+                .push(ContinuityEvent::NightModeAck { enabled });
+        }
+        ContinuityCommand::ChangeModes { request } => {
+            let Some(tx) = state.session_ctl.event_sender() else {
+                return;
+            };
+            let map_tr = |tr: crate::ipc::ResourceTransfer| -> (u8, u16, u16) {
+                let tt = match (tr.transfer, tr.entity) {
+                    (ModeTransferType::Take, Entity::Controller) => 2, // Untake
+                    (ModeTransferType::Take, Entity::Accessory) => 1,  // Take
+                    (ModeTransferType::Borrow, _) => 3,
+                    (ModeTransferType::Unborrow, _) => 4,
+                };
+                let map_c = |c: Option<ResourceConstraint>| match c {
+                    Some(ResourceConstraint::Never) => 1000,
+                    Some(ResourceConstraint::UserInitiated) => 500,
+                    _ => 100,
+                };
+                (tt, map_c(tr.take_constraint), map_c(tr.borrow_constraint))
+            };
+            let map_ent = |e: Option<Entity>| match e {
+                None => 0,
+                Some(Entity::Controller) => 1,
+                Some(Entity::Accessory) => 2,
+            };
+            let screen = request.screen.map(map_tr);
+            let audio = request.main_audio.map(map_tr);
+            let tbt = request.turn_by_turn.map(map_ent);
+            let call = request.phone_call.map(map_ent);
+            let speech = request.speech.map(|opt| match opt {
+                None => (0u8, -1i8),
+                Some(s) => (
+                    map_ent(Some(s.entity)),
+                    match s.mode {
+                        SpeechMode::Speaking => 1,
+                        SpeechMode::Recognizing => 2,
+                    },
+                ),
+            });
+            let pl = build_change_modes_plist(screen, audio, tbt, call, speech);
+            tx.send_command("changeModes", pl, EventPriority::Control);
+        }
+        ContinuityCommand::RequestUi { url } => {
+            if let Some(tx) = state.session_ctl.event_sender() {
+                tx.send_request_ui(&url);
+            }
+        }
+        ContinuityCommand::RequestKeyframe => {
+            state.request_keyframe();
+        }
+        ContinuityCommand::SendHid { action } => {
+            let Some(tx) = state.session_ctl.event_sender() else {
+                return;
+            };
+            dispatch_continuity_hid(
+                tx,
+                action,
+                state.cfg.ac_home_mode,
+                state.cfg.soft_home_xy,
+                state.cfg.hid_mt,
+            );
+        }
+        ContinuityCommand::SetOemIcons { label, icons } => {
+            state.apply_oem_icons_from_ipc(label, icons);
+        }
+        ContinuityCommand::SendLocation { nmea_sentences, .. } => {
+            if !state.location_active.load(Ordering::Relaxed) {
+                return;
+            }
+            let mask = state.location_mask.lock().map(|g| *g).unwrap_or_default();
+            let filtered: Vec<String> = nmea_sentences
+                .into_iter()
+                .filter(|s| {
+                    (mask.gpgga && s.starts_with("$GPGGA"))
+                        || (mask.gprmc && s.starts_with("$GPRMC"))
+                        || (mask.gphdt && s.starts_with("$GPHDT"))
+                })
+                .collect();
+            if !filtered.is_empty() {
+                let csm = Iap2ControlSession::encode_location_information(&filtered);
+                let _ = state.session_ctl.send_wifi_iap2_csm(&csm);
+            }
+        }
+        ContinuityCommand::SetNavGain { gain_db } => {
+            if let Ok(mut g) = state.nav_gain_db.lock() {
+                *g = gain_db;
+            }
+            if let Some(m) = state.audio_mixer() {
+                m.set_nav_gain_db(gain_db);
+            }
+            cprx_info!("SetNavGain gain_db={gain_db:.1}");
+        }
+        ContinuityCommand::DisconnectSession {
+            clear_bt_last: clear_flag,
+            bt_mac,
+        } => {
+            let in_pairing = state.bt_coex.is_bt_pairing();
+            cprx_life!(
+                "DISCONNECT_SESSION",
+                "reason=ipc_command clear_bt_last={clear_flag} bt_mac={bt_mac:?} pairing_window={in_pairing}"
+            );
+            // Standalone DisconnectSession arms INDEFINITE user-disconnect suppression (never
+            // auto-reconnecting after 25 s!). When DisconnectSession accompanies an already-open
+            // SetPairingMode(true) (*Pair New Phone*), keep the hold bounded by the pairing window.
+            if !in_pairing {
+                state.set_user_disconnected(true);
+            }
+            state.clear_ctrl_inviter_peers();
+            state.send_mdns_goodbye();
+            if state.session_ctl.is_active() {
+                state.disconnect_cmd_active.store(true, Ordering::SeqCst);
+            }
+            if clear_flag {
+                clear_bt_last(&state.cfg.bt_cache_path);
+            }
+            #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+            if let Ok(g) = state.bt_ctl.lock()
+                && let Some(ref ctl) = *g
+            {
+                ctl.request_disconnect_user(bt_mac, clear_flag, true, false);
+            }
+            #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+            let _ = bt_mac;
+            state.session_ctl.disconnect_active();
+            state.restore_bt_coex("disconnect_cmd");
+        }
+        ContinuityCommand::ConnectSession { bt_mac } => {
+            cprx_life!("CONNECT_SESSION", "bt_mac={bt_mac:?}");
+            state.clear_mdns_autoconnect_suppression();
+            state.disconnect_cmd_active.store(false, Ordering::SeqCst);
+            if let Some(wifi_priority) =
+                state
+                    .bt_coex
+                    .set_explicit_pairing(false, Duration::ZERO, &state.stop)
+            {
+                state.emit_radio_priority(wifi_priority);
+            }
+            state.clear_ctrl_inviter_pause();
+            #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+            if let Ok(g) = state.bt_ctl.lock()
+                && let Some(ref ctl) = *g
+            {
+                ctl.resume_connect(bt_mac);
+            }
+            #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+            let _ = bt_mac;
+            #[cfg(target_os = "linux")]
+            if !state.session_ctl.is_active() {
+                state.boost_mdns_discovery();
+            }
+        }
+        ContinuityCommand::SetPairingMode { active } => {
+            state.set_pairing_mode_for(active, DEFAULT_PAIRING_MODE_TIMEOUT);
+        }
+        ContinuityCommand::ForgetDevice {
+            bt_mac,
+            controller_id,
+        } => {
+            cprx_life!(
+                "FORGET_DEVICE",
+                "bt_mac={bt_mac:?} controller_id={controller_id:?}"
+            );
+            state.set_user_disconnected(true);
+            state.clear_ctrl_inviter_peers();
+            state.send_mdns_goodbye();
+            if state.session_ctl.is_active() {
+                state.disconnect_cmd_active.store(true, Ordering::SeqCst);
+            }
+            clear_bt_last(&state.cfg.bt_cache_path);
+            if let Some(ref cid) = controller_id {
+                let mut removed = false;
+                if let Ok(mut s) = state.store.lock() {
+                    match s.remove_controller(cid) {
+                        Ok(r) => removed = r,
+                        Err(e) => cprx_err!("ForgetDevice remove_controller failed: {e}"),
+                    }
+                }
+                if removed && let Ok(mut c) = state.info_cache.lock() {
+                    *c = None;
+                }
+            }
+            #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+            if let Ok(g) = state.bt_ctl.lock()
+                && let Some(ref ctl) = *g
+            {
+                ctl.request_disconnect_user(bt_mac, true, false, false);
+            }
+            #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+            let _ = bt_mac;
+            state.session_ctl.disconnect_active();
+            state.restore_bt_coex("forget_device");
+        }
+        ContinuityCommand::ClearPairings => {
+            cprx_life!("CLEAR_PAIRINGS", "reason=ipc_command");
+            state.set_user_disconnected(true);
+            state.clear_ctrl_inviter_peers();
+            state.send_mdns_goodbye();
+            if state.session_ctl.is_active() {
+                state.disconnect_cmd_active.store(true, Ordering::SeqCst);
+            }
+            clear_bt_last(&state.cfg.bt_cache_path);
+            if let Ok(mut s) = state.store.lock()
+                && let Err(e) = s.clear_controllers()
+            {
+                cprx_err!("ClearPairings clear_controllers failed: {e}");
+            }
+            if let Ok(mut c) = state.info_cache.lock() {
+                *c = None;
+            }
+            #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+            if let Ok(g) = state.bt_ctl.lock()
+                && let Some(ref ctl) = *g
+            {
+                ctl.request_disconnect_user(None, true, false, true);
+            }
+            state.session_ctl.disconnect_active();
+            state.restore_bt_coex("clear_pairings");
+        }
+        ContinuityCommand::DumpDiag => {
+            state.dump_diag(true);
+        }
+    }
+}
+
+/// Spawns the event-driven Control NDJSON IPC server thread (`cprxd` binds `/run/cprxd/control.sock`
+/// `0660`), blocking in `poll(2)` over `[outbox_wake_fd, listener_fd, client_fds...]` for sub-ms
+/// command/event dispatch and zero idle polling wakeups.
+pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBool>) {
+    if let Err(e) = thread::Builder::new()
+        .name("cprx-control".into())
+        .spawn(move || {
+            let mut server = match ControlServer::bind(&state.cfg.control_sock) {
+                Ok(s) => {
+                    cprx_life!(
+                        "CONTROL_LISTENING",
+                        "path={}",
+                        state.cfg.control_sock.display()
+                    );
+                    Some(s)
+                }
+                Err(e) => {
+                    cprx_err!(
+                        "Control IPC bind failed on {}: {e}",
+                        state.cfg.control_sock.display()
+                    );
+                    None
+                }
+            };
+
+            let wake = state.continuity_out.wake_notifier();
+            let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(10);
+
+            while !stop.load(Ordering::Acquire) {
+                // Drain wake fd strictly BEFORE checking inbound sockets & outbound queue so any
+                // concurrent outbox push or shutdown leaves wake fd readable (zero lost wakeups).
+                if let Some(ref w) = wake {
+                    w.drain();
+                }
+
+                // 1. Poll inbound commands first: immediately reaps disconnected peers (freeing
+                //    client slots before accept_pending) and ensures synchronous replies such as
+                //    NightModeAck / DumpDiag flush in the very same tick!
+                if let Some(ref mut srv) = server {
+                    for cmd in srv.poll_commands() {
+                        state.handle_continuity_command(cmd);
+                    }
+                }
+
+                // 2. Accept pending connections lazily (zero allocs/locks when no peer is pending)
+                if let Some(ref mut srv) = server
+                    && srv.accept_pending(log::mono_ms(), || state.initial_control_events()) > 0
+                {
+                    cprx_info!(
+                        "Control Unix IPC client connected (count={})",
+                        srv.client_count()
+                    );
+                }
+
+                // 3. Flush outbound Control events to all connected Unix clients
+                let events = state.continuity_out.drain_all();
+                if let Some(ref mut srv) = server {
+                    for ev in events {
+                        srv.broadcast_event(log::mono_ms(), &ev);
+                    }
+                }
+
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if !state.continuity_out.is_empty() {
+                    continue;
+                }
+
+                pfds.clear();
+                if let Some(ref w) = wake {
+                    pfds.push(libc::pollfd {
+                        fd: w.read_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
+                }
+                if let Some(ref srv) = server {
+                    srv.collect_poll_fds(&mut pfds);
+                }
+
+                if pfds.is_empty() {
+                    thread::sleep(Duration::from_millis(100));
+                } else {
+                    let timeout_ms: libc::c_int = if wake.is_some() { 500 } else { 20 };
+                    let _ = unsafe {
+                        libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, timeout_ms)
+                    };
+                }
+            }
+        })
+    {
+        cprx_err!("spawn cprx-control thread failed: {e}");
+    }
+}

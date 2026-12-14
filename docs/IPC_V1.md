@@ -79,7 +79,7 @@
 
 | Transport | Endpoint | Owner / Role | Framing & Hard Size Cap |
 |---|---|---|---|
-| **Unix stream** | `--control-sock` / `CPRX_CONTROL_SOCK` (default `/run/cprxd/control.sock`, mode `0660`) | **`cprxd` binds & listens** (up to `4` concurrent clients); host UI & CLI tools connect as clients | UTF-8 `\n`-delimited JSON (`NDJSON`), **max `16,384` B (`16 KiB`) per line** |
+| **Unix stream** | `--control-sock` / `CPRX_CONTROL_SOCK` (default `/run/cprxd/control.sock`, mode `0660`) | **`cprxd` binds & listens** (up to `4` concurrent clients, event-driven `poll(2)` + `eventfd`); host UI & CLI tools connect as clients | UTF-8 `\n`-delimited JSON (`NDJSON`), **max `16,384` B (`16 KiB`) per line** |
 
 ### 3.2 Versioned Wire Envelope (`CONTINUITY_API_VERSION = 1`)
 
@@ -166,7 +166,7 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 
 ## 4. Channel 3 — Low-Latency Unix `SOCK_DGRAM` HID Bridge (`/run/cprxd/hid.sock`)
 
-`cprxd` binds a Unix `SOCK_DGRAM` socket at `--hid-sock` (default `/run/cprxd/hid.sock`, mode `0660`, symlink-safe unlink) polled with `50 µs` Linux timer slack (`PR_SET_TIMERSLACK` + `ppoll`).
+`cprxd` binds a Unix `SOCK_DGRAM` socket at `--hid-sock` (default `/run/cprxd/hid.sock`, mode `0660`, symlink-safe unlink) driven by `50 µs` Linux timer slack (`PR_SET_TIMERSLACK` + `ppoll`) paired with a Linux `eventfd` wakeup signaled on every Reverse Event `200 OK` HID ACK, session reset, and shutdown (sub-ms knob coalescer drain, zero idle polling wakeups).
 
 Single-line ASCII datagrams (`<= 128` bytes, reject control characters other than trailing `\r`/`\n`):
 

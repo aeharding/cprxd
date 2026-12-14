@@ -1,0 +1,690 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! `cprx-rtsp` server callbacks bridging RTSP lifecycle, Screen/Audio streams, Modes, and Wi-Fi iAP2.
+
+use super::SharedRuntimeState;
+use crate::ipc::{
+    CallDirection, CallStatus, CarPlayCallState, CarPlayManeuverType, CarPlayRouteGuidance,
+    CarPlayRouteState, ContinuityEvent, DistanceUnits, Entity, HidInputMode, ModeStateSnapshot,
+    NmeaSentenceMask, SpeechMode, SpeechState,
+};
+use crate::log;
+use crate::{cprx_err, cprx_info, cprx_life};
+use cprx_hid::wake::WakeNotifier;
+use cprx_iap2::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode};
+use cprx_media::rtp_audio::{RtpAudioStreamConfig, spawn_rtp_audio_stream};
+use cprx_media::screen::{ScreenStreamConfig, spawn_screen_receiver};
+use cprx_rtsp::events::ReverseEventSender;
+use cprx_rtsp::info::AccessoryInfoConfig;
+use cprx_rtsp::rtsp_wire::SessionLivenessSnapshot;
+use cprx_rtsp::server::{AudioStreamSetup, RtspCallbacks, WireModesState};
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::thread;
+use std::time::Duration;
+
+pub(super) fn snapshot_from_wire_modes(
+    m: &WireModesState,
+    screen_accessory_override: bool,
+) -> ModeStateSnapshot {
+    let map_e = |v: u8| {
+        if v == 1 {
+            Entity::Controller
+        } else {
+            Entity::Accessory
+        }
+    };
+    let map_opt_e = |v: u8| match v {
+        1 => Some(Entity::Controller),
+        2 => Some(Entity::Accessory),
+        _ => None,
+    };
+    let speech = match (map_opt_e(m.speech_entity), m.speech_mode) {
+        (Some(entity), 1) => Some(SpeechState {
+            entity,
+            mode: SpeechMode::Speaking,
+        }),
+        (Some(entity), 2) => Some(SpeechState {
+            entity,
+            mode: SpeechMode::Recognizing,
+        }),
+        _ => None,
+    };
+    let (screen_owner, screen_permanent_owner, screen_borrowed) = if screen_accessory_override {
+        (Entity::Accessory, Entity::Accessory, false)
+    } else {
+        (
+            map_e(m.screen_entity),
+            map_e(m.screen_permanent),
+            m.screen_entity != m.screen_permanent,
+        )
+    };
+    ModeStateSnapshot {
+        carplay_connected: true,
+        screen_owner,
+        screen_permanent_owner,
+        screen_borrowed,
+        main_audio_owner: map_e(m.main_audio_entity),
+        main_audio_permanent_owner: map_e(m.main_audio_permanent),
+        main_audio_borrowed: m.main_audio_entity != m.main_audio_permanent,
+        turn_by_turn: map_opt_e(m.turn_by_turn_entity),
+        phone_call: map_opt_e(m.phone_call_entity),
+        speech,
+        reverse_active: false,
+    }
+}
+
+/// Bridges `cprx-rtsp` server callbacks into `SharedRuntimeState`.
+pub struct DaemonRtspCallbacks {
+    pub state: Arc<SharedRuntimeState>,
+}
+
+impl RtspCallbacks for DaemonRtspCallbacks {
+    fn info_config(&self) -> AccessoryInfoConfig {
+        self.state.build_info_config()
+    }
+
+    fn info_bplist_bytes(&self) -> Vec<u8> {
+        let icon_count = self.state.oem_icons.lock().map(|g| g.len()).unwrap_or(0);
+        if icon_count == 0 {
+            let label = self
+                .state
+                .oem_label
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_else(|_| self.state.cfg.oem_icon_label.clone());
+            cprx_life!(
+                "OEM_ICONS_EMPTY",
+                "dir={:?} label={label:?} detail=\"sending /info without oemIcons\"",
+                self.state.cfg.oem_icon_dir
+            );
+        }
+        self.state.cached_info_bplist_bytes()
+    }
+
+    fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig> {
+        if !self.state.cfg.wifi_iap2 {
+            return None;
+        }
+        let wifi_bssid = self
+            .state
+            .wifi_bssid
+            .lock()
+            .map(|g| *g)
+            .unwrap_or([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let bt_mac = self
+            .state
+            .bt_mac_bytes
+            .lock()
+            .map(|g| *g)
+            .unwrap_or(wifi_bssid);
+        let serial = format!(
+            "CP{:02X}{:02X}{:02X}{:02X}",
+            wifi_bssid[2], wifi_bssid[3], wifi_bssid[4], wifi_bssid[5]
+        );
+        Some(Iap2SessionConfig {
+            mode: Iap2TransportMode::WifiInSession,
+            name: self.state.cfg.bt_alias.clone(),
+            model: "cprxd-1".into(),
+            manufacturer: "cprxd".into(),
+            serial,
+            firmware_version: env!("CARGO_PKG_VERSION").to_string(),
+            hardware_version: "1.0".into(),
+            bt_mac,
+            wifi_bssid,
+            wifi_ssid: self.state.cfg.ssid.clone(),
+            wifi_passphrase: self.state.cfg.pass.as_str().to_string(),
+            wifi_channel: self.state.cfg.channel,
+            enable_location: true,
+            enable_route_guidance: self.state.cfg.iap2_route_guidance,
+            enable_call_state: self.state.cfg.iap2_call_state,
+        })
+    }
+
+    fn ev_ac_vo(&self) -> bool {
+        self.state.cfg.ev_ac_vo
+    }
+
+    fn oem_return_take_screen(&self) -> bool {
+        self.state.cfg.oem_return_take_screen
+    }
+
+    fn hid_ack_wake(&self) -> Option<Arc<WakeNotifier>> {
+        self.state.hid_wake.clone()
+    }
+
+    fn should_suppress_incoming_session(&self) -> bool {
+        self.state.is_mdns_autoconnect_suppressed()
+    }
+
+    fn on_rtsp_suppressed(&self, peer: &str) {
+        self.state.log_reconnect_suppressed("rtsp", peer);
+    }
+
+    fn on_rtsp_accepted(&self, peer: &str) {
+        log::emit_boot_stage("rtsp_accept", Some(peer));
+        self.state.pause_bt_paging(Duration::from_secs(12));
+        self.state.pause_ctrl_inviter(Duration::from_secs(4));
+        self.state.enter_wifi_coex_off("rtsp_accept");
+    }
+
+    fn on_rtsp_closed(&self, session_installed: bool) {
+        // Release any temporary handshake invite pause immediately when a pre-auth probe
+        // (e.g. GET /info txtAirPlay) closes so CarPlayCtrlInviter never stalls for 4 s!
+        if !session_installed && !self.state.is_mdns_autoconnect_suppressed() {
+            self.state.clear_ctrl_inviter_pause();
+        }
+    }
+
+    fn on_pair_verify_ok(&self, controller_id: &str) {
+        log::emit_boot_stage("pair_verify_ok", Some(controller_id));
+        self.state.pause_bt_paging(Duration::from_secs(10));
+    }
+
+    fn on_pair_verify_failed(&self, reason: &str) {
+        cprx_life!("CARPLAY_PAIR_VERIFY_FAIL", "reason={reason}");
+    }
+
+    fn on_auth_setup_ok(&self) {
+        log::emit_boot_stage("auth_setup_ok", None);
+    }
+
+    fn on_info_sent(&self, bytes: usize) {
+        log::emit_boot_stage("info_sent", Some(&format!("{bytes}B")));
+    }
+
+    fn on_rtsp_setup_start(&self, device_name: Option<&str>) {
+        log::emit_boot_stage("rtsp_setup", device_name);
+        self.state.reset_hid_session_flags();
+        self.state.pause_bt_paging(Duration::from_secs(10));
+        cprx_life!("RTSP_SETUP", "device={device_name:?}");
+    }
+
+    fn on_session_live(&self, device_name: Option<String>, _event_tx: ReverseEventSender) {
+        log::inc_sessions_connected();
+        cprx_life!("SESSION_CONNECTED", "device={device_name:?} wireless=true");
+        if let Ok(mut g) = self.state.live_device_name.lock() {
+            *g = device_name.clone();
+        }
+        self.state.mark_hid_session_reset();
+        self.state
+            .disconnect_cmd_active
+            .store(false, Ordering::SeqCst);
+        if self.state.bt_coex.enter_session_live(&self.state.stop) {
+            self.state.emit_radio_priority(true);
+        }
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Ok(g) = self.state.bt_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.set_wifi_carplay_active(true);
+        }
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::SessionState {
+                connected: true,
+                device_name,
+                wireless: true,
+            });
+        // Defer Wi-Fi iAP2 (`start_wifi_iap2`) until AFTER `SCREEN_FIRST_IDR` (with a 600 ms
+        // fallback if Screen stream doesn't open) so MFi I2C + `accessoryd` XPC never contend
+        // with `SETUP Screen` / first H.264 IDR frame!
+        let sess_gen = self
+            .state
+            .session_gen
+            .fetch_add(1, Ordering::SeqCst)
+            .wrapping_add(1);
+        if self.state.cfg.wifi_iap2 {
+            let st_fb = Arc::clone(&self.state);
+            if let Err(e) = thread::Builder::new()
+                .name("cprx-iap2-defer".into())
+                .spawn(move || {
+                    for _ in 0..12 {
+                        thread::sleep(Duration::from_millis(50));
+                        if st_fb.session_gen.load(Ordering::SeqCst) != sess_gen
+                            || !st_fb.session_ctl.is_active()
+                        {
+                            return;
+                        }
+                    }
+                    if st_fb.session_gen.load(Ordering::SeqCst) == sess_gen
+                        && st_fb.session_ctl.is_active()
+                    {
+                        st_fb.session_ctl.start_wifi_iap2();
+                    }
+                })
+            {
+                cprx_err!("spawn cprx-iap2-defer failed (starting Wi-Fi iAP2 directly): {e}");
+                self.state.session_ctl.start_wifi_iap2();
+            }
+        }
+    }
+
+    fn on_session_liveness_summary(&self, reason: &str, snap: SessionLivenessSnapshot) {
+        cprx_life!(
+            "SESSION_LIVENESS",
+            "reason={reason} uptime_ms={} rtsp_idle_ms={} kplv_idle_ms={:?} ts_idle_ms={:?} screen_idle_ms={:?} ev_idle_ms={:?} rtsp_rx={} kplv_rx={} ts_rx={}",
+            snap.uptime_ms,
+            snap.rtsp_idle_ms,
+            snap.kplv_idle_ms,
+            snap.ts_idle_ms,
+            snap.screen_idle_ms,
+            snap.event_idle_ms,
+            snap.rtsp_rx,
+            snap.keepalive_rx,
+            snap.timesync_rx
+        );
+    }
+
+    fn on_session_ended(&self, reason: &str) {
+        self.state.session_gen.fetch_add(1, Ordering::SeqCst);
+        let trims = self
+            .state
+            .audio_mixer()
+            .map(|m| m.trim_count())
+            .unwrap_or(0);
+        cprx_life!(
+            "SESSION_DISCONNECTED",
+            "reason={reason} audio_trims={trims}"
+        );
+        if let Ok(mut g) = self.state.live_device_name.lock() {
+            *g = None;
+        }
+        self.state.location_active.store(false, Ordering::SeqCst);
+        self.state.pll.reset();
+        self.state.reset_hid_session_flags();
+        self.state.mark_hid_session_reset();
+        if let Ok(mut g) = self.state.audio_streams.lock() {
+            for h in g.drain(..) {
+                h.stop();
+            }
+        }
+        if let Some(m) = self.state.audio_mixer() {
+            m.reset_session();
+        }
+        let from_disconnect_cmd = self
+            .state
+            .disconnect_cmd_active
+            .swap(false, Ordering::SeqCst);
+        if !from_disconnect_cmd && !self.state.is_mdns_autoconnect_suppressed() {
+            self.state.clear_ctrl_inviter_pause();
+            #[cfg(target_os = "linux")]
+            self.state.boost_mdns_discovery();
+        }
+        self.state.restore_bt_coex("session_ended");
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Ok(g) = self.state.bt_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.set_wifi_carplay_active(false);
+        }
+        self.state.clear_phone_time_on_session_end();
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::SessionState {
+                connected: false,
+                device_name: None,
+                wireless: true,
+            });
+    }
+
+    fn on_setup_screen(&self, shared_secret: [u8; 32], stream_conn_id: u64) -> io::Result<u16> {
+        self.on_teardown_screen();
+        let scfg = ScreenStreamConfig {
+            shared_secret,
+            stream_connection_id: stream_conn_id,
+            vpu_stream_sock: self.state.cfg.vpu_stream_sock.clone(),
+            screen_rcvbuf: self.state.cfg.screen_rcvbuf,
+        };
+        let state_kf = Arc::clone(&self.state);
+        let state_idr = Arc::clone(&self.state);
+        let state_cad = Arc::clone(&self.state);
+        let state_act = Arc::clone(&self.state);
+        let (port, handle) = spawn_screen_receiver(
+            scfg,
+            Arc::clone(&self.state.pll),
+            |mode| {
+                log::emit_boot_stage("vpu_client_attach", Some(mode));
+                cprx_life!("VPU_ATTACHED", "mode={mode}");
+            },
+            move |idr_bytes| {
+                log::emit_boot_stage("screen_first_idr", Some(&format!("{idr_bytes}B")));
+                log::emit_boot_stage("first_idr", Some("screen"));
+                cprx_life!("SCREEN_FIRST_IDR", "bytes={idr_bytes}");
+                if state_idr.cfg.wifi_iap2 {
+                    state_idr.session_ctl.start_wifi_iap2();
+                }
+            },
+            move |cadence| {
+                let (kplv_rx, ts_rx) = state_cad
+                    .session_ctl
+                    .liveness_snapshot()
+                    .map(|s| (s.keepalive_rx, s.timesync_rx))
+                    .unwrap_or((0, 0));
+                cprx_life!(
+                    "SCREEN_CADENCE",
+                    "{cadence} kplv_rx={kplv_rx} ts_rx={ts_rx}"
+                );
+            },
+            move || {
+                state_kf.request_keyframe();
+            },
+            move || {
+                state_act.session_ctl.record_screen_activity();
+            },
+            |err| {
+                cprx_err!("SCREEN_ERROR: {err}");
+            },
+        )?;
+        if let Ok(mut g) = self.state.screen_handle.lock() {
+            *g = Some(handle);
+        }
+        log::emit_boot_stage("setup_screen", Some(&format!("port={port}")));
+        cprx_life!("SCREEN_SETUP", "data_port={port} conn_id={stream_conn_id}");
+        Ok(port)
+    }
+
+    fn on_teardown_screen(&self) {
+        if let Ok(mut g) = self.state.screen_handle.lock()
+            && let Some(h) = g.take()
+        {
+            h.stop();
+        }
+    }
+
+    fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16> {
+        let mixer = self
+            .state
+            .audio_mixer()
+            .ok_or_else(|| io::Error::other("audio mixer not initialized"))?;
+
+        // Tear down any existing stream of the same type cleanly before re-opening
+        self.on_teardown_audio(setup.stream_type);
+
+        let rtp_cfg = RtpAudioStreamConfig {
+            stream_type: setup.stream_type,
+            stream_connection_id: setup.stream_connection_id,
+            audio_format: setup.audio_format,
+            audio_type: setup.audio_type.clone(),
+            input: setup.input,
+            spf: setup.spf,
+            peer_ip: setup.peer_ip,
+            peer_scope_id: setup.peer_scope_id,
+            peer_data_port: setup.peer_data_port,
+            shared_secret: setup.shared_secret,
+            alsa_dev: self.state.cfg.alsa_dev.clone(),
+            mic_tx_sndbuf: self.state.cfg.mic_tx_sndbuf,
+        };
+        let (port, handle) = spawn_rtp_audio_stream(rtp_cfg, mixer, |msg| {
+            if msg.starts_with("AUDIO_RX_ERR:") {
+                cprx_err!("{msg}");
+            } else if msg.starts_with("CARPLAY_AUDIO_") || msg.starts_with("CARPLAY_MIC_") {
+                cprx_life!("AUDIO_DATA", "{msg}");
+            } else {
+                cprx_err!("AUDIO_STREAM: {msg}");
+            }
+        })?;
+        let all_keys = setup.raw_keys.join(",");
+        cprx_life!(
+            "CARPLAY_OPEN_AUDIO",
+            "stream_type={} audio_type={} duplex={} format=0x{:x} spf={} latency_ms={} ct={:?} peer_data_port={:?} peer_ctrl_port={:?} audio_buf_sz={:?} lane={:?} data_port={} all_keys={all_keys}",
+            setup.stream_type,
+            setup.audio_type,
+            setup.input,
+            setup.audio_format,
+            setup.spf,
+            setup.audio_latency_ms,
+            setup.ct,
+            setup.peer_data_port,
+            setup.peer_control_port,
+            setup.audio_buffer_size,
+            handle.lane,
+            port
+        );
+        if let Ok(mut g) = self.state.audio_streams.lock() {
+            g.push(handle);
+        }
+        Ok(port)
+    }
+
+    fn on_teardown_audio(&self, stream_type: u8) {
+        if let Ok(mut g) = self.state.audio_streams.lock() {
+            let mut removed = false;
+            g.retain(|h| {
+                if h.stream_type == stream_type {
+                    h.stop();
+                    removed = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            if removed {
+                cprx_life!("CARPLAY_CLOSE_AUDIO", "stream_type={stream_type}");
+            }
+        }
+    }
+
+    fn on_flush_audio(&self) {
+        if let Some(m) = self.state.audio_mixer() {
+            m.flush();
+        }
+        cprx_info!("RTSP FLUSH audio");
+    }
+
+    fn on_duck_audio(&self, volume_db: f64, duration_ms: f64) {
+        if let Some(m) = self.state.audio_mixer() {
+            m.on_duck_audio(volume_db, duration_ms);
+        }
+        cprx_life!(
+            "CARPLAY_AUDIO_DUCK",
+            "volume_db={volume_db:.1} duration_ms={duration_ms:.0}"
+        );
+    }
+
+    fn on_unduck_audio(&self, volume_db: f64, duration_ms: f64) {
+        if let Some(m) = self.state.audio_mixer() {
+            m.on_unduck_audio(volume_db, duration_ms);
+        }
+        cprx_life!(
+            "CARPLAY_AUDIO_UNDUCK",
+            "volume_db={volume_db:.1} duration_ms={duration_ms:.0}"
+        );
+    }
+
+    fn on_modes_changed(&self, m: &WireModesState) {
+        // Preempt AltAudioState whenever Siri speech or PhoneCall mode is active (§11.2)
+        let siri_or_call = m.speech_entity != 0 || m.phone_call_entity != 0;
+        if let Some(mixer) = self.state.audio_mixer() {
+            mixer.set_modes_preemption(siri_or_call);
+        }
+        let snapshot = snapshot_from_wire_modes(m, false);
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::ModesChanged { snapshot });
+    }
+
+    fn on_oem_return_icon(&self, m: &WireModesState) {
+        // Hot-screen OEM Return Icon tap: override ONLY screen ownership to Accessory while
+        // preserving active phone_call, turn_by_turn, speech, and main_audio state!
+        let snapshot = snapshot_from_wire_modes(m, true);
+        cprx_life!(
+            "OEM_RETURN_ICON_TAP",
+            "hot_screen={}",
+            !self.state.cfg.oem_return_take_screen
+        );
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::ModesChanged { snapshot });
+    }
+
+    fn on_hid_set_input_mode(&self, uuid: &str, mode: u8) {
+        let m = match mode {
+            1 => HidInputMode::Character,
+            2 => HidInputMode::Scrolling,
+            3 => HidInputMode::ScrollingWithCharacters,
+            4 => HidInputMode::DialPad,
+            _ => HidInputMode::Default,
+        };
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::HidSetInputMode {
+                uuid: uuid.to_string(),
+                mode: m,
+            });
+    }
+
+    fn on_disable_bluetooth(&self, device_id: &str) {
+        let disconnect_acl = self.state.cfg.bt_disable_on_iap2;
+        let action = if disconnect_acl {
+            "disconnect_acl_and_suppress_paging"
+        } else {
+            "suppress_paging_only"
+        };
+        let safe_id: String = device_id
+            .chars()
+            .take(64)
+            .map(|c| if c.is_ascii_graphic() { c } else { '.' })
+            .collect();
+        cprx_life!(
+            "DISABLE_BLUETOOTH",
+            "device_id={safe_id} action={action} manage_disc={}",
+            self.state.cfg.bt_manage_discoverable
+        );
+        self.state.pause_bt_paging(Duration::from_secs(10));
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Ok(g) = self.state.bt_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            let mac = if device_id.is_empty() {
+                None
+            } else {
+                Some(device_id.to_string())
+            };
+            ctl.disable_bluetooth_for_session(mac, disconnect_acl);
+        }
+        self.state
+            .continuity_out
+            .push(ContinuityEvent::DisableBluetooth {
+                device_id: device_id.to_string(),
+            });
+    }
+
+    fn on_wifi_iap2_event(&self, event: Iap2Event) {
+        match event {
+            Iap2Event::LocationControl { active, mask } => {
+                self.state.location_active.store(active, Ordering::SeqCst);
+                if let Ok(mut g) = self.state.location_mask.lock() {
+                    *g = mask;
+                }
+                self.state
+                    .continuity_out
+                    .push(ContinuityEvent::LocationControl {
+                        active,
+                        mask: NmeaSentenceMask {
+                            gpgga: mask.gpgga,
+                            gprmc: mask.gprmc,
+                            gpvtg: false,
+                            gphdt: mask.gphdt,
+                        },
+                    });
+            }
+            Iap2Event::RouteGuidance(rg) => {
+                let route_state = match rg.route_state {
+                    1 => CarPlayRouteState::Active,
+                    2 => CarPlayRouteState::Rerouting,
+                    3 => CarPlayRouteState::Arrived,
+                    4 => CarPlayRouteState::Paused,
+                    5 => CarPlayRouteState::Cancelled,
+                    _ => CarPlayRouteState::NotSet,
+                };
+                let distance_units = rg.distance_units.map(|u| match u {
+                    0 => DistanceUnits::Kilometers,
+                    1 => DistanceUnits::Miles,
+                    2 => DistanceUnits::Meters,
+                    3 => DistanceUnits::Yards,
+                    _ => DistanceUnits::Feet,
+                });
+                let maneuver = map_iap2_maneuver(rg.maneuver_type.unwrap_or(0), rg.exit_number);
+                self.state
+                    .continuity_out
+                    .push(ContinuityEvent::RouteGuidance {
+                        guidance: CarPlayRouteGuidance {
+                            route_state,
+                            maneuver,
+                            distance_to_maneuver_m: rg.distance_m,
+                            distance_units,
+                            road_name: rg.road_name,
+                            current_road_name: rg.current_road,
+                            destination_name: rg.destination,
+                            speed_limit_kph: None,
+                            eta_seconds: rg.eta_seconds,
+                        },
+                    });
+            }
+            Iap2Event::CallState(cs) => {
+                let status = match cs.status {
+                    1 | 3 => CallStatus::Dialing,
+                    2 => CallStatus::Incoming,
+                    4 => CallStatus::Active,
+                    5 => CallStatus::Holding,
+                    6 => CallStatus::Disconnecting,
+                    _ => CallStatus::Idle,
+                };
+                let direction = cs.direction.map(|d| {
+                    if d == 0 {
+                        CallDirection::Incoming
+                    } else {
+                        CallDirection::Outgoing
+                    }
+                });
+                self.state.continuity_out.push(ContinuityEvent::CallState {
+                    call: CarPlayCallState {
+                        status,
+                        call_uuid: cs.call_uuid,
+                        display_name: cs.display_name,
+                        started_mono_ms: (status == CallStatus::Active).then(log::mono_ms),
+                        direction,
+                        muted: false,
+                    },
+                });
+            }
+            other => {
+                cprx_info!("Wi-Fi iAP2 event: {other:?}");
+            }
+        }
+    }
+
+    fn on_log_info(&self, msg: &str) {
+        cprx_info!("{msg}");
+    }
+}
+
+fn map_iap2_maneuver(code: u16, exit_number: Option<u8>) -> CarPlayManeuverType {
+    match code {
+        0 => CarPlayManeuverType::NoTurn,
+        1 | 20 => CarPlayManeuverType::Left,
+        2 | 21 => CarPlayManeuverType::Right,
+        4 | 18 | 19 | 26 => CarPlayManeuverType::UTurnLeft,
+        6 | 7 => CarPlayManeuverType::RoundaboutExit {
+            exit_number: exit_number.unwrap_or(1).max(1),
+        },
+        8 | 22 => CarPlayManeuverType::OffRampLeft,
+        9 | 53 => CarPlayManeuverType::MergeRight,
+        10 | 12 | 27 => CarPlayManeuverType::Arrive,
+        13 => CarPlayManeuverType::KeepLeft,
+        14 => CarPlayManeuverType::KeepRight,
+        23 => CarPlayManeuverType::OffRampRight,
+        24 => CarPlayManeuverType::ArriveLeft,
+        25 => CarPlayManeuverType::ArriveRight,
+        28..=46 => CarPlayManeuverType::RoundaboutExit {
+            exit_number: exit_number.unwrap_or((code - 27) as u8).max(1),
+        },
+        47 => CarPlayManeuverType::SharpLeft,
+        48 => CarPlayManeuverType::SharpRight,
+        49 => CarPlayManeuverType::SlightLeft,
+        50 => CarPlayManeuverType::SlightRight,
+        52 => CarPlayManeuverType::MergeLeft,
+        _ => CarPlayManeuverType::Straight,
+    }
+}

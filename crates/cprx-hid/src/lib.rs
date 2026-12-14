@@ -7,3 +7,4 @@ pub mod hid_bridge;
 pub mod knob;
 pub mod pll;
 pub mod resampler;
+pub mod wake;

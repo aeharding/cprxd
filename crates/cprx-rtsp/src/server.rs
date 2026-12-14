@@ -16,6 +16,7 @@ use cprx_hap::pair_verify::PairVerifySession;
 use cprx_hap::store::PairingStore;
 use cprx_hap::stream::HapStreamCipher;
 use cprx_hap::tlv8;
+use cprx_hid::wake::WakeNotifier;
 use cprx_iap2::control::{Iap2ControlSession, Iap2Event, Iap2SessionConfig};
 use cprx_iap2::link::{Iap2Link, LinkStreamParser};
 use cprx_mfi::MfiProvider;
@@ -210,6 +211,11 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig>;
     fn ev_ac_vo(&self) -> bool;
     fn oem_return_take_screen(&self) -> bool;
+    /// Optional pollable wakeup notifier signaled immediately whenever an outbound HID command
+    /// receives `200 OK` on the Reverse Event TCP channel.
+    fn hid_ack_wake(&self) -> Option<Arc<WakeNotifier>> {
+        None
+    }
 
     /// Returns `true` when incoming CarPlay RTSP/AirPlay connections MUST be refused
     /// (e.g. while `SetPairingMode { active: true }` or a post-`DisconnectSession` hold is active).
@@ -1157,6 +1163,7 @@ fn handle_setup(
         cb.ev_ac_vo(),
         Arc::clone(sess_stop),
         Arc::clone(liveness),
+        cb.hid_ack_wake(),
     ) {
         Ok((p, tx)) => {
             session_ctl.set_event_tx(tx.clone());

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -783,6 +784,22 @@ impl ControlServer {
 
     pub fn client_count(&self) -> usize {
         self.clients.len()
+    }
+
+    /// Appends the listener fd and all connected peer fds into `out` for event-driven `poll(2)`.
+    pub fn collect_poll_fds(&self, out: &mut Vec<libc::pollfd>) {
+        out.push(libc::pollfd {
+            fd: self.listener.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        });
+        for peer in &self.clients {
+            out.push(libc::pollfd {
+                fd: peer.stream.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+        }
     }
 
     /// Accepts pending non-blocking connections up to `MAX_CONTROL_CLIENTS`, invoking
