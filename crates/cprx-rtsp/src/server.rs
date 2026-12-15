@@ -35,6 +35,14 @@ pub const RTSP_READ_TIMEOUT: Duration = Duration::from_secs(10);
 pub const RTSP_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Debug, Clone)]
+pub struct ScreenStreamSetup {
+    pub stream_connection_id: u64,
+    pub latency_ms: Option<u64>,
+    pub raw_keys: Vec<String>,
+    pub shared_secret: [u8; 32],
+}
+
+#[derive(Debug, Clone)]
 pub struct AudioStreamSetup {
     pub stream_type: u8, // 100, 101, 102
     pub stream_connection_id: u64,
@@ -235,7 +243,7 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn on_session_liveness_summary(&self, _reason: &str, _snap: SessionLivenessSnapshot) {}
     fn on_session_ended(&self, reason: &str);
 
-    fn on_setup_screen(&self, shared_secret: [u8; 32], stream_conn_id: u64) -> io::Result<u16>;
+    fn on_setup_screen(&self, setup: ScreenStreamSetup) -> io::Result<u16>;
     fn on_teardown_screen(&self);
 
     fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16>;
@@ -313,6 +321,14 @@ impl ActiveSessionControl {
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|a| a.liveness.snapshot(Instant::now())))
+    }
+
+    /// Drains the current session's TimeSync RTT window as `(avg_us, max_us)` for `SCREEN_CADENCE`.
+    pub fn take_timesync_rtt_window(&self) -> Option<(u32, u32)> {
+        self.inner.lock().ok().and_then(|g| {
+            g.as_ref()
+                .and_then(|a| a.liveness.take_timesync_rtt_window())
+        })
     }
 
     pub fn event_sender(&self) -> Option<ReverseEventSender> {
@@ -450,7 +466,7 @@ pub fn spawn_rtsp_server(
                         let ctl_c = session_ctl.clone();
                         let dstop_c = Arc::clone(&daemon_stop);
 
-                        let _ =
+                        if let Err(e) =
                             thread::Builder::new()
                                 .name("cprx-rtsp-sess".into())
                                 .spawn(move || {
@@ -466,10 +482,18 @@ pub fn spawn_rtsp_server(
                                         sess_stop,
                                         dstop_c,
                                     );
-                                });
+                                })
+                        {
+                            cb.on_log_info(&format!("spawn cprx-rtsp-sess failed: {e}"));
+                        }
                     }
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(20));
+                        let mut pfd = libc::pollfd {
+                            fd: listener.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let _ = unsafe { libc::poll(&mut pfd, 1, 250) };
                     }
                     Err(_) => {
                         thread::sleep(Duration::from_millis(100));
@@ -1042,6 +1066,30 @@ fn handle_rtsp_connection(
     cb.on_rtsp_closed(session_installed);
 }
 
+fn extract_sanitized_plist_keys(pl: &Plist) -> Vec<String> {
+    let mut keys: Vec<String> = match pl {
+        Plist::Dict(entries) => entries
+            .iter()
+            .take(32)
+            .map(|(k, _)| {
+                k.chars()
+                    .take(48)
+                    .map(|c| {
+                        if c.is_ascii_graphic() && c != ',' {
+                            c
+                        } else {
+                            '_'
+                        }
+                    })
+                    .collect()
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    keys.sort();
+    keys
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_setup(
     req_pl: &Plist,
@@ -1071,37 +1119,26 @@ fn handle_setup(
                 .unwrap_or(0);
 
             match stype {
-                110 => match cb.on_setup_screen(secret, conn_id_u64) {
-                    Ok(data_port) => {
-                        resp_streams.push(Plist::dict(vec![
-                            ("type", Plist::UInt(110)),
-                            ("dataPort", Plist::UInt(u64::from(data_port))),
-                            ("streamConnectionID", conn_id_val),
-                        ]));
-                    }
-                    Err(e) => cb.on_log_info(&format!("SETUP screen(110) failed: {e}")),
-                },
-                100..=102 => {
-                    let mut raw_keys: Vec<String> = match s {
-                        Plist::Dict(entries) => entries
-                            .iter()
-                            .take(32)
-                            .map(|(k, _)| {
-                                k.chars()
-                                    .take(48)
-                                    .map(|c| {
-                                        if c.is_ascii_graphic() && c != ',' {
-                                            c
-                                        } else {
-                                            '_'
-                                        }
-                                    })
-                                    .collect()
-                            })
-                            .collect(),
-                        _ => Vec::new(),
+                110 => {
+                    let screen_setup = ScreenStreamSetup {
+                        stream_connection_id: conn_id_u64,
+                        latency_ms: s.get("latencyMs").and_then(Plist::as_u64),
+                        raw_keys: extract_sanitized_plist_keys(s),
+                        shared_secret: secret,
                     };
-                    raw_keys.sort();
+                    match cb.on_setup_screen(screen_setup) {
+                        Ok(data_port) => {
+                            resp_streams.push(Plist::dict(vec![
+                                ("type", Plist::UInt(110)),
+                                ("dataPort", Plist::UInt(u64::from(data_port))),
+                                ("streamConnectionID", conn_id_val),
+                            ]));
+                        }
+                        Err(e) => cb.on_log_info(&format!("SETUP screen(110) failed: {e}")),
+                    }
+                }
+                100..=102 => {
+                    let raw_keys = extract_sanitized_plist_keys(s);
                     let setup = AudioStreamSetup {
                         stream_type: stype,
                         stream_connection_id: conn_id_u64,
@@ -1484,11 +1521,12 @@ mod tests {
     }
 
     #[test]
-    fn handle_setup_audio_extracts_diagnostic_keys_and_buffer_metadata() {
+    fn handle_setup_screen_and_audio_extract_diagnostic_keys_and_buffer_metadata() {
         use std::net::Ipv4Addr;
 
         struct CaptureCb {
-            captured: Mutex<Option<AudioStreamSetup>>,
+            captured_screen: Mutex<Option<ScreenStreamSetup>>,
+            captured_audio: Mutex<Option<AudioStreamSetup>>,
         }
         impl RtspCallbacks for CaptureCb {
             fn info_config(&self) -> AccessoryInfoConfig {
@@ -1507,12 +1545,13 @@ mod tests {
             fn on_rtsp_setup_start(&self, _device_name: Option<&str>) {}
             fn on_session_live(&self, _device_name: Option<String>, _tx: ReverseEventSender) {}
             fn on_session_ended(&self, _reason: &str) {}
-            fn on_setup_screen(&self, _secret: [u8; 32], _cid: u64) -> io::Result<u16> {
+            fn on_setup_screen(&self, setup: ScreenStreamSetup) -> io::Result<u16> {
+                *self.captured_screen.lock().unwrap() = Some(setup);
                 Ok(50000)
             }
             fn on_teardown_screen(&self) {}
             fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16> {
-                *self.captured.lock().unwrap() = Some(setup);
+                *self.captured_audio.lock().unwrap() = Some(setup);
                 Ok(50102)
             }
             fn on_teardown_audio(&self, _stream_type: u8) {}
@@ -1528,23 +1567,32 @@ mod tests {
         }
 
         let cap = Arc::new(CaptureCb {
-            captured: Mutex::new(None),
+            captured_screen: Mutex::new(None),
+            captured_audio: Mutex::new(None),
         });
         let cb: Arc<dyn RtspCallbacks> = cap.clone();
         let req = Plist::dict(vec![(
             "streams",
-            Plist::Array(vec![Plist::dict(vec![
-                ("type", Plist::UInt(102)),
-                ("streamConnectionID", Plist::UInt(77)),
-                ("audioFormat", Plist::UInt(0x40_0000)),
-                ("audioType", Plist::String("media".into())),
-                ("spf", Plist::UInt(1024)),
-                ("ct", Plist::UInt(4)),
-                ("audioBufferSize", Plist::UInt(131_072)),
-                ("latencyMs", Plist::UInt(80)),
-                ("dataPort", Plist::UInt(6000)),
-                ("controlPort", Plist::UInt(6001)),
-            ])]),
+            Plist::Array(vec![
+                Plist::dict(vec![
+                    ("type", Plist::UInt(110)),
+                    ("streamConnectionID", Plist::UInt(99)),
+                    ("latencyMs", Plist::UInt(90)),
+                    ("timestampRawNs", Plist::Bool(true)),
+                ]),
+                Plist::dict(vec![
+                    ("type", Plist::UInt(102)),
+                    ("streamConnectionID", Plist::UInt(77)),
+                    ("audioFormat", Plist::UInt(0x40_0000)),
+                    ("audioType", Plist::String("media".into())),
+                    ("spf", Plist::UInt(1024)),
+                    ("ct", Plist::UInt(4)),
+                    ("audioBufferSize", Plist::UInt(131_072)),
+                    ("latencyMs", Plist::UInt(80)),
+                    ("dataPort", Plist::UInt(6000)),
+                    ("controlPort", Plist::UInt(6001)),
+                ]),
+            ]),
         )]);
         let mut dev_name = None;
         let mut event_tx = None;
@@ -1566,14 +1614,27 @@ mod tests {
         );
         assert_eq!(
             resp.get("streams").and_then(Plist::as_array).unwrap().len(),
-            1
+            2
         );
-        let got = cap
-            .captured
+        let got_scr = cap
+            .captured_screen
             .lock()
             .unwrap()
             .clone()
-            .expect("captured setup");
+            .expect("captured screen setup");
+        assert_eq!(got_scr.stream_connection_id, 99);
+        assert_eq!(got_scr.latency_ms, Some(90));
+        assert_eq!(
+            got_scr.raw_keys,
+            vec!["latencyMs", "streamConnectionID", "timestampRawNs", "type"]
+        );
+
+        let got = cap
+            .captured_audio
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured audio setup");
         assert_eq!(got.stream_type, 102);
         assert_eq!(got.ct, Some(4));
         assert_eq!(got.audio_buffer_size, Some(131_072));

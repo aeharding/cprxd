@@ -117,6 +117,11 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 Some(Entity::Accessory) => 2,
             };
             let screen = request.screen.map(map_tr);
+            if matches!(screen, Some((1, _, _))) {
+                // Host taking MainScreen back (e.g. Home/Settings switch) -> expect clean
+                // Screen TCP EOF right alongside RTSP TEARDOWN streams:[110].
+                state.mark_screen_expect_teardown();
+            }
             let audio = request.main_audio.map(map_tr);
             let tbt = request.turn_by_turn.map(map_ent);
             let call = request.phone_call.map(map_ent);
@@ -210,7 +215,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             if let Ok(g) = state.bt_ctl.lock()
                 && let Some(ref ctl) = *g
             {
-                ctl.request_disconnect_user(bt_mac, clear_flag, true, false);
+                ctl.request_disconnect_user(bt_mac, clear_flag, true);
             }
             #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
             let _ = bt_mac;
@@ -276,7 +281,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             if let Ok(g) = state.bt_ctl.lock()
                 && let Some(ref ctl) = *g
             {
-                ctl.request_disconnect_user(bt_mac, true, false, false);
+                ctl.request_disconnect_user(bt_mac, true, false);
             }
             #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
             let _ = bt_mac;
@@ -285,8 +290,13 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
         }
         ContinuityCommand::ClearPairings => {
             cprx_life!("CLEAR_PAIRINGS", "reason=ipc_command");
-            state.set_user_disconnected(true);
+            // Clear all cached/suppressed pairing state WITHOUT arming a blank
+            // `(user_disconnected=true, suppressed_mac=None)` rejection trap: wiping
+            // `PairingStore` controllers already rejects any prior phone's HAP Pair-Verify,
+            // while future newly paired phones must connect cleanly even after Discoverable ends.
+            state.clear_mdns_autoconnect_suppression();
             state.clear_ctrl_inviter_peers();
+            state.pause_ctrl_inviter(Duration::from_secs(3));
             state.send_mdns_goodbye();
             if state.session_ctl.is_active() {
                 state.disconnect_cmd_active.store(true, Ordering::SeqCst);
@@ -304,7 +314,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             if let Ok(g) = state.bt_ctl.lock()
                 && let Some(ref ctl) = *g
             {
-                ctl.request_disconnect_user(None, true, false, true);
+                ctl.clear_all_pairings_disconnect();
             }
             state.session_ctl.disconnect_active();
             state.restore_bt_coex("clear_pairings");

@@ -266,6 +266,9 @@ where
                                 if let Some(sample) = parse_timesync_response(&buf[..n], t_now)
                                     && sample.rtt_ns >= 0
                                 {
+                                    let rtt_us =
+                                        (sample.rtt_ns / 1_000).min(i64::from(u32::MAX)) as u32;
+                                    liveness.record_timesync_rtt_us(rtt_us);
                                     let accept = match min_rtt_ns {
                                         None => true,
                                         Some(min_r) => {

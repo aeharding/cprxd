@@ -5,7 +5,7 @@
 use crate::alsa::StereoPlaybackSink;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
@@ -381,6 +381,44 @@ impl MixerCore {
         }
     }
 
+    /// Computes the soonest pending mixer watchdog deadline while idle (or `None` when completely
+    /// quiescent so the mixer thread can park on its `Condvar` with near-zero CPU wakeups).
+    pub fn next_idle_wait(&self, now_ms: u64) -> Option<Duration> {
+        let mut min_ms: Option<u64> = None;
+        let mut consider = |deadline_ms: u64| {
+            let rem = deadline_ms.saturating_sub(now_ms).max(1);
+            min_ms = Some(match min_ms {
+                Some(cur) => cur.min(rem),
+                None => rem,
+            });
+        };
+        if self.duck_active
+            && self.open_alt_streams == 0
+            && self.alt.is_empty()
+            && let Some(t) = self.alt_closed_at_ms
+        {
+            consider(t.saturating_add(ALT_AUTO_UNDUCK_GRACE_MS));
+        }
+        if (self.open_alt_streams > 0 || !self.alt.is_empty())
+            && let Some(t) = self.last_alt_pkt_ms
+        {
+            consider(t.saturating_add(ALT_STALL_WATCHDOG_MS).saturating_add(1));
+        }
+        if self.duck_active {
+            consider(
+                self.duck_started_ms
+                    .saturating_add(DUCK_WATCHDOG_MS)
+                    .saturating_add(1),
+            );
+        }
+        if self.nav_split_active
+            && let Some(t) = self.last_alt_nonsilent_ms
+        {
+            consider(t.saturating_add(NAV_SILENCE_HOLD_MS).saturating_add(1));
+        }
+        min_ms.map(|ms| Duration::from_millis(ms.min(250)))
+    }
+
     pub fn recompute_edges(&mut self, now_ms: u64) -> MixerEdgeEvents {
         let mut events = MixerEdgeEvents::default();
 
@@ -549,6 +587,7 @@ pub trait MixerCallbacks: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct AudioMixerHandle {
     core: Arc<Mutex<MixerCore>>,
+    wake: Arc<Condvar>,
     cb: Arc<dyn MixerCallbacks>,
     flush_pending: Arc<AtomicBool>,
 }
@@ -561,13 +600,15 @@ impl AudioMixerHandle {
         stop: Arc<AtomicBool>,
     ) -> Self {
         let core = Arc::new(Mutex::new(MixerCore::new(bose_nav_split)));
+        let wake = Arc::new(Condvar::new());
         let flush_pending = Arc::new(AtomicBool::new(false));
 
         let core_t = Arc::clone(&core);
+        let wake_t = Arc::clone(&wake);
         let cb_t = Arc::clone(&cb);
         let flush_t = Arc::clone(&flush_pending);
 
-        let _ = thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("cprx-alsa-mix".into())
             .spawn(move || {
                 // Gently elevate audio mixer thread priority on Linux if permitted
@@ -579,7 +620,7 @@ impl AudioMixerHandle {
                 let mut period_buf = [0i16; PERIOD_FRAMES * 2];
                 let mut open_err_logged = false;
 
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Acquire) {
                     let now = mono_ms();
                     if flush_t.swap(false, Ordering::AcqRel) {
                         let can_drop = core_t.lock().map(|mut c| c.flush_media()).unwrap_or(false);
@@ -598,38 +639,67 @@ impl AudioMixerHandle {
                     };
                     dispatch_edges(&*cb_t, edges);
 
+                    let mut park_idle = false;
                     if had_audio || sink.is_open() {
                         if should_close {
                             sink.close();
                             open_err_logged = false;
-                            thread::sleep(Duration::from_millis(10));
+                            park_idle = true;
                         } else if let Err(e) = sink.write_frames(&period_buf) {
                             if !open_err_logged {
                                 cb_t.on_audio_error(&format!("ALSA playback error: {e}"));
                                 open_err_logged = true;
                             }
                             sink.close();
-                            thread::sleep(Duration::from_millis(25));
+                            if let Ok(guard) = core_t.lock()
+                                && !stop.load(Ordering::Acquire)
+                            {
+                                let _ = wake_t.wait_timeout(guard, Duration::from_millis(25));
+                            }
                         } else {
                             open_err_logged = false;
                         }
                     } else {
-                        thread::sleep(Duration::from_millis(10));
+                        park_idle = true;
+                    }
+
+                    if park_idle
+                        && let Ok(guard) = core_t.lock()
+                        && !stop.load(Ordering::Acquire)
+                        && !flush_t.load(Ordering::Acquire)
+                        && !guard.has_pending_audio()
+                    {
+                        let wait_dur = guard
+                            .next_idle_wait(mono_ms())
+                            .unwrap_or(Duration::from_millis(500));
+                        let _ = wake_t.wait_timeout(guard, wait_dur);
                     }
                 }
                 sink.close();
-            });
+            })
+        {
+            cb.on_audio_error(&format!("spawn cprx-alsa-mix thread failed: {e}"));
+        }
 
         Self {
             core,
+            wake,
             cb,
             flush_pending,
+        }
+    }
+
+    /// Wakes the idle mixer thread immediately (used during daemon shutdown).
+    pub fn signal_wake(&self) {
+        if let Ok(_guard) = self.core.lock() {
+            self.wake.notify_all();
         }
     }
 
     pub fn push_pcm(&self, lane: MixerLane, stereo_48k: &[i16]) {
         if let Ok(mut c) = self.core.lock() {
             let edges = c.push_pcm(lane, stereo_48k, mono_ms());
+            self.wake.notify_one();
             drop(c);
             dispatch_edges(&*self.cb, edges);
         }
@@ -638,6 +708,7 @@ impl AudioMixerHandle {
     pub fn on_stream_opened(&self, lane: MixerLane) {
         if let Ok(mut c) = self.core.lock() {
             let edges = c.on_stream_opened(lane, mono_ms());
+            self.wake.notify_one();
             drop(c);
             dispatch_edges(&*self.cb, edges);
         }
@@ -646,6 +717,7 @@ impl AudioMixerHandle {
     pub fn on_stream_closed(&self, lane: MixerLane) {
         if let Ok(mut c) = self.core.lock() {
             let edges = c.on_stream_closed(lane, mono_ms());
+            self.wake.notify_one();
             drop(c);
             dispatch_edges(&*self.cb, edges);
         }
@@ -654,6 +726,7 @@ impl AudioMixerHandle {
     pub fn set_modes_preemption(&self, siri_or_call: bool) {
         if let Ok(mut c) = self.core.lock() {
             let edges = c.set_modes_preemption(siri_or_call, mono_ms());
+            self.wake.notify_one();
             drop(c);
             dispatch_edges(&*self.cb, edges);
         }
@@ -662,6 +735,7 @@ impl AudioMixerHandle {
     pub fn on_duck_audio(&self, volume_db: f64, duration_ms: f64) {
         if let Ok(mut c) = self.core.lock() {
             let edges = c.on_duck_audio(volume_db, duration_ms, mono_ms());
+            self.wake.notify_one();
             drop(c);
             dispatch_edges(&*self.cb, edges);
         }
@@ -670,6 +744,7 @@ impl AudioMixerHandle {
     pub fn on_unduck_audio(&self, volume_db: f64, duration_ms: f64) {
         if let Ok(mut c) = self.core.lock() {
             let edges = c.on_unduck_audio(volume_db, duration_ms, mono_ms());
+            self.wake.notify_one();
             drop(c);
             dispatch_edges(&*self.cb, edges);
         }
@@ -683,15 +758,20 @@ impl AudioMixerHandle {
 
     pub fn flush(&self) {
         self.flush_pending.store(true, Ordering::Release);
+        self.signal_wake();
     }
 
     pub fn reset_session(&self) {
         if let Ok(mut c) = self.core.lock() {
             let edges = c.reset_session(mono_ms());
+            self.flush_pending.store(true, Ordering::Release);
+            self.wake.notify_one();
             drop(c);
             dispatch_edges(&*self.cb, edges);
+        } else {
+            self.flush_pending.store(true, Ordering::Release);
+            self.signal_wake();
         }
-        self.flush_pending.store(true, Ordering::Release);
     }
 
     pub fn trim_count(&self) -> u64 {
@@ -932,5 +1012,84 @@ mod tests {
         let (had, _) = m.mix_period(&mut out, 210);
         assert!(had);
         assert_eq!(out[0], 4000);
+    }
+
+    #[test]
+    fn mixer_condvar_wakes_immediately_on_pcm_push_and_tracks_watchdog_deadlines() {
+        use std::sync::atomic::AtomicU32;
+        use std::time::Instant;
+
+        let mut core = MixerCore::new(false);
+        assert_eq!(core.next_idle_wait(1_000), None);
+        core.on_duck_audio(-14.0, 100.0, 1_000);
+        assert!(core.next_idle_wait(1_050).is_some());
+
+        struct CountingSink {
+            writes: Arc<AtomicU32>,
+            open: bool,
+        }
+        impl StereoPlaybackSink for CountingSink {
+            fn ensure_open(&mut self) -> std::io::Result<()> {
+                self.open = true;
+                Ok(())
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+            fn write_frames(&mut self, buf: &[i16]) -> std::io::Result<usize> {
+                self.open = true;
+                self.writes.fetch_add(1, Ordering::Release);
+                Ok(buf.len() / 2)
+            }
+            fn delay_frames(&self) -> Option<isize> {
+                Some(0)
+            }
+            fn drop_and_prepare(&mut self) {}
+            fn close(&mut self) {
+                self.open = false;
+            }
+        }
+        struct NoopCb;
+        impl MixerCallbacks for NoopCb {
+            fn on_alt_audio_state(&self, _active: bool) {}
+            fn on_nav_split_state(&self, _active: bool) {}
+            fn on_audio_error(&self, _msg: &str) {}
+        }
+
+        let writes = Arc::new(AtomicU32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mixer = AudioMixerHandle::spawn(
+            false,
+            CountingSink {
+                writes: Arc::clone(&writes),
+                open: false,
+            },
+            Arc::new(NoopCb),
+            Arc::clone(&stop),
+        );
+
+        // Let mixer enter Condvar idle wait (500 ms timeout)
+        thread::sleep(Duration::from_millis(30));
+        assert_eq!(writes.load(Ordering::Acquire), 0);
+
+        // Push audio -> Condvar must wake well under 50 ms (vs 500 ms idle timeout)!
+        let t0 = Instant::now();
+        let pcm = vec![2000i16; PERIOD_FRAMES * 4];
+        mixer.push_pcm(MixerLane::AltPrompt, &pcm);
+        while writes.load(Ordering::Acquire) == 0 && t0.elapsed() < Duration::from_millis(250) {
+            thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            writes.load(Ordering::Acquire) >= 1,
+            "mixer failed to wake on Condvar"
+        );
+        assert!(
+            t0.elapsed() < Duration::from_millis(100),
+            "mixer took too long to wake: {:?}",
+            t0.elapsed()
+        );
+
+        stop.store(true, Ordering::Release);
+        mixer.signal_wake();
     }
 }

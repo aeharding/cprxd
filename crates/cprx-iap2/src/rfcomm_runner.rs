@@ -16,6 +16,9 @@ const RFCOMM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const POST_WIFI_CREDS_ACKED_CLOSE_DELAY: Duration = Duration::from_millis(220);
 /// Hard upper bound to close RFCOMM after `WifiCredentialsSent` even if the final link ACK is lost.
 pub const POST_WIFI_CREDS_MAX_CLOSE_DELAY: Duration = Duration::from_millis(450);
+/// Safety cap for the post-`WifiCredentialsSent` handoff thread awaiting RFCOMM close before
+/// calling BlueZ `Device1.Disconnect()` (slightly above `POST_WIFI_CREDS_MAX_CLOSE_DELAY`).
+pub const POST_WIFI_CREDS_CLOSE_WAIT_CAP: Duration = Duration::from_millis(550);
 
 /// Returns `true` when the bootstrap RFCOMM channel should close cleanly after `WifiCredentialsSent`.
 pub fn should_close_after_wifi_creds(elapsed: Duration, unacked_count: usize) -> bool {

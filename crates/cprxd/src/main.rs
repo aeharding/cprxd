@@ -255,6 +255,7 @@ fn main() -> ExitCode {
                --iface <ifname>               Wi-Fi AP interface (default wlan0)\n\
                --hci <hci>                    BlueZ HCI adapter (default hci0)\n\
                --ssid <ssid>                  Wi-Fi AP SSID advertised via iAP2 (passphrase via CPRX_PASS)\n\
+               --channel <1..=14>             Wi-Fi AP 2.4 GHz channel advertised via iAP2 (default 6)\n\
                --name <alias>                 Accessory / Bluetooth friendly name (default CarPlay)\n\
                --alsa-dev <dev>               ALSA playback/capture device (default hw:0,0)\n\
                --rtsp-port <port>             AirPlay RTSP control TCP port (default 7000)\n\
@@ -302,12 +303,14 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} bluez_dbus={} iface={} hci={} rtsp_port={} geom={}x{} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} alsa_dev={} aac_lc={} bose_nav_split={} bt_agent={} bt_disc={}",
+        "version={} neon={} bluez_dbus={} iface={} hci={} channel={} ssid={:?} rtsp_port={} geom={}x{} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} alsa_dev={} aac_lc={} bose_nav_split={} bt_agent={} bt_disc={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg!(all(target_os = "linux", feature = "bluez-dbus")),
         cfg.iface,
         cfg.hci,
+        cfg.channel,
+        cfg.ssid,
         cfg.rtsp_port,
         cfg.display_width,
         cfg.display_height,
@@ -601,6 +604,16 @@ fn main() -> ExitCode {
             Arc::clone(mfi_arc),
             Arc::clone(&stop),
             move |ev| match ev {
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::WaitingHci {
+                    hci,
+                    elapsed_s,
+                    bluez_online,
+                } => {
+                    cprx_life!(
+                        "BT_WAITING_HCI",
+                        "hci={hci} elapsed_s={elapsed_s} bluez_online={bluez_online}"
+                    );
+                }
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::ProfilesReady => {
                     log::emit_boot_stage("bluez_profiles_ready", None);
                 }
@@ -623,6 +636,18 @@ fn main() -> ExitCode {
                     log::emit_boot_stage("iap2_connected", Some(&peer_mac));
                     log::emit_boot_stage("bt_acl_connected", Some(&peer_mac));
                     cprx_life!("BT_IAP2_CONNECTED", "peer_mac={peer_mac}");
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::RfcommClosed {
+                    peer_mac,
+                    wifi_creds_sent,
+                } => {
+                    cprx_life!(
+                        "BT_RFCOMM_CLOSED",
+                        "peer_mac={peer_mac} wifi_creds_sent={wifi_creds_sent}"
+                    );
+                    if wifi_creds_sent {
+                        state_bt.notify_post_creds_rfcomm_closed();
+                    }
                 }
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::AclDisconnected {
                     peer_mac,
@@ -648,9 +673,10 @@ fn main() -> ExitCode {
                         }
                         cprx_iap2::control::Iap2Event::WifiCredentialsSent => {
                             log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
-                            // Pause BT paging 8 s, boost mDNS, then at +280 ms synchronously
-                            // disconnect BT ACL & wait for LMP_DETACH completion BEFORE setting
-                            // wl12xx bt_coex_state=0 (w/ 8 s auto-restore watchdog)!
+                            // Pause BT paging 8 s, boost mDNS, wait directly for RFCOMM close
+                            // (bounded at 550 ms), then synchronously disconnect BT ACL & wait up
+                            // to 1,200 ms for LMP_DETACH completion BEFORE setting bt_coex_state=0
+                            // (with 8 s auto-restore watchdog)!
                             state_bt.schedule_post_creds_handoff(Some(peer_mac.clone()));
                         }
                         _ => {}

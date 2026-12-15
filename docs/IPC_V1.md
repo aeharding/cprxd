@@ -204,7 +204,7 @@ Accumulates rapid rotary spins into saturating `i8` `pending_wheel` under 1-in-f
 |---|---|---|---|
 | **Reverse Events TCP** (`hidSendReport` / commands) | **`AC_VO`** (`CPRX_EV_AC_VO=1`) | `0xC0` (DSCP CS6) | `TCP_NODELAY=1`, per-chunk `TCP_QUICKACK`, strict stop-and-wait (`CPRX_EV_STOP_WAIT=1`) |
 | **RTCP TimeSync / KeepAlive UDP** (`timingPort` / `keepAlivePort`) | **`AC_VO`** | `0xC0` (DSCP CS6) | Dual-stack UDP, never starved behind video bursts |
-| **Screen Video TCP** (H.264 RX) | **`AC_VI`** | `0x80` (DSCP CS4) | `SO_RCVBUF` unlocked (Linux TCP DRS unless `CPRX_SCREEN_RCVBUF > 0`), per-chunk `TCP_QUICKACK` |
+| **Screen Video TCP** (H.264 RX) | **`AC_VI`** | `0x80` (DSCP CS4) | `SO_RCVBUF` unlocked (Linux TCP DRS unless `CPRX_SCREEN_RCVBUF > 0`), once-per-frame `TCP_QUICKACK` |
 | **Uplink Mic Audio UDP** (Siri / Call TX) | **`AC_BE`** | `0x00` | Cloned `dataPort` UDP fd, `SO_SNDBUF = 32768`, drop frames `> 160 ms` old |
 | **RTSP Control TCP** | `AC_BE` | `0x00` | `TCP_NODELAY=1`, `SO_KEEPALIVE` (`10 s` idle + `5×3 s` probes), `TCP_USER_TIMEOUT = 20 s` |
 | **Video Sink Unix Stream** (`--vpu-sock`) | N/A | N/A | `SO_SNDBUF = 1,048,576` (`1 MiB`) |
@@ -231,6 +231,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 | `--iface <ifname>` | `CPRX_IFACE` | `wlan0` | AP network interface for mDNS & AirPlay |
 | `--hci <hci>` | `CPRX_HCI` | `hci0` | BlueZ HCI adapter |
 | `--ssid <ssid>` | `CPRX_SSID` | `CarPlay-AP` | Wi-Fi AP SSID sent over Bluetooth iAP2 (`0x5703`) |
+| `--channel <1..=14>` | `CPRX_CHANNEL` | `6` | Wi-Fi AP 2.4 GHz channel sent over Bluetooth iAP2 (`0x5703`) |
 | *(env only — never argv!)* | `CPRX_PASS` | *(empty)* | Wi-Fi AP WPA2-PSK sent over iAP2 (`0x5703`); **never logged** |
 | `--name <alias>` | `CPRX_NAME` | `CarPlay` | Accessory & Bluetooth friendly name |
 | `--alsa-dev <dev>` | `CPRX_ALSA_DEV` | `hw:0,0` | Direct kernel Linux ALSA playback/capture PCM device |
@@ -260,7 +261,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 
 ### 8.1 Always-On `LIFE` Lines & Column-0 `BOOT_STAGE` Markers
 
-Even in quiet mode (`CPRX_VERBOSE=0`), `cprxd` emits monotonic `[<secs:5>.<ms:03>s LIFE  cprxd]` lifecycle transitions (`DAEMON_START`, `CONTROL_LISTENING`, `HID_LISTENING`, `HID_FIRST_TOUCH`, `HID_FIRST_KNOB`, `HID_PARSE_ERR`, `HID_DROP_NO_SESSION`, `OEM_ICONS_READY`, `OEM_ICONS_EMPTY`, `OEM_ICON_ERR`, `SESSION_CONNECTED`, `SESSION_LIVENESS`, `SESSION_DISCONNECTED`, `BT_COEX`, `BT_ACL_DISCONNECT`, `DISABLE_BLUETOOTH`, `SCREEN_CADENCE`, `CARPLAY_OPEN_AUDIO`, `CARPLAY_CLOSE_AUDIO`, `AUDIO_RX_ERR`, `CARPLAY_AUDIO_DUCK`, `CARPLAY_AUDIO_UNDUCK`, `CARPLAY_ALT_AUDIO_STATE`, `CARPLAY_AUDIO_NAV_SPLIT`, `SET_PAIRING_MODE`, `PAIRING_MODE_SUPPRESS`, `RECONNECT_SUPPRESS`, `FORGET_DEVICE`, `CLEAR_PAIRINGS`, `DISCONNECT_SESSION`, `CONNECT_SESSION`) and column-0 `BOOT_STAGE stage=<name> ts_us=<mono_us> [detail=<token>]` markers to `stderr`. Secrets (`CPRX_PASS`, Ed25519 seeds) are **never** logged.
+Even in quiet mode (`CPRX_VERBOSE=0`), `cprxd` emits monotonic `[<secs:5>.<ms:03>s LIFE  cprxd]` lifecycle transitions (`DAEMON_START`, `CONTROL_LISTENING`, `HID_LISTENING`, `HID_FIRST_TOUCH`, `HID_FIRST_KNOB`, `HID_PARSE_ERR`, `HID_DROP_NO_SESSION`, `OEM_ICONS_READY`, `OEM_ICONS_EMPTY`, `OEM_ICON_ERR`, `SESSION_CONNECTED`, `SESSION_LIVENESS`, `SESSION_DISCONNECTED`, `BT_WAITING_HCI`, `BT_HCI_READY`, `BT_IAP2_CONNECTED`, `BT_RFCOMM_CLOSED`, `BT_COEX`, `BT_ACL_DISCONNECT`, `DISABLE_BLUETOOTH`, `SCREEN_SETUP`, `SCREEN_FIRST_IDR`, `SCREEN_CADENCE`, `SCREEN_CLOSED`, `CARPLAY_OPEN_AUDIO`, `CARPLAY_CLOSE_AUDIO`, `AUDIO_RX_ERR`, `CARPLAY_AUDIO_DUCK`, `CARPLAY_AUDIO_UNDUCK`, `CARPLAY_ALT_AUDIO_STATE`, `CARPLAY_AUDIO_NAV_SPLIT`, `SET_PAIRING_MODE`, `PAIRING_MODE_SUPPRESS`, `RECONNECT_SUPPRESS`, `FORGET_DEVICE`, `CLEAR_PAIRINGS`, `DISCONNECT_SESSION`, `CONNECT_SESSION`) and column-0 `BOOT_STAGE stage=<name> ts_us=<mono_us> [detail=<token>]` markers to `stderr`. Secrets (`CPRX_PASS`, Ed25519 seeds) are **never** logged.
 
 ### 8.2 Bounded ~64 KiB In-Memory Ring Flight Recorder (`SIGUSR1` / `DumpDiag`)
 

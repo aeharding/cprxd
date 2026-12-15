@@ -457,6 +457,16 @@ impl EnvConfig {
                 "--ssid" => {
                     self.ssid = next_val(&mut i, inline_val, "--ssid")?;
                 }
+                "--channel" => {
+                    let v = next_val(&mut i, inline_val, "--channel")?;
+                    let ch = v
+                        .trim()
+                        .parse::<u8>()
+                        .ok()
+                        .filter(|&c| (1..=14).contains(&c))
+                        .ok_or_else(|| format!("invalid --channel '{v}' (expected 1..=14)"))?;
+                    self.channel = ch;
+                }
                 "--name" => {
                     self.bt_alias = next_val(&mut i, inline_val, "--name")?;
                 }
@@ -574,6 +584,7 @@ mod tests {
             "--width",
             "1280",
             "--height=720",
+            "--channel=11",
             "--bose-split",
             "--advertise-aac-lc",
         ]
@@ -594,6 +605,7 @@ mod tests {
         );
         assert_eq!(cfg.bt_coex_mode, BtCoexMode::None);
         assert_eq!((cfg.display_width, cfg.display_height), (1280, 720));
+        assert_eq!(cfg.channel, 11);
         assert!(cfg.bose_nav_split);
         assert!(cfg.advertise_aac_lc);
 
@@ -616,6 +628,14 @@ mod tests {
         );
         assert!(
             cfg.apply_cli_args(&["--width".into(), "100".into()])
+                .is_err()
+        );
+        assert!(
+            cfg.apply_cli_args(&["--channel".into(), "0".into()])
+                .is_err()
+        );
+        assert!(
+            cfg.apply_cli_args(&["--channel".into(), "15".into()])
                 .is_err()
         );
         assert!(cfg.apply_cli_args(&["--debug-udp".into()]).is_err());

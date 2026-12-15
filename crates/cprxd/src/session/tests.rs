@@ -291,9 +291,12 @@ fn ios_wire_15_18_26_fixture_verifies_duck_db_opus_48k_radio_priority_and_pairin
             .is_some()
     );
 
-    // 5. Verify ClearPairings clears ALL remaining controllers from PairingStore
+    // 5. Verify ClearPairings clears ALL remaining controllers from PairingStore AND does NOT
+    //    leave a blank `user_disconnected=true` suppression trap blocking newly paired phones!
     st.handle_continuity_command(ContinuityCommand::ClearPairings);
     assert_eq!(store.lock().unwrap().paired_count(), 0);
+    assert!(!st.is_user_disconnected());
+    assert!(!st.is_mdns_autoconnect_suppressed());
     let reloaded = PairingStore::load_existing(&cfg.homekit_path).unwrap();
     assert_eq!(reloaded.paired_count(), 0);
 
@@ -1107,4 +1110,47 @@ fn continuity_loop_wakes_immediately_on_eventfd_for_commands_and_events() {
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn post_creds_rfcomm_waiter_wakes_immediately_and_isolates_generations() {
+    let waiter = Arc::new(PostCredsRfcommWaiter::default());
+
+    // 1) Pre-signaled close (RfcommClosed arrived before waiter entered wait) -> returns immediately!
+    waiter.arm(1);
+    waiter.notify_closed();
+    let t0 = Instant::now();
+    assert!(waiter.wait_until_closed(1, Duration::from_millis(500), || false));
+    assert!(t0.elapsed() < Duration::from_millis(50));
+
+    // 2) Concurrent notify_closed wakes blocked waiter immediately (< 100 ms vs 550 ms cap)
+    waiter.arm(2);
+    let w2 = Arc::clone(&waiter);
+    let t1 = Instant::now();
+    let handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        w2.notify_closed();
+    });
+    assert!(waiter.wait_until_closed(2, Duration::from_millis(550), || false));
+    handle.join().unwrap();
+    assert!(t1.elapsed() < Duration::from_millis(150));
+
+    // 3) Re-arming a newer generation cancels stale waiter cleanly (returns false immediately)
+    waiter.arm(3);
+    let w3 = Arc::clone(&waiter);
+    let t2 = Instant::now();
+    let handle2 = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(15));
+        w3.arm(4);
+    });
+    assert!(!waiter.wait_until_closed(3, Duration::from_millis(550), || false));
+    handle2.join().unwrap();
+    assert!(t2.elapsed() < Duration::from_millis(150));
+
+    // 4) Unsignaled wait caps cleanly at timeout
+    waiter.arm(5);
+    let t3 = Instant::now();
+    assert!(!waiter.wait_until_closed(5, Duration::from_millis(35), || false));
+    assert!(t3.elapsed() >= Duration::from_millis(30));
+    assert!(t3.elapsed() < Duration::from_millis(200));
 }

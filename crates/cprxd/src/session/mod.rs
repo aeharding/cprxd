@@ -33,13 +33,79 @@ use cprx_media::screen::ScreenStreamHandle;
 use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
 use cprx_rtsp::server::ActiveSessionControl;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 type InfoCacheEntry = ((bool, String, String, String, u32), Vec<u8>);
 
 pub const DEFAULT_PAIRING_MODE_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Default)]
+struct PostCredsRfcommState {
+    armed_gen: Option<u32>,
+    closed: bool,
+}
+
+/// Generation-keyed `Condvar` rendezvous synchronizing `cprx-iap2-bt`'s RFCOMM close with
+/// `cprx-coex-handoff`'s BlueZ `Device1.Disconnect()` call (eliminates blind sleep coupling).
+#[derive(Default)]
+pub(crate) struct PostCredsRfcommWaiter {
+    state: Mutex<PostCredsRfcommState>,
+    cvar: Condvar,
+}
+
+impl PostCredsRfcommWaiter {
+    pub fn arm(&self, gen_id: u32) {
+        if let Ok(mut g) = self.state.lock() {
+            g.armed_gen = Some(gen_id);
+            g.closed = false;
+            self.cvar.notify_all();
+        }
+    }
+
+    pub fn notify_closed(&self) {
+        if let Ok(mut g) = self.state.lock() {
+            g.closed = true;
+            self.cvar.notify_all();
+        }
+    }
+
+    pub fn notify_all(&self) {
+        if let Ok(_g) = self.state.lock() {
+            self.cvar.notify_all();
+        }
+    }
+
+    /// Waits up to `cap` for the RFCOMM channel armed at `my_gen` to close, or until
+    /// `should_abort()` becomes `true`. Returns `true` iff close was explicitly signaled.
+    pub fn wait_until_closed<F>(&self, my_gen: u32, cap: Duration, mut should_abort: F) -> bool
+    where
+        F: FnMut() -> bool,
+    {
+        let start = Instant::now();
+        let Ok(mut g) = self.state.lock() else {
+            return false;
+        };
+        loop {
+            if g.armed_gen == Some(my_gen) && g.closed {
+                return true;
+            }
+            if g.armed_gen != Some(my_gen) || should_abort() {
+                return false;
+            }
+            let rem = cap.saturating_sub(start.elapsed());
+            if rem.is_zero() {
+                return false;
+            }
+            let step = rem.min(Duration::from_millis(50));
+            let Ok((next_g, _)) = self.cvar.wait_timeout(g, step) else {
+                return false;
+            };
+            g = next_g;
+        }
+    }
+}
 
 pub struct SharedRuntimeState {
     pub cfg: EnvConfig,
@@ -74,6 +140,7 @@ pub struct SharedRuntimeState {
     pub mdns_ctl: Mutex<Option<cprx_rtsp::mdns::MdnsControl>>,
     pub ctrl_inviter: Mutex<Option<CarPlayCtrlInviter>>,
     bt_coex: BtCoexController,
+    pub(crate) post_creds_rfcomm: PostCredsRfcommWaiter,
     disconnect_cmd_active: AtomicBool,
     user_disconnected: AtomicBool,
     last_suppress_log: Mutex<Option<Instant>>,
@@ -136,6 +203,7 @@ impl SharedRuntimeState {
             mdns_ctl: Mutex::new(None),
             ctrl_inviter: Mutex::new(None),
             bt_coex: BtCoexController::new(coex_mode),
+            post_creds_rfcomm: PostCredsRfcommWaiter::default(),
             disconnect_cmd_active: AtomicBool::new(false),
             user_disconnected: AtomicBool::new(false),
             last_suppress_log: Mutex::new(None),
@@ -159,13 +227,30 @@ impl SharedRuntimeState {
         }
     }
 
-    /// Wakes all eventfd/pipe-blocked worker loops (`cprx-hid-dgram`, `cprx-control`) immediately
-    /// after `stop` is raised during daemon shutdown.
+    /// Wakes all eventfd/pipe/condvar-blocked worker loops (`cprx-hid-dgram`, `cprx-control`,
+    /// `cprx-alsa-mix`, `cprx-coex-handoff`) immediately after `stop` is raised during shutdown.
     pub fn signal_shutdown_wakes(&self) {
         if let Some(ref w) = self.hid_wake {
             w.signal();
         }
         self.continuity_out.signal_wake();
+        self.post_creds_rfcomm.notify_all();
+        if let Some(m) = self.audio_mixer() {
+            m.signal_wake();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn notify_post_creds_rfcomm_closed(&self) {
+        self.post_creds_rfcomm.notify_closed();
+    }
+
+    pub fn mark_screen_expect_teardown(&self) {
+        if let Ok(g) = self.screen_handle.lock()
+            && let Some(ref h) = *g
+        {
+            h.mark_expect_teardown();
+        }
     }
 
     pub fn log_hid_drop_no_session(&self, kind: &str) {
@@ -623,13 +708,15 @@ impl SharedRuntimeState {
     }
 
     /// Scheduled right after BT iAP2 `WifiCredentialsSent`:
-    /// 1) Immediately pauses BT paging 8 s + boosts mDNS discovery.
-    /// 2) After 280 ms (once iOS `carkitd` finishes absorbing `0x5703` and RFCOMM closes),
-    ///    synchronously disconnects BT ACL and waits up to 400 ms for `Device1.Connected=false`
-    ///    while `bt_coex_state=1` is still active so `LMP_DETACH` finishes cleanly over the air.
-    /// 3) Only AFTER BT ACL disconnect completes, requests `wifi_priority=true` (`bt_coex_state=0` /
+    /// 1) Immediately pauses BT paging 8 s + boosts mDNS discovery + arms `post_creds_rfcomm`.
+    /// 2) Waits directly for `cprx-iap2-bt` to close RFCOMM (`BtStatusEvent::RfcommClosed`, bounded
+    ///    by `POST_WIFI_CREDS_CLOSE_WAIT_CAP = 550 ms`), eliminating blind sleep coupling.
+    /// 3) Synchronously disconnects BT ACL and waits up to `POST_WIFI_DISCONNECT_WAIT` (`1,200 ms`,
+    ///    returning immediately once `Device1.Connected=false`) while `bt_coex_state=1` is still
+    ///    active so `LMP_DETACH` finishes cleanly over the air.
+    /// 4) Only AFTER BT ACL disconnect completes, requests `wifi_priority=true` (`bt_coex_state=0` /
     ///    `RadioPriority { wifi_priority: true }`) BEFORE Wi-Fi join / DHCP / mDNS / RTSP.
-    /// 4) Guards with an 8 s connect watchdog restoring `wifi_priority=false` if RTSP never opens
+    /// 5) Guards with an 8 s connect watchdog restoring `wifi_priority=false` if RTSP never opens
     ///    (including if `wifi_priority` was already `true` or if thread spawn fails).
     #[allow(dead_code)]
     pub fn schedule_post_creds_handoff(self: &Arc<Self>, peer_mac: Option<String>) {
@@ -647,19 +734,20 @@ impl SharedRuntimeState {
         #[cfg(target_os = "linux")]
         self.boost_mdns_discovery();
         let my_gen = self.bt_coex.allocate_handoff_gen();
+        self.post_creds_rfcomm.arm(my_gen);
         let st = Arc::clone(self);
         if let Err(e) = thread::Builder::new()
             .name("cprx-coex-handoff".into())
             .spawn(move || {
-                for _ in 0..7 {
-                    thread::sleep(Duration::from_millis(40));
-                    if st.stop.load(Ordering::SeqCst)
-                        || st.bt_coex.current_gen() != my_gen
-                        || st.session_ctl.is_active()
-                    {
-                        return;
-                    }
-                }
+                let _rfcomm_closed = st.post_creds_rfcomm.wait_until_closed(
+                    my_gen,
+                    cprx_iap2::rfcomm_runner::POST_WIFI_CREDS_CLOSE_WAIT_CAP,
+                    || {
+                        st.stop.load(Ordering::SeqCst)
+                            || st.bt_coex.current_gen() != my_gen
+                            || st.session_ctl.is_active()
+                    },
+                );
                 if st.stop.load(Ordering::SeqCst)
                     || st.bt_coex.current_gen() != my_gen
                     || st.session_ctl.is_active()

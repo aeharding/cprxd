@@ -196,6 +196,7 @@ pub struct ScreenStreamConfig {
 #[derive(Clone)]
 pub struct ScreenStreamHandle {
     stop: Arc<AtomicBool>,
+    expect_teardown: Arc<AtomicBool>,
     frames_decoded: Arc<AtomicU32>,
     force_sps_pps: Arc<AtomicBool>,
 }
@@ -205,6 +206,12 @@ impl ScreenStreamHandle {
         self.stop.store(true, Ordering::SeqCst);
     }
 
+    /// Signals that an imminent frame-boundary TCP EOF is expected (e.g. host requested
+    /// `changeModes` MainScreen Take or RTSP `TEARDOWN streams:[110]`).
+    pub fn mark_expect_teardown(&self) {
+        self.expect_teardown.store(true, Ordering::SeqCst);
+    }
+
     pub fn request_sps_pps_prepend(&self) {
         self.force_sps_pps.store(true, Ordering::SeqCst);
     }
@@ -212,6 +219,49 @@ impl ScreenStreamHandle {
     pub fn frames_decoded(&self) -> u32 {
         self.frames_decoded.load(Ordering::Relaxed)
     }
+}
+
+/// Linux `TCP_INFO` snapshot sampled from the active Screen H.264 TCP socket for `SCREEN_CADENCE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ScreenTcpMetrics {
+    pub rtt_us: u32,
+    pub rttvar_us: u32,
+    pub rcv_space: u32,
+    pub retrans: u32,
+}
+
+#[cfg(target_os = "linux")]
+fn query_screen_tcp_metrics(fd: RawFd) -> Option<ScreenTcpMetrics> {
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&mut info as *mut libc::tcp_info).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    let min_len = (std::mem::offset_of!(libc::tcp_info, tcpi_rtt) + std::mem::size_of::<u32>())
+        .max(std::mem::offset_of!(libc::tcp_info, tcpi_rttvar) + std::mem::size_of::<u32>())
+        .max(std::mem::offset_of!(libc::tcp_info, tcpi_rcv_space) + std::mem::size_of::<u32>())
+        .max(std::mem::offset_of!(libc::tcp_info, tcpi_total_retrans) + std::mem::size_of::<u32>());
+    if rc == 0 && (len as usize) >= min_len {
+        Some(ScreenTcpMetrics {
+            rtt_us: info.tcpi_rtt,
+            rttvar_us: info.tcpi_rttvar,
+            rcv_space: info.tcpi_rcv_space,
+            retrans: info.tcpi_total_retrans,
+        })
+    } else {
+        None
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn query_screen_tcp_metrics(_fd: RawFd) -> Option<ScreenTcpMetrics> {
+    None
 }
 
 fn create_cloexec_stream_v6() -> io::Result<RawFd> {
@@ -382,26 +432,40 @@ fn mono_us() -> u64 {
     0
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadExactOutcome {
+    Complete,
+    Stopped,
+    CleanEof,
+}
+
 fn read_exact_stoppable(
     stream: &mut TcpStream,
     buf: &mut [u8],
     stop: &AtomicBool,
-) -> io::Result<bool> {
-    let fd = stream.as_raw_fd();
+) -> io::Result<ReadExactOutcome> {
     let mut off = 0usize;
     let mut stalled_ticks = 0u8;
     while off < buf.len() {
         if stop.load(Ordering::Relaxed) {
-            return Ok(false);
+            return Ok(ReadExactOutcome::Stopped);
         }
         match stream.read(&mut buf[off..]) {
-            Ok(0) => return Ok(false),
+            Ok(0) => {
+                if off == 0 {
+                    return Ok(ReadExactOutcome::CleanEof);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    format!(
+                        "screen TCP peer closed mid-read ({off}/{} bytes)",
+                        buf.len()
+                    ),
+                ));
+            }
             Ok(n) => {
                 off += n;
                 stalled_ticks = 0;
-                // Linux `TCP_QUICKACK` is one-shot; re-arm per segment during multi-packet
-                // 20-60 KB video frames so the kernel never falls back to 40 ms delayed-ACK!
-                quickack(fd);
             }
             Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e)
@@ -425,11 +489,13 @@ fn read_exact_stoppable(
             Err(e) => return Err(e),
         }
     }
-    Ok(true)
+    Ok(ReadExactOutcome::Complete)
 }
 
 /// Formats one 30 s `SCREEN_CADENCE` summary line including inter-frame percentiles, stall counts,
-/// and active-motion H.264 payload bitrate/size telemetry (`kbps`, `avg_bytes`, `max_bytes`).
+/// active-motion H.264 payload bitrate/size telemetry (`kbps`, `avg_bytes`, `max_bytes`), and
+/// optional Linux `TCP_INFO` socket health (`rtt_ms`, `rttvar_ms`, `rcv_space`, `retrans`).
+#[allow(clippy::too_many_arguments)]
 pub fn format_cadence_summary(
     dts: &mut [u32],
     gt25: u32,
@@ -438,6 +504,7 @@ pub fn format_cadence_summary(
     active_us: u64,
     active_bytes: u64,
     max_bytes: u32,
+    tcp: Option<ScreenTcpMetrics>,
 ) -> String {
     let n = dts.len();
     debug_assert!(n > 0);
@@ -469,16 +536,32 @@ pub fn format_cadence_summary(
     // never report artificially inflated burst drain rates.
     let denom_us = active_us.max(16_667);
     let kbps = active_bytes.saturating_mul(8_000) / denom_us;
-    format!(
+    let mut line = format!(
         "frames={n} dt_p50_ms={p50_i}.{p50_f} dt_p95_ms={p95_i}.{p95_f} dt_p99_ms={p99_i}.{p99_f} dt_max_ms={}.{} gt25={gt25} gt35={gt35} gt50={gt50} kbps={kbps} avg_bytes={avg_bytes} max_bytes={max_bytes}",
         max_t / 10,
         max_t % 10
-    )
+    );
+    if let Some(m) = tcp {
+        let rtt_t = m.rtt_us / 100;
+        let var_t = m.rttvar_us / 100;
+        use std::fmt::Write as _;
+        let _ = write!(
+            line,
+            " rtt_ms={}.{} rttvar_ms={}.{} rcv_space={} retrans={}",
+            rtt_t / 10,
+            rtt_t % 10,
+            var_t / 10,
+            var_t % 10,
+            m.rcv_space,
+            m.retrans
+        );
+    }
+    line
 }
 
 /// Binds the Screen H.264 TCP listener and spawns the zero-alloc NEON decrypt -> VPU worker.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_screen_receiver<FAttach, FIdr, FCad, FKf, FAct, FErr>(
+pub fn spawn_screen_receiver<FAttach, FIdr, FCad, FKf, FAct, FClose, FErr>(
     cfg: ScreenStreamConfig,
     pll: Arc<VideoFramePll>,
     on_vpu_attached: FAttach,
@@ -486,6 +569,7 @@ pub fn spawn_screen_receiver<FAttach, FIdr, FCad, FKf, FAct, FErr>(
     on_cadence: FCad,
     on_need_keyframe: FKf,
     on_activity: FAct,
+    on_closed: FClose,
     on_error: FErr,
 ) -> io::Result<(u16, ScreenStreamHandle)>
 where
@@ -494,6 +578,7 @@ where
     FCad: Fn(String) + Send + 'static,
     FKf: Fn() + Send + 'static,
     FAct: Fn() + Send + 'static,
+    FClose: Fn(&str) + Send + 'static,
     FErr: Fn(String) + Send + 'static,
 {
     let listener = bind_screen_listener()?;
@@ -501,11 +586,13 @@ where
     listener.set_nonblocking(true)?;
 
     let stop = Arc::new(AtomicBool::new(false));
+    let expect_teardown = Arc::new(AtomicBool::new(false));
     let frames_decoded = Arc::new(AtomicU32::new(0));
     let force_sps_pps = Arc::new(AtomicBool::new(true));
 
     let handle = ScreenStreamHandle {
         stop: Arc::clone(&stop),
+        expect_teardown: Arc::clone(&expect_teardown),
         frames_decoded: Arc::clone(&frames_decoded),
         force_sps_pps: Arc::clone(&force_sps_pps),
     };
@@ -520,7 +607,12 @@ where
                 match listener.accept() {
                     Ok((s, _)) => break s,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(5));
+                        let mut pfd = libc::pollfd {
+                            fd: listener.as_raw_fd(),
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        let _ = unsafe { libc::poll(&mut pfd, 1, 50) };
                     }
                     Err(e) => {
                         on_error(format!("screen accept failed: {e}"));
@@ -572,26 +664,54 @@ where
                 }
             };
 
+            let mut clean_close_reason: Option<&'static str> = None;
+            let mut saw_error = false;
+
             while !stop.load(Ordering::Relaxed) {
                 match read_exact_stoppable(&mut stream, &mut hdr, &stop) {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        if !stop.load(Ordering::Relaxed) {
-                            on_error("screen TCP peer closed unexpectedly".into());
+                    Ok(ReadExactOutcome::Complete) => {}
+                    Ok(ReadExactOutcome::Stopped) => {
+                        clean_close_reason = Some("teardown");
+                        break;
+                    }
+                    Ok(ReadExactOutcome::CleanEof) => {
+                        // Immediately drop VPU socket BEFORE waiting so no frozen frame stalls!
+                        drop(vpu_sink.take());
+                        pll.reset();
+                        // iOS frequently closes the Screen TCP socket milliseconds before sending
+                        // RTSP `TEARDOWN streams:[110]` on normal Home<->CarPlay mode switches.
+                        // Wait briefly (up to 150 ms) for the matching RTSP TEARDOWN/ChangeModes
+                        // signal so normal screen yields classify cleanly without false SCREEN_ERROR.
+                        for _ in 0..15 {
+                            if stop.load(Ordering::Acquire)
+                                || expect_teardown.load(Ordering::Acquire)
+                            {
+                                break;
+                            }
+                            thread::sleep(Duration::from_millis(10));
                         }
+                        let reason = if stop.load(Ordering::Acquire)
+                            || expect_teardown.load(Ordering::Acquire)
+                        {
+                            "teardown"
+                        } else {
+                            "peer_eof"
+                        };
+                        clean_close_reason = Some(reason);
                         break;
                     }
                     Err(e) => {
+                        saw_error = true;
                         on_error(format!("screen hdr read: {e}"));
                         break;
                     }
                 }
-                quickack(stream.as_raw_fd());
 
                 let body_size = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
                 let opcode = hdr[4];
 
                 if body_size > MAX_VPU_FRAME_BYTES {
+                    saw_error = true;
                     on_error(format!("screen body_size {body_size} exceeds 4 MiB"));
                     break;
                 }
@@ -600,14 +720,25 @@ where
                     OPCODE_VIDEO_CONFIG => {
                         rx_buf.resize(body_size, 0);
                         match read_exact_stoppable(&mut stream, &mut rx_buf[..body_size], &stop) {
-                            Ok(true) => {
+                            Ok(ReadExactOutcome::Complete) => {
                                 if let Some(parsed) = parse_avcc_config(&rx_buf[..body_size]) {
                                     avcc_cfg = Some(parsed);
                                     force_sps_pps.store(true, Ordering::Relaxed);
                                 }
                             }
-                            Ok(false) => break,
+                            Ok(ReadExactOutcome::Stopped) => {
+                                clean_close_reason = Some("teardown");
+                                break;
+                            }
+                            Ok(ReadExactOutcome::CleanEof) => {
+                                if !stop.load(Ordering::Relaxed) {
+                                    saw_error = true;
+                                    on_error("screen TCP peer closed mid-config body".into());
+                                }
+                                break;
+                            }
                             Err(e) => {
+                                saw_error = true;
                                 on_error(format!("screen config read: {e}"));
                                 break;
                             }
@@ -615,6 +746,7 @@ where
                     }
                     OPCODE_VIDEO_FRAME => {
                         if body_size < TAG_LEN {
+                            saw_error = true;
                             on_error(format!(
                                 "screen encrypted VideoFrame body_size {body_size} < 16"
                             ));
@@ -622,13 +754,28 @@ where
                         }
                         rx_buf.resize(body_size, 0);
                         match read_exact_stoppable(&mut stream, &mut rx_buf[..body_size], &stop) {
-                            Ok(true) => {}
-                            Ok(false) => break,
+                            Ok(ReadExactOutcome::Complete) => {}
+                            Ok(ReadExactOutcome::Stopped) => {
+                                clean_close_reason = Some("teardown");
+                                break;
+                            }
+                            Ok(ReadExactOutcome::CleanEof) => {
+                                if !stop.load(Ordering::Relaxed) {
+                                    saw_error = true;
+                                    on_error("screen TCP peer closed mid-frame body".into());
+                                }
+                                break;
+                            }
                             Err(e) => {
+                                saw_error = true;
                                 on_error(format!("screen frame read: {e}"));
                                 break;
                             }
                         }
+                        // Arm one-shot `TCP_QUICKACK` ONCE per completed video frame (not per
+                        // partial `read()` segment) so Linux ACKs every 2*MSS normally without
+                        // flooding half-duplex 2.4 GHz airtime, while immediately ACKing the
+                        // trailing segment of each frame with zero 40 ms delayed-ACK stall.
                         quickack(stream.as_raw_fd());
 
                         let ct_len = body_size - TAG_LEN;
@@ -636,6 +783,7 @@ where
                         let tag: [u8; TAG_LEN] = tag_slice.try_into().unwrap();
                         let nonce = hap_counter_nonce(frame_counter);
                         if aead::open_in_place(&decrypt_key, &nonce, &hdr, payload, &tag).is_err() {
+                            saw_error = true;
                             on_error(format!(
                                 "screen ChaCha20-Poly1305 auth failed at frame {frame_counter} (body_size={body_size})"
                             ));
@@ -671,6 +819,7 @@ where
                         prev_frame_us = now_us;
                         if now_us.saturating_sub(cadence_win_start_us) >= 30_000_000 {
                             if !cadence_dts.is_empty() {
+                                let tcp_metrics = query_screen_tcp_metrics(stream.as_raw_fd());
                                 on_cadence(format_cadence_summary(
                                     &mut cadence_dts,
                                     gt25,
@@ -679,6 +828,7 @@ where
                                     win_active_us,
                                     win_active_bytes,
                                     win_max_bytes,
+                                    tcp_metrics,
                                 ));
                                 cadence_dts.clear();
                                 gt25 = 0;
@@ -721,11 +871,27 @@ where
                     OPCODE_KEEPALIVE | OPCODE_KEEPALIVE_BODY => {
                         if body_size > 0 {
                             rx_buf.resize(body_size, 0);
-                            if !matches!(
-                                read_exact_stoppable(&mut stream, &mut rx_buf[..body_size], &stop),
-                                Ok(true)
-                            ) {
-                                break;
+                            match read_exact_stoppable(&mut stream, &mut rx_buf[..body_size], &stop)
+                            {
+                                Ok(ReadExactOutcome::Complete) => {}
+                                Ok(ReadExactOutcome::Stopped) => {
+                                    clean_close_reason = Some("teardown");
+                                    break;
+                                }
+                                Ok(ReadExactOutcome::CleanEof) => {
+                                    if !stop.load(Ordering::Relaxed) {
+                                        saw_error = true;
+                                        on_error(
+                                            "screen TCP peer closed mid-keepalive body".into(),
+                                        );
+                                    }
+                                    break;
+                                }
+                                Err(e) => {
+                                    saw_error = true;
+                                    on_error(format!("screen keepalive read: {e}"));
+                                    break;
+                                }
                             }
                         }
                         maybe_report_activity(mono_us());
@@ -733,11 +899,25 @@ where
                     _ => {
                         if body_size > 0 {
                             rx_buf.resize(body_size, 0);
-                            if !matches!(
-                                read_exact_stoppable(&mut stream, &mut rx_buf[..body_size], &stop),
-                                Ok(true)
-                            ) {
-                                break;
+                            match read_exact_stoppable(&mut stream, &mut rx_buf[..body_size], &stop)
+                            {
+                                Ok(ReadExactOutcome::Complete) => {}
+                                Ok(ReadExactOutcome::Stopped) => {
+                                    clean_close_reason = Some("teardown");
+                                    break;
+                                }
+                                Ok(ReadExactOutcome::CleanEof) => {
+                                    if !stop.load(Ordering::Relaxed) {
+                                        saw_error = true;
+                                        on_error("screen TCP peer closed mid-opcode body".into());
+                                    }
+                                    break;
+                                }
+                                Err(e) => {
+                                    saw_error = true;
+                                    on_error(format!("screen opcode read: {e}"));
+                                    break;
+                                }
                             }
                         }
                     }
@@ -747,6 +927,10 @@ where
             // Immediately close VPU stream socket (EOF) so no frozen frame remains on screen!
             drop(vpu_sink);
             pll.reset();
+            if !saw_error {
+                let reason = clean_close_reason.unwrap_or("teardown");
+                on_closed(reason);
+            }
         })?;
 
     Ok((port, handle))
@@ -816,19 +1000,138 @@ mod tests {
     }
 
     #[test]
-    fn format_cadence_summary_reports_exact_bitrate_and_frame_sizes() {
+    fn format_cadence_summary_reports_exact_bitrate_frame_sizes_and_tcp_info() {
         // 60 fps over 1 s: 60 frames @ 16,667 us each, 20,000 B avg (1,200,000 B total -> 9600 kbps)
         let mut dts = vec![16_667u32; 60];
-        let line = format_cadence_summary(&mut dts, 0, 0, 0, 1_000_000, 1_200_000, 48_500);
+        let line = format_cadence_summary(
+            &mut dts,
+            0,
+            0,
+            0,
+            1_000_000,
+            1_200_000,
+            48_500,
+            Some(ScreenTcpMetrics {
+                rtt_us: 12_340,
+                rttvar_us: 3_450,
+                rcv_space: 65_536,
+                retrans: 2,
+            }),
+        );
         assert!(line.contains("frames=60 "), "got: {line}");
         assert!(line.contains("dt_p50_ms=16.6 "), "got: {line}");
         assert!(line.contains("kbps=9600 "), "got: {line}");
         assert!(line.contains("avg_bytes=20000 "), "got: {line}");
-        assert!(line.ends_with("max_bytes=48500"), "got: {line}");
+        assert!(line.contains("max_bytes=48500 "), "got: {line}");
+        assert!(
+            line.ends_with("rtt_ms=12.3 rttvar_ms=3.4 rcv_space=65536 retrans=2"),
+            "got: {line}"
+        );
 
         // Tiny sub-frame burst duration (500 us) is clamped to 16,667 us so kbps does not explode
         let mut tiny = vec![500u32];
-        let line2 = format_cadence_summary(&mut tiny, 0, 0, 0, 500, 10_000, 10_000);
+        let line2 = format_cadence_summary(&mut tiny, 0, 0, 0, 500, 10_000, 10_000, None);
         assert!(line2.contains("kbps=4799 "), "got: {line2}");
+        assert!(!line2.contains("rtt_ms="), "got: {line2}");
+    }
+
+    #[test]
+    fn screen_frame_boundary_eof_reports_clean_close_while_mid_frame_truncation_errors() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::Mutex;
+
+        let dir = std::env::temp_dir().join(format!("cprx-scr-eof-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vpu_path = dir.join("vpu.sock");
+        let _vpu_srv = UnixListener::bind(&vpu_path).unwrap();
+
+        // 1) Clean frame-boundary EOF right before RTSP TEARDOWN (`mark_expect_teardown`) -> on_closed("teardown"), 0 errors
+        let closed_reasons: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cr1 = Arc::clone(&closed_reasons);
+        let er1 = Arc::clone(&errors);
+        let (port, handle) = spawn_screen_receiver(
+            ScreenStreamConfig {
+                shared_secret: [0x11u8; 32],
+                stream_connection_id: 7,
+                vpu_stream_sock: vpu_path.clone(),
+                screen_rcvbuf: 0,
+            },
+            Arc::new(VideoFramePll::new()),
+            |_| {},
+            |_| {},
+            |_| {},
+            || {},
+            || {},
+            move |reason| {
+                cr1.lock().unwrap().push(reason.to_string());
+            },
+            move |err| {
+                er1.lock().unwrap().push(err);
+            },
+        )
+        .unwrap();
+
+        let peer = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        drop(peer); // Clean EOF on frame boundary
+        thread::sleep(Duration::from_millis(20));
+        handle.mark_expect_teardown();
+        for _ in 0..40 {
+            if !closed_reasons.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(closed_reasons.lock().unwrap().as_slice(), &["teardown"]);
+        assert!(
+            errors.lock().unwrap().is_empty(),
+            "clean teardown EOF must not emit SCREEN_ERROR: {:?}",
+            errors.lock().unwrap()
+        );
+
+        // 2) Truncated mid-header EOF (12 bytes instead of 128 B) -> MUST emit SCREEN_ERROR!
+        let closed2: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let errors2: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let cr2 = Arc::clone(&closed2);
+        let er2 = Arc::clone(&errors2);
+        let (port2, _handle2) = spawn_screen_receiver(
+            ScreenStreamConfig {
+                shared_secret: [0x22u8; 32],
+                stream_connection_id: 8,
+                vpu_stream_sock: vpu_path,
+                screen_rcvbuf: 0,
+            },
+            Arc::new(VideoFramePll::new()),
+            |_| {},
+            |_| {},
+            |_| {},
+            || {},
+            || {},
+            move |reason| {
+                cr2.lock().unwrap().push(reason.to_string());
+            },
+            move |err| {
+                er2.lock().unwrap().push(err);
+            },
+        )
+        .unwrap();
+
+        let mut peer2 = TcpStream::connect(("127.0.0.1", port2)).unwrap();
+        peer2.write_all(&[0u8; 12]).unwrap();
+        drop(peer2);
+        for _ in 0..50 {
+            if !errors2.lock().unwrap().is_empty() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            !errors2.lock().unwrap().is_empty(),
+            "mid-header truncation MUST emit SCREEN_ERROR"
+        );
+        assert!(closed2.lock().unwrap().is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

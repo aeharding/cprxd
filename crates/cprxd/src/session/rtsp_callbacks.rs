@@ -16,7 +16,7 @@ use cprx_media::screen::{ScreenStreamConfig, spawn_screen_receiver};
 use cprx_rtsp::events::ReverseEventSender;
 use cprx_rtsp::info::AccessoryInfoConfig;
 use cprx_rtsp::rtsp_wire::SessionLivenessSnapshot;
-use cprx_rtsp::server::{AudioStreamSetup, RtspCallbacks, WireModesState};
+use cprx_rtsp::server::{AudioStreamSetup, RtspCallbacks, ScreenStreamSetup, WireModesState};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -207,6 +207,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             *g = device_name.clone();
         }
         self.state.mark_hid_session_reset();
+        self.state.post_creds_rfcomm.notify_all();
         self.state
             .disconnect_cmd_active
             .store(false, Ordering::SeqCst);
@@ -328,11 +329,11 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             });
     }
 
-    fn on_setup_screen(&self, shared_secret: [u8; 32], stream_conn_id: u64) -> io::Result<u16> {
+    fn on_setup_screen(&self, setup: ScreenStreamSetup) -> io::Result<u16> {
         self.on_teardown_screen();
         let scfg = ScreenStreamConfig {
-            shared_secret,
-            stream_connection_id: stream_conn_id,
+            shared_secret: setup.shared_secret,
+            stream_connection_id: setup.stream_connection_id,
             vpu_stream_sock: self.state.cfg.vpu_stream_sock.clone(),
             screen_rcvbuf: self.state.cfg.screen_rcvbuf,
         };
@@ -361,16 +362,32 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                     .liveness_snapshot()
                     .map(|s| (s.keepalive_rx, s.timesync_rx))
                     .unwrap_or((0, 0));
-                cprx_life!(
-                    "SCREEN_CADENCE",
-                    "{cadence} kplv_rx={kplv_rx} ts_rx={ts_rx}"
-                );
+                if let Some((avg_us, max_us)) = state_cad.session_ctl.take_timesync_rtt_window() {
+                    let avg_t = avg_us / 100;
+                    let max_t = max_us / 100;
+                    cprx_life!(
+                        "SCREEN_CADENCE",
+                        "{cadence} kplv_rx={kplv_rx} ts_rx={ts_rx} ts_rtt_ms={}.{} ts_rtt_max_ms={}.{}",
+                        avg_t / 10,
+                        avg_t % 10,
+                        max_t / 10,
+                        max_t % 10
+                    );
+                } else {
+                    cprx_life!(
+                        "SCREEN_CADENCE",
+                        "{cadence} kplv_rx={kplv_rx} ts_rx={ts_rx}"
+                    );
+                }
             },
             move || {
                 state_kf.request_keyframe();
             },
             move || {
                 state_act.session_ctl.record_screen_activity();
+            },
+            |reason| {
+                cprx_life!("SCREEN_CLOSED", "reason={reason}");
             },
             |err| {
                 cprx_err!("SCREEN_ERROR: {err}");
@@ -379,8 +396,14 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if let Ok(mut g) = self.state.screen_handle.lock() {
             *g = Some(handle);
         }
+        let all_keys = setup.raw_keys.join(",");
         log::emit_boot_stage("setup_screen", Some(&format!("port={port}")));
-        cprx_life!("SCREEN_SETUP", "data_port={port} conn_id={stream_conn_id}");
+        cprx_life!(
+            "SCREEN_SETUP",
+            "data_port={port} conn_id={} latency_ms={:?} all_keys={all_keys}",
+            setup.stream_connection_id,
+            setup.latency_ms
+        );
         Ok(port)
     }
 
@@ -388,6 +411,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if let Ok(mut g) = self.state.screen_handle.lock()
             && let Some(h) = g.take()
         {
+            h.mark_expect_teardown();
             h.stop();
         }
     }
@@ -507,6 +531,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     fn on_oem_return_icon(&self, m: &WireModesState) {
         // Hot-screen OEM Return Icon tap: override ONLY screen ownership to Accessory while
         // preserving active phone_call, turn_by_turn, speech, and main_audio state!
+        self.state.mark_screen_expect_teardown();
         let snapshot = snapshot_from_wire_modes(m, true);
         cprx_life!(
             "OEM_RETURN_ICON_TAP",

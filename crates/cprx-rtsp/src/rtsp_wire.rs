@@ -129,6 +129,10 @@ struct SessionLivenessInner {
     rtsp_rx: u32,
     keepalive_rx: u32,
     timesync_rx: u32,
+    last_ts_rtt_us: Option<u32>,
+    win_ts_rtt_sum_us: u64,
+    win_ts_rtt_max_us: u32,
+    win_ts_rtt_count: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -142,6 +146,7 @@ pub struct SessionLivenessSnapshot {
     pub rtsp_rx: u32,
     pub keepalive_rx: u32,
     pub timesync_rx: u32,
+    pub ts_rtt_us: Option<u32>,
 }
 
 /// Multi-channel liveness tracker shared across RTSP Control, `keepAlivePort` UDP (`carplay-kplv`),
@@ -163,6 +168,10 @@ impl SessionLiveness {
                 rtsp_rx: 0,
                 keepalive_rx: 0,
                 timesync_rx: 0,
+                last_ts_rtt_us: None,
+                win_ts_rtt_sum_us: 0,
+                win_ts_rtt_max_us: 0,
+                win_ts_rtt_count: 0,
             }),
         }
     }
@@ -186,6 +195,32 @@ impl SessionLiveness {
             g.last_timesync = Some(now);
             g.timesync_rx = g.timesync_rx.saturating_add(1);
         }
+    }
+
+    /// Records a measured RTCP TimeSync round-trip time sample (in microseconds) for
+    /// `SCREEN_CADENCE` and `SESSION_LIVENESS` latency telemetry.
+    pub fn record_timesync_rtt_us(&self, rtt_us: u32) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.last_ts_rtt_us = Some(rtt_us);
+            g.win_ts_rtt_sum_us = g.win_ts_rtt_sum_us.saturating_add(u64::from(rtt_us));
+            g.win_ts_rtt_max_us = g.win_ts_rtt_max_us.max(rtt_us);
+            g.win_ts_rtt_count = g.win_ts_rtt_count.saturating_add(1);
+        }
+    }
+
+    /// Drains the accumulated TimeSync RTT window as `(avg_us, max_us)` and resets the window.
+    pub fn take_timesync_rtt_window(&self) -> Option<(u32, u32)> {
+        let mut g = self.inner.lock().ok()?;
+        if g.win_ts_rtt_count == 0 {
+            return None;
+        }
+        let avg =
+            (g.win_ts_rtt_sum_us / u64::from(g.win_ts_rtt_count)).min(u64::from(u32::MAX)) as u32;
+        let max = g.win_ts_rtt_max_us;
+        g.win_ts_rtt_sum_us = 0;
+        g.win_ts_rtt_max_us = 0;
+        g.win_ts_rtt_count = 0;
+        Some((avg, max))
     }
 
     pub fn record_screen(&self, now: Instant) {
@@ -262,6 +297,7 @@ impl SessionLiveness {
             rtsp_rx: g.rtsp_rx,
             keepalive_rx: g.keepalive_rx,
             timesync_rx: g.timesync_rx,
+            ts_rtt_us: g.last_ts_rtt_us,
         }
     }
 }
@@ -772,5 +808,15 @@ mod tests {
         assert_eq!(snap.keepalive_rx, 1);
         assert_eq!(snap.timesync_rx, 1);
         assert_eq!(snap.rtsp_rx, 0);
+        assert_eq!(snap.ts_rtt_us, None);
+
+        // TimeSync RTT window tracks avg/max and resets cleanly on drain
+        assert_eq!(live.take_timesync_rtt_window(), None);
+        live.record_timesync_rtt_us(2_000);
+        live.record_timesync_rtt_us(6_000);
+        live.record_timesync_rtt_us(160_000);
+        assert_eq!(live.snapshot(t86).ts_rtt_us, Some(160_000));
+        assert_eq!(live.take_timesync_rtt_window(), Some((56_000, 160_000)));
+        assert_eq!(live.take_timesync_rtt_window(), None);
     }
 }

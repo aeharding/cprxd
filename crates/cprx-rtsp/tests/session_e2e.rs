@@ -17,7 +17,8 @@ use cprx_rtsp::events::ReverseEventSender;
 use cprx_rtsp::info::AccessoryInfoConfig;
 use cprx_rtsp::rtsp_wire::{RtspConn, RtspResponse, encode_rtsp_request};
 use cprx_rtsp::server::{
-    ActiveSessionControl, AudioStreamSetup, RtspCallbacks, WireModesState, spawn_rtsp_server,
+    ActiveSessionControl, AudioStreamSetup, RtspCallbacks, ScreenStreamSetup, WireModesState,
+    spawn_rtsp_server,
 };
 use cprx_rtsp::timesync::{PT_TIMESYNC_REQ, encode_timesync_response, mono_ns_to_ntp, now_mono_ns};
 use ed25519_dalek::{Signer, SigningKey};
@@ -100,7 +101,7 @@ impl RtspCallbacks for MockCallbacks {
         self.session_ended.store(true, Ordering::SeqCst);
     }
 
-    fn on_setup_screen(&self, _shared_secret: [u8; 32], _stream_conn_id: u64) -> io::Result<u16> {
+    fn on_setup_screen(&self, _setup: ScreenStreamSetup) -> io::Result<u16> {
         Ok(51001)
     }
     fn on_teardown_screen(&self) {
@@ -1037,8 +1038,8 @@ impl RtspCallbacks for SuppressibleCallbacks {
     fn on_session_ended(&self, reason: &str) {
         self.inner.on_session_ended(reason);
     }
-    fn on_setup_screen(&self, shared_secret: [u8; 32], stream_conn_id: u64) -> io::Result<u16> {
-        self.inner.on_setup_screen(shared_secret, stream_conn_id)
+    fn on_setup_screen(&self, setup: ScreenStreamSetup) -> io::Result<u16> {
+        self.inner.on_setup_screen(setup)
     }
     fn on_teardown_screen(&self) {
         self.inner.on_teardown_screen();
