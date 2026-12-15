@@ -651,10 +651,19 @@ impl AudioMixerHandle {
                                 open_err_logged = true;
                             }
                             sink.close();
-                            if let Ok(guard) = core_t.lock()
-                                && !stop.load(Ordering::Acquire)
-                            {
-                                let _ = wake_t.wait_timeout(guard, Duration::from_millis(25));
+                            let backoff_start = std::time::Instant::now();
+                            let backoff_dur = Duration::from_millis(25);
+                            if let Ok(mut guard) = core_t.lock() {
+                                while !stop.load(Ordering::Acquire) {
+                                    let rem = backoff_dur.saturating_sub(backoff_start.elapsed());
+                                    if rem.is_zero() {
+                                        break;
+                                    }
+                                    let Ok((next_g, _)) = wake_t.wait_timeout(guard, rem) else {
+                                        break;
+                                    };
+                                    guard = next_g;
+                                }
                             }
                         } else {
                             open_err_logged = false;

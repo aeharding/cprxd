@@ -117,9 +117,9 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 Some(Entity::Accessory) => 2,
             };
             let screen = request.screen.map(map_tr);
-            if matches!(screen, Some((1, _, _))) {
-                // Host taking MainScreen back (e.g. Home/Settings switch) -> expect clean
-                // Screen TCP EOF right alongside RTSP TEARDOWN streams:[110].
+            if matches!(screen, Some((1 | 3, _, _))) {
+                // Host taking or borrowing MainScreen (e.g. Home/Settings or Reverse camera)
+                // -> expect clean Screen TCP EOF right alongside RTSP TEARDOWN streams:[110].
                 state.mark_screen_expect_teardown();
             }
             let audio = request.main_audio.map(map_tr);

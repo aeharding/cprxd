@@ -283,6 +283,13 @@ pub fn is_already_disconnected_dbus_err(msg: &str) -> bool {
     msg.contains("NotConnected") || msg.contains("DoesNotExist") || msg.contains("UnknownObject")
 }
 
+/// Returns `true` if a BlueZ `RegisterProfile` / `RegisterAgent` D-Bus error is
+/// `org.bluez.Error.AlreadyExists`, making partial-failure retries and startup restart
+/// re-registrations 100% idempotent (never livelocking on an already-registered endpoint).
+pub fn is_bluez_already_exists_err(err_name: Option<&str>, msg: &str) -> bool {
+    err_name == Some("org.bluez.Error.AlreadyExists") || msg.contains("AlreadyExists")
+}
+
 /// Synchronously polls `is_connected` up to `timeout` (in `poll_interval` steps) until the
 /// peer reports disconnected. Returns `(confirmed_disconnected, elapsed)`.
 pub fn wait_for_bt_disconnect<F>(
@@ -1111,7 +1118,8 @@ pub mod dbus_impl {
                 "org.bluez.AgentManager1",
                 "RegisterAgent",
                 (agent_path.clone(), "NoInputNoOutput"),
-            ) {
+            ) && !super::is_bluez_already_exists_err(e.name(), &e.to_string())
+            {
                 all_ok = false;
                 on_status(BtStatusEvent::Error(format!(
                     "AgentManager1.RegisterAgent failed: {e}"
@@ -1156,7 +1164,8 @@ pub mod dbus_impl {
                 "org.bluez.ProfileManager1",
                 "RegisterProfile",
                 (srv_path, IAP2_ACCESSORY_UUID, opts),
-            ) {
+            ) && !super::is_bluez_already_exists_err(e.name(), &e.to_string())
+            {
                 all_ok = false;
                 on_status(BtStatusEvent::Error(format!(
                     "RegisterProfile iAP2 server failed: {e}"
@@ -1179,7 +1188,8 @@ pub mod dbus_impl {
                 "org.bluez.ProfileManager1",
                 "RegisterProfile",
                 (cli_path, IAP2_PHONE_UUID, cli_opts),
-            ) {
+            ) && !super::is_bluez_already_exists_err(e.name(), &e.to_string())
+            {
                 all_ok = false;
                 on_status(BtStatusEvent::Error(format!(
                     "RegisterProfile iAP2 client failed: {e}"
@@ -1202,7 +1212,8 @@ pub mod dbus_impl {
                 "org.bluez.ProfileManager1",
                 "RegisterProfile",
                 (eir_path, CARPLAY_ACCESSORY_EIR_UUID, eir_opts),
-            ) {
+            ) && !super::is_bluez_already_exists_err(e.name(), &e.to_string())
+            {
                 all_ok = false;
                 on_status(BtStatusEvent::Error(format!(
                     "RegisterProfile CarPlay EIR failed: {e}"
@@ -2411,5 +2422,29 @@ mod tests {
             tr.on_name_owner_changed("org.bluez", ":1.43"),
             BluezOwnerAction::NeedsReregister
         );
+    }
+
+    #[test]
+    fn is_bluez_already_exists_err_makes_profile_reregistration_idempotent() {
+        assert!(is_bluez_already_exists_err(
+            Some("org.bluez.Error.AlreadyExists"),
+            "Already Exists"
+        ));
+        assert!(is_bluez_already_exists_err(
+            None,
+            "D-Bus error: org.bluez.Error.AlreadyExists: Already Exists"
+        ));
+        assert!(!is_bluez_already_exists_err(
+            Some("org.freedesktop.DBus.Error.NoReply"),
+            "Did not receive a reply"
+        ));
+        assert!(!is_bluez_already_exists_err(
+            Some("org.freedesktop.DBus.Error.ServiceUnknown"),
+            "The name org.bluez was not provided"
+        ));
+        assert!(!is_bluez_already_exists_err(
+            Some("org.bluez.Error.Failed"),
+            "Operation failed"
+        ));
     }
 }
