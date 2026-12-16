@@ -607,6 +607,17 @@ where
                 libc::setpriority(libc::PRIO_PROCESS, 0, -10);
             }
 
+            // Pre-open the VPU Unix stream socket BEFORE waiting on iPhone's Screen TCP SYN-ACK
+            // so VPU attach overlaps completely with the TCP handshake (`-10 to -25 ms`).
+            // If the VPU daemon is not listening yet, fall back to opening right after accept().
+            let mut vpu_sink = match VpuSink::open(&cfg.vpu_stream_sock) {
+                Ok(s) => {
+                    on_vpu_attached("direct");
+                    Some(s)
+                }
+                Err(_) => None,
+            };
+
             let mut stream = loop {
                 if stop.load(Ordering::Relaxed) {
                     return;
@@ -660,16 +671,18 @@ where
                 }
             };
 
-            let mut vpu_sink = match VpuSink::open(&cfg.vpu_stream_sock) {
-                Ok(s) => {
-                    on_vpu_attached("direct");
-                    Some(s)
-                }
-                Err(e) => {
-                    on_error(format!("VPU attach failed: {e}"));
-                    None
-                }
-            };
+            if vpu_sink.is_none() {
+                vpu_sink = match VpuSink::open(&cfg.vpu_stream_sock) {
+                    Ok(s) => {
+                        on_vpu_attached("direct");
+                        Some(s)
+                    }
+                    Err(e) => {
+                        on_error(format!("VPU attach failed: {e}"));
+                        None
+                    }
+                };
+            }
 
             let mut clean_close_reason: Option<&'static str> = None;
             let mut saw_error = false;

@@ -11,7 +11,10 @@ use crate::ipc::{
 use crate::log;
 use crate::{cprx_err, cprx_info, cprx_life};
 use cprx_hid::wake::WakeNotifier;
-use cprx_iap2::bt_cache::{clear_bt_last, format_mac, parse_mac};
+use cprx_iap2::bt_cache::{
+    bt_rfcomm_channels_path, clear_bt_last, clear_bt_rfcomm_channels, format_mac,
+    is_read_only_fs_err, parse_mac, remove_bt_rfcomm_channel,
+};
 use cprx_rtsp::events::EventPriority;
 use cprx_rtsp::server::build_change_modes_plist;
 use std::collections::VecDeque;
@@ -235,6 +238,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
             let _ = (bt_mac, eff_mac);
             state.session_ctl.disconnect_active();
+            state.clear_carplay_incoming();
             state.restore_bt_coex("disconnect_cmd");
         }
         ContinuityCommand::ConnectSession { bt_mac } => {
@@ -290,6 +294,19 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 state.disconnect_cmd_active.store(true, Ordering::SeqCst);
             }
             clear_bt_last(&state.cfg.bt_cache_path);
+            let ch_path = bt_rfcomm_channels_path(&state.cfg.bt_cache_path);
+            if let Some(ref mac) = bt_mac {
+                if let Err(e) = remove_bt_rfcomm_channel(&ch_path, mac)
+                    && !is_read_only_fs_err(&e)
+                {
+                    cprx_err!(
+                        "ForgetDevice bt-rfcomm-channels cleanup failed ({}): {e}",
+                        ch_path.display()
+                    );
+                }
+            } else {
+                clear_bt_rfcomm_channels(&ch_path);
+            }
 
             let norm_mac = bt_mac
                 .as_deref()
@@ -425,6 +442,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
             let _ = bt_mac;
             state.session_ctl.disconnect_active();
+            state.clear_carplay_incoming();
             state.restore_bt_coex("forget_device");
         }
         ContinuityCommand::ClearPairings => {
@@ -443,6 +461,8 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 state.disconnect_cmd_active.store(true, Ordering::SeqCst);
             }
             clear_bt_last(&state.cfg.bt_cache_path);
+            clear_bt_rfcomm_channels(&bt_rfcomm_channels_path(&state.cfg.bt_cache_path));
+            state.clear_carplay_incoming();
             if let Ok(mut g) = state.last_bt_peer_mac.lock() {
                 *g = None;
             }

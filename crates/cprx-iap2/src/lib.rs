@@ -4,6 +4,7 @@
 
 pub mod bluez;
 pub mod bt_cache;
+pub mod bt_mgmt;
 pub mod control;
 pub mod link;
 pub mod nmea;

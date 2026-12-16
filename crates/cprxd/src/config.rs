@@ -105,6 +105,8 @@ pub struct EnvConfig {
     pub oem_icon_label: String,
     pub homekit_path: PathBuf,
     pub bt_cache_path: PathBuf,
+    pub bt_lib_dir: PathBuf,
+    pub mfi_cert_cache: Option<PathBuf>,
     pub hci: String,
     pub bt_mac: Option<String>,
     pub bt_alias: String,
@@ -161,6 +163,8 @@ impl fmt::Debug for EnvConfig {
             .field("oem_icon_dir", &self.oem_icon_dir)
             .field("homekit_path", &self.homekit_path)
             .field("bt_cache_path", &self.bt_cache_path)
+            .field("bt_lib_dir", &self.bt_lib_dir)
+            .field("mfi_cert_cache", &self.mfi_cert_cache)
             .field("bt_alias", &self.bt_alias)
             .field("channel", &self.channel)
             .field("mfi_bus", &self.mfi_bus)
@@ -233,6 +237,14 @@ fn parse_dimension(raw: &str, min: u16, max: u16, name: &str) -> Result<u16, Str
         return Err(format!("{name} {v} out of range ({min}..={max})"));
     }
     Ok(v)
+}
+
+/// Returns the default MFi factory certificate cache sibling path alongside `homekit.bin`.
+pub fn default_mfi_cert_cache_path(homekit_path: &std::path::Path) -> PathBuf {
+    match homekit_path.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join("mfi-cert.bin"),
+        _ => PathBuf::from("mfi-cert.bin"),
+    }
 }
 
 /// Parses `CPRX_DISPLAY_FEATURES` (decimal or `0x`-prefixed hex bitmask in `1..=0xFFFF`).
@@ -322,6 +334,20 @@ impl EnvConfig {
 
         let bench_gps = bench_gps_enabled_from(env::var("CPRX_BENCH_GPS").ok().as_deref());
 
+        let homekit_path = PathBuf::from(
+            env_var("CPRX_HOMEKIT").unwrap_or_else(|| "/var/lib/cprxd/homekit.bin".into()),
+        );
+        let mfi_cert_cache = match env_var("CPRX_MFI_CERT_CACHE") {
+            Some(v)
+                if v.trim().eq_ignore_ascii_case("none")
+                    || v.trim().eq_ignore_ascii_case("off") =>
+            {
+                None
+            }
+            Some(v) => Some(PathBuf::from(v)),
+            None => Some(default_mfi_cert_cache_path(&homekit_path)),
+        };
+
         Self {
             run_dir,
             control_sock,
@@ -340,12 +366,14 @@ impl EnvConfig {
                 env_var("CPRX_OEM_ICON_DIR").unwrap_or_else(|| "/usr/share/cprxd/assets".into()),
             ),
             oem_icon_label: env_var("CPRX_OEM_ICON_LABEL").unwrap_or_else(|| "Car".into()),
-            homekit_path: PathBuf::from(
-                env_var("CPRX_HOMEKIT").unwrap_or_else(|| "/var/lib/cprxd/homekit.bin".into()),
-            ),
+            homekit_path,
             bt_cache_path: PathBuf::from(
                 env_var("CPRX_BT_CACHE").unwrap_or_else(|| "/var/lib/cprxd/bt-last.txt".into()),
             ),
+            bt_lib_dir: PathBuf::from(
+                env_var("CPRX_BT_LIB_DIR").unwrap_or_else(|| "/var/lib/bluetooth".into()),
+            ),
+            mfi_cert_cache,
             hci: env_var("CPRX_HCI").unwrap_or_else(|| "hci0".into()),
             bt_mac: env_var("CPRX_BT_MAC").filter(|s| !s.trim().is_empty()),
             bt_alias: env_var("CPRX_NAME").unwrap_or_else(|| "CarPlay".into()),
@@ -413,6 +441,8 @@ impl EnvConfig {
         let mut gps_sock_overridden =
             env_var("CPRX_GPS_SOCK").is_some_and(|s| !s.trim().is_empty());
         let mut vpu_sock_overridden = env_var("CPRX_VPU_SOCK").is_some();
+        let mut homekit_overridden = false;
+        let mut mfi_cert_cache_overridden = env_var("CPRX_MFI_CERT_CACHE").is_some();
         let mut dims_overridden = false;
         let explicit_soft_home = env_var("CPRX_SOFT_HOME_XY").is_some();
 
@@ -533,9 +563,24 @@ impl EnvConfig {
                 }
                 "--homekit" => {
                     self.homekit_path = PathBuf::from(next_val(&mut i, inline_val, "--homekit")?);
+                    homekit_overridden = true;
                 }
                 "--bt-cache" => {
                     self.bt_cache_path = PathBuf::from(next_val(&mut i, inline_val, "--bt-cache")?);
+                }
+                "--bt-lib-dir" => {
+                    self.bt_lib_dir = PathBuf::from(next_val(&mut i, inline_val, "--bt-lib-dir")?);
+                }
+                "--mfi-cert-cache" => {
+                    let v = next_val(&mut i, inline_val, "--mfi-cert-cache")?;
+                    self.mfi_cert_cache = if v.trim().eq_ignore_ascii_case("none")
+                        || v.trim().eq_ignore_ascii_case("off")
+                    {
+                        None
+                    } else {
+                        Some(PathBuf::from(v))
+                    };
+                    mfi_cert_cache_overridden = true;
                 }
                 "--oem-icon-dir" => {
                     self.oem_icon_dir =
@@ -567,6 +612,9 @@ impl EnvConfig {
             if !vpu_sock_overridden {
                 self.vpu_stream_sock = self.run_dir.join("vpu-stream.sock");
             }
+        }
+        if homekit_overridden && !mfi_cert_cache_overridden {
+            self.mfi_cert_cache = Some(default_mfi_cert_cache_path(&self.homekit_path));
         }
         if dims_overridden && !explicit_soft_home {
             self.soft_home_xy = default_soft_home_xy(
@@ -728,5 +776,31 @@ mod tests {
                 .is_err()
         );
         assert!(cfg.apply_cli_args(&["--bogus-flag".into()]).is_err());
+
+        // Wave 13 CLI flags: --bt-lib-dir, --mfi-cert-cache, and --homekit sibling derivation
+        let mut cfg2 = EnvConfig::from_env();
+        cfg2.apply_cli_args(&[
+            "--homekit".into(),
+            "/persist/carplay/homekit.bin".into(),
+            "--bt-lib-dir".into(),
+            "/persist/bluetooth".into(),
+        ])
+        .unwrap();
+        assert_eq!(cfg2.bt_lib_dir, PathBuf::from("/persist/bluetooth"));
+        assert_eq!(
+            cfg2.mfi_cert_cache,
+            Some(PathBuf::from("/persist/carplay/mfi-cert.bin"))
+        );
+        cfg2.apply_cli_args(&["--mfi-cert-cache=none".into()])
+            .unwrap();
+        assert_eq!(cfg2.mfi_cert_cache, None);
+        cfg2.apply_cli_args(&["--mfi-cert-cache".into(), "/tmp/custom-mfi.bin".into()])
+            .unwrap();
+        assert_eq!(
+            cfg2.mfi_cert_cache,
+            Some(PathBuf::from("/tmp/custom-mfi.bin"))
+        );
+        // Verify mfi_sap_bit26 remains default true (iOS 15.8.8 requires Bit 26!)
+        assert!(cfg2.mfi_sap_bit26);
     }
 }

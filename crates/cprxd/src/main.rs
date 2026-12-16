@@ -200,24 +200,40 @@ fn init_mfi_provider_async(cfg: &EnvConfig) -> Option<Arc<dyn MfiProvider>> {
     {
         let bus = cfg.mfi_bus.clone();
         let bus_done = cfg.mfi_bus.clone();
+        let cert_cache = cfg.mfi_cert_cache.clone();
+        let from_cache = Arc::new(AtomicBool::new(false));
+        let from_cache_init = Arc::clone(&from_cache);
         let lazy = cprx_mfi::LazyMfiProvider::spawn(
             move || {
-                cprx_mfi::linux::LinuxMfiI2c::open_cached(&bus, Some(cprx_mfi::MFI_RESET_GPIO))
-                    .map(|m| m.into_shared())
-                    .map_err(|e| format!("{e}"))
+                cprx_mfi::linux::LinuxMfiI2c::open_cached_with_cert_cache(
+                    &bus,
+                    Some(cprx_mfi::MFI_RESET_GPIO),
+                    cert_cache.as_deref(),
+                )
+                .map(|m| {
+                    from_cache_init.store(m.cert_from_disk_cache(), Ordering::Release);
+                    m.into_shared()
+                })
+                .map_err(|e| format!("{e}"))
             },
             move |res| match res {
                 Ok(m) => {
                     let info = m.chip_info();
+                    let cache_status = if from_cache.load(Ordering::Acquire) {
+                        "hit"
+                    } else {
+                        "miss"
+                    };
                     log::emit_boot_stage("mfi_ready", Some(&bus_done));
                     cprx_life!(
                         "MFI_READY",
-                        "bus={} ver=0x{:02x} proto={}.{} cert_len={}",
+                        "bus={} ver=0x{:02x} proto={}.{} cert_len={} cert_cache={}",
                         bus_done,
                         info.device_version,
                         info.proto_major,
                         info.proto_minor,
-                        m.certificate_der().len()
+                        m.certificate_der().len(),
+                        cache_status
                     );
                 }
                 Err(e) => {
@@ -269,8 +285,10 @@ fn main() -> ExitCode {
                --alsa-dev <dev>               ALSA playback/capture device (default hw:0,0)\n\
                --rtsp-port <port>             AirPlay RTSP control TCP port (default 7000)\n\
                --mfi-bus <path>               MFi 2.0C I2C device path (default /dev/i2c-2)\n\
+               --mfi-cert-cache <path|none>   Verified factory MFi DER cert cache (default <homekit-dir>/mfi-cert.bin)\n\
                --homekit <path>               Persistent HAP identity store (.bin or .json)\n\
                --bt-cache <path>              Cached last-paired BT MAC file\n\
+               --bt-lib-dir <dir>             BlueZ persistent state dir for direct-MGMT [LinkKey] reads (default /var/lib/bluetooth)\n\
                --oem-icon-dir <dir>           Directory of validated square OEM return icon PNGs\n\
                --oem-icon-label <label>       Label under OEM return icon (default Car)\n\
                -v, --verbose                  Enable verbose INFO logs\n\n\
@@ -390,7 +408,136 @@ fn main() -> ExitCode {
         session_ctl.clone(),
     );
 
-    // 1. Start Control NDJSON IPC server loop (/run/cprxd/control.sock, 0660)
+    // 1. Start Direct-RFCOMM cold-boot fast path + BlueZ D-Bus manager FIRST (fires within
+    //    ~5–15 ms of DAEMON_START before mixer/HID/RTSP/mDNS and without waiting on dbus-daemon!)
+    #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+    if let Some(mfi_arc) = mfi.as_ref() {
+        let bt_cfg = cprx_iap2::bluez::dbus_impl::BluezConfig {
+            hci: cfg.hci.clone(),
+            alias: cfg.bt_alias.clone(),
+            bt_cache_path: cfg.bt_cache_path.clone(),
+            bt_lib_dir: cfg.bt_lib_dir.clone(),
+            explicit_bt_mac: cfg.bt_mac.clone(),
+            wifi_bssid,
+            wifi_ssid: cfg.ssid.clone(),
+            wifi_passphrase: cfg.pass.as_str().to_string(),
+            wifi_channel: cfg.channel,
+            firmware_version: env!("CARGO_PKG_VERSION").to_string(),
+            manage_agent: cfg.bt_manage_agent,
+            manage_discoverable: cfg.bt_manage_discoverable,
+        };
+        let state_bt = Arc::clone(&state);
+        let ctl = cprx_iap2::bluez::dbus_impl::spawn_bluez_manager(
+            bt_cfg,
+            Arc::clone(mfi_arc),
+            Arc::clone(&stop),
+            move |ev| match ev {
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::WaitingHci {
+                    hci,
+                    elapsed_s,
+                    bluez_online,
+                } => {
+                    cprx_life!(
+                        "BT_WAITING_HCI",
+                        "hci={hci} elapsed_s={elapsed_s} bluez_online={bluez_online}"
+                    );
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::ProfilesReady => {
+                    log::emit_boot_stage("bluez_profiles_ready", None);
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::AdapterPairingWindow { active } => {
+                    state_bt.set_bt_pairing_window(active);
+                    cprx_life!("BT_PAIRING_WINDOW", "active={active}");
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::HciReady { adapter_mac } => {
+                    if let Some(bytes) = parse_mac(&adapter_mac) {
+                        state_bt.update_bt_adapter_mac(adapter_mac.clone(), bytes);
+                    }
+                    log::emit_boot_stage("hci0_ready", Some(&adapter_mac));
+                    cprx_life!("BT_HCI_READY", "adapter_mac={adapter_mac}");
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::PageSent { peer_mac } => {
+                    log::emit_boot_stage("bt_page_sent", Some(&peer_mac));
+                    cprx_info!("BT active page sent to {peer_mac}");
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::DirectRfcomm {
+                    peer_mac,
+                    channel,
+                    outcome,
+                } => {
+                    cprx_life!(
+                        "BT_DIRECT_RFCOMM",
+                        "peer_mac={peer_mac} ch={channel} outcome={outcome}"
+                    );
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::AclConnected { peer_mac } => {
+                    state_bt.record_bt_peer_mac(&peer_mac);
+                    // iOS `wifid` begins scanning/joining the CarPlay Wi-Fi AP immediately on BT iAP2
+                    // connection; boost mDNS right away so `_airplay._tcp` is already cached!
+                    state_bt.boost_mdns_discovery();
+                    log::emit_boot_stage("iap2_connected", Some(&peer_mac));
+                    log::emit_boot_stage("bt_acl_connected", Some(&peer_mac));
+                    cprx_life!("BT_IAP2_CONNECTED", "peer_mac={peer_mac}");
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::RfcommClosed {
+                    peer_mac,
+                    wifi_creds_sent,
+                } => {
+                    cprx_life!(
+                        "BT_RFCOMM_CLOSED",
+                        "peer_mac={peer_mac} wifi_creds_sent={wifi_creds_sent}"
+                    );
+                    if wifi_creds_sent {
+                        state_bt.notify_post_creds_rfcomm_closed();
+                    }
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::AclDisconnected {
+                    peer_mac,
+                    confirmed,
+                    elapsed_ms,
+                    via,
+                    error,
+                } => {
+                    if let Some(err) = error {
+                        cprx_err!(
+                            "BT_ACL_DISCONNECT: reason=async_request peer={peer_mac} via={via} confirmed={confirmed} elapsed_ms={elapsed_ms} err={err}"
+                        );
+                    } else {
+                        cprx_life!(
+                            "BT_ACL_DISCONNECT",
+                            "reason=async_request peer={peer_mac} via={via} confirmed={confirmed} elapsed_ms={elapsed_ms}"
+                        );
+                    }
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::Iap2Event { peer_mac, event } => {
+                    match event {
+                        cprx_iap2::control::Iap2Event::Authenticated => {
+                            log::emit_boot_stage("iap2_auth_ok", Some(&peer_mac));
+                        }
+                        cprx_iap2::control::Iap2Event::WifiCredentialsSent => {
+                            state_bt.record_bt_peer_mac(&peer_mac);
+                            state_bt.touch_carplay_incoming();
+                            log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
+                            // Pause BT paging 8 s, boost mDNS, wait directly for RFCOMM close
+                            // (15 ms acked / 450 ms cap), then immediately disconnect BT ACL via
+                            // kernel `MGMT_OP_DISCONNECT` (~50–155 ms) BEFORE dropping bt_coex=0!
+                            state_bt.schedule_post_creds_handoff(Some(peer_mac.clone()));
+                        }
+                        _ => {}
+                    }
+                    cprx_life!("BT_IAP2_EVENT", "peer_mac={peer_mac} event={event:?}");
+                }
+                cprx_iap2::bluez::dbus_impl::BtStatusEvent::Error(msg) => {
+                    cprx_err!("BT_ERROR: {msg}");
+                }
+            },
+        );
+        if let Ok(mut g) = state.bt_ctl.lock() {
+            *g = Some(ctl);
+        }
+    }
+
+    // 2. Start Control NDJSON IPC server loop (/run/cprxd/control.sock, 0660)
     spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop));
 
     // 1a. Start shared 48 kHz stereo real-time ALSA mixer (lazy open/close + AltAudioState + Bose L/R split)
@@ -585,121 +732,8 @@ fn main() -> ExitCode {
         }
     }
 
-    // 4. Start BlueZ D-Bus iAP2 bootstrap manager
-    #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
-    if let Some(mfi_arc) = mfi.as_ref() {
-        let bt_cfg = cprx_iap2::bluez::dbus_impl::BluezConfig {
-            hci: cfg.hci.clone(),
-            alias: cfg.bt_alias.clone(),
-            bt_cache_path: cfg.bt_cache_path.clone(),
-            explicit_bt_mac: cfg.bt_mac.clone(),
-            wifi_bssid,
-            wifi_ssid: cfg.ssid.clone(),
-            wifi_passphrase: cfg.pass.as_str().to_string(),
-            wifi_channel: cfg.channel,
-            firmware_version: env!("CARGO_PKG_VERSION").to_string(),
-            manage_agent: cfg.bt_manage_agent,
-            manage_discoverable: cfg.bt_manage_discoverable,
-        };
-        let state_bt = Arc::clone(&state);
-        let ctl = cprx_iap2::bluez::dbus_impl::spawn_bluez_manager(
-            bt_cfg,
-            Arc::clone(mfi_arc),
-            Arc::clone(&stop),
-            move |ev| match ev {
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::WaitingHci {
-                    hci,
-                    elapsed_s,
-                    bluez_online,
-                } => {
-                    cprx_life!(
-                        "BT_WAITING_HCI",
-                        "hci={hci} elapsed_s={elapsed_s} bluez_online={bluez_online}"
-                    );
-                }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::ProfilesReady => {
-                    log::emit_boot_stage("bluez_profiles_ready", None);
-                }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::AdapterPairingWindow { active } => {
-                    state_bt.set_bt_pairing_window(active);
-                    cprx_life!("BT_PAIRING_WINDOW", "active={active}");
-                }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::HciReady { adapter_mac } => {
-                    if let Some(bytes) = parse_mac(&adapter_mac) {
-                        state_bt.update_bt_adapter_mac(adapter_mac.clone(), bytes);
-                    }
-                    log::emit_boot_stage("hci0_ready", Some(&adapter_mac));
-                    cprx_life!("BT_HCI_READY", "adapter_mac={adapter_mac}");
-                }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::PageSent { peer_mac } => {
-                    log::emit_boot_stage("bt_page_sent", Some(&peer_mac));
-                    cprx_info!("BT active page sent to {peer_mac}");
-                }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::AclConnected { peer_mac } => {
-                    state_bt.record_bt_peer_mac(&peer_mac);
-                    log::emit_boot_stage("iap2_connected", Some(&peer_mac));
-                    log::emit_boot_stage("bt_acl_connected", Some(&peer_mac));
-                    cprx_life!("BT_IAP2_CONNECTED", "peer_mac={peer_mac}");
-                }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::RfcommClosed {
-                    peer_mac,
-                    wifi_creds_sent,
-                } => {
-                    cprx_life!(
-                        "BT_RFCOMM_CLOSED",
-                        "peer_mac={peer_mac} wifi_creds_sent={wifi_creds_sent}"
-                    );
-                    if wifi_creds_sent {
-                        state_bt.notify_post_creds_rfcomm_closed();
-                    }
-                }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::AclDisconnected {
-                    peer_mac,
-                    confirmed,
-                    elapsed_ms,
-                    error,
-                } => {
-                    if let Some(err) = error {
-                        cprx_err!(
-                            "BT_ACL_DISCONNECT: reason=async_request peer={peer_mac} confirmed={confirmed} elapsed_ms={elapsed_ms} err={err}"
-                        );
-                    } else {
-                        cprx_life!(
-                            "BT_ACL_DISCONNECT",
-                            "reason=async_request peer={peer_mac} confirmed={confirmed} elapsed_ms={elapsed_ms}"
-                        );
-                    }
-                }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::Iap2Event { peer_mac, event } => {
-                    match event {
-                        cprx_iap2::control::Iap2Event::Authenticated => {
-                            log::emit_boot_stage("iap2_auth_ok", Some(&peer_mac));
-                        }
-                        cprx_iap2::control::Iap2Event::WifiCredentialsSent => {
-                            state_bt.record_bt_peer_mac(&peer_mac);
-                            log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
-                            // Pause BT paging 8 s, boost mDNS, wait directly for RFCOMM close
-                            // (bounded at 550 ms), then synchronously disconnect BT ACL & wait up
-                            // to 3,000 ms for LMP_DETACH completion BEFORE setting bt_coex_state=0
-                            // (with 8 s auto-restore watchdog)!
-                            state_bt.schedule_post_creds_handoff(Some(peer_mac.clone()));
-                        }
-                        _ => {}
-                    }
-                    cprx_life!("BT_IAP2_EVENT", "peer_mac={peer_mac} event={event:?}");
-                }
-                cprx_iap2::bluez::dbus_impl::BtStatusEvent::Error(msg) => {
-                    cprx_err!("BT_ERROR: {msg}");
-                }
-            },
-        );
-        if let Ok(mut g) = state.bt_ctl.lock() {
-            *g = Some(ctl);
-        }
-    }
-
     // 5. Load OEM icons + pre-warm GET /info bplist AFTER BlueZ/mDNS/RTSP are already running
-    //    so cold-boot BT paging fires in ~25 ms with zero disk/CPU contention!
+    //    so cold-boot BT paging fires in ~5–15 ms with zero disk/CPU contention!
     state.prewarm_info_cache();
 
     while !SHUTDOWN.load(Ordering::Relaxed) {
@@ -713,6 +747,7 @@ fn main() -> ExitCode {
     stop.store(true, Ordering::SeqCst);
     state.signal_shutdown_wakes();
     session_ctl.disconnect_for_shutdown();
+    state.clear_carplay_incoming();
     state.restore_bt_coex("shutdown");
     std::thread::sleep(std::time::Duration::from_millis(200));
     ExitCode::SUCCESS

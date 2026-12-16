@@ -14,7 +14,11 @@
 //! - Mutex-serialized hardware RSA challenge signing (`0x20`/`0x21`/`0x10`/`0x11`/`0x12`).
 
 use std::fmt;
-use std::io;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -116,18 +120,199 @@ pub struct CachedMfi<B: MfiBus> {
     bus: Mutex<B>,
     info: MfiChipInfo,
     cert_der: Vec<u8>,
+    cert_from_disk_cache: bool,
+}
+
+const MFI_CERT_CACHE_MAGIC: &[u8; 4] = b"MFI1";
+const MFI_CERT_CACHE_HDR_LEN: usize = 4 + 4 + 4 + 2 + 4; // 18 bytes
+const MFI_CERT_CACHE_MAX_FILE_BYTES: u64 = 4096;
+
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+fn encode_mfi_cert_cache(info: &MfiChipInfo, cert_der: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(MFI_CERT_CACHE_HDR_LEN + cert_der.len());
+    out.extend_from_slice(MFI_CERT_CACHE_MAGIC);
+    out.push(info.device_version);
+    out.push(info.firmware_version);
+    out.push(info.proto_major);
+    out.push(info.proto_minor);
+    out.extend_from_slice(&info.device_id.to_be_bytes());
+    out.extend_from_slice(&info.cert_len.to_be_bytes());
+    let mut crc_input = Vec::with_capacity(10 + cert_der.len());
+    crc_input.extend_from_slice(&out[4..14]);
+    crc_input.extend_from_slice(cert_der);
+    let crc = crc32_ieee(&crc_input);
+    out.extend_from_slice(&crc.to_be_bytes());
+    out.extend_from_slice(cert_der);
+    out
+}
+
+/// Validates and loads a disk-cached factory MFi DER certificate iff its chip identity
+/// (`device_version`, `firmware_version`, `proto_major`, `proto_minor`, `device_id`, `cert_len`),
+/// ASN.1 DER leading byte (`0x30`), and IEEE CRC-32 all match `info`.
+pub fn load_cached_mfi_cert(path: &Path, info: &MfiChipInfo) -> Option<Vec<u8>> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.file_type().is_file() {
+        return None;
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let f = opts.open(path).ok()?;
+    let mut raw = Vec::new();
+    f.take(MFI_CERT_CACHE_MAX_FILE_BYTES)
+        .read_to_end(&mut raw)
+        .ok()?;
+    if raw.len() < MFI_CERT_CACHE_HDR_LEN || &raw[0..4] != MFI_CERT_CACHE_MAGIC {
+        return None;
+    }
+    let dev_ver = raw[4];
+    let fw_ver = raw[5];
+    let proto_maj = raw[6];
+    let proto_min = raw[7];
+    let dev_id = u32::from_be_bytes([raw[8], raw[9], raw[10], raw[11]]);
+    let cert_len = u16::from_be_bytes([raw[12], raw[13]]);
+    let stored_crc = u32::from_be_bytes([raw[14], raw[15], raw[16], raw[17]]);
+    let cert = &raw[MFI_CERT_CACHE_HDR_LEN..];
+
+    if dev_ver != info.device_version
+        || fw_ver != info.firmware_version
+        || proto_maj != info.proto_major
+        || proto_min != info.proto_minor
+        || dev_id != info.device_id
+        || cert_len != info.cert_len
+        || cert.len() != usize::from(info.cert_len)
+        || !(MFI_CERT_MIN_BYTES..=MFI_CERT_MAX_BYTES).contains(&cert.len())
+        || cert.first() != Some(&0x30)
+    {
+        return None;
+    }
+
+    let mut crc_input = Vec::with_capacity(10 + cert.len());
+    crc_input.extend_from_slice(&raw[4..14]);
+    crc_input.extend_from_slice(cert);
+    if crc32_ieee(&crc_input) != stored_crc {
+        return None;
+    }
+    Some(cert.to_vec())
+}
+
+/// Atomically persists the immutable factory MFi DER certificate (`0600`, symlink-rejecting).
+/// Returns `Ok(false)` without touching disk if the identical verified cache already exists.
+pub fn save_cached_mfi_cert(path: &Path, info: &MfiChipInfo, cert_der: &[u8]) -> io::Result<bool> {
+    if cert_der.len() != usize::from(info.cert_len)
+        || !(MFI_CERT_MIN_BYTES..=MFI_CERT_MAX_BYTES).contains(&cert_der.len())
+        || cert_der.first() != Some(&0x30)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid MFi DER certificate",
+        ));
+    }
+    if load_cached_mfi_cert(path, info).as_deref() == Some(cert_der) {
+        return Ok(false);
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) if !meta.file_type().is_file() => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "refusing to write non-regular MFi cert cache",
+            ));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp_path = PathBuf::from(tmp);
+    if let Ok(meta) = fs::symlink_metadata(&tmp_path)
+        && !meta.file_type().is_file()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to write non-regular MFi cert cache tmp",
+        ));
+    }
+    let encoded = encode_mfi_cert_cache(info, cert_der);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    opts.mode(0o600);
+    #[cfg(target_os = "linux")]
+    opts.custom_flags(libc::O_NOFOLLOW);
+    let mut f = opts.open(&tmp_path)?;
+    f.write_all(&encoded)?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp_path, path)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir_fd) = File::open(parent)
+    {
+        let _ = dir_fd.sync_all();
+    }
+    Ok(true)
 }
 
 impl<B: MfiBus> CachedMfi<B> {
     /// Probes chip metadata and reads + caches the factory DER X.509 certificate once.
-    pub fn init(mut bus: B) -> Result<Self, MfiError> {
+    pub fn init(bus: B) -> Result<Self, MfiError> {
+        Self::init_with_cert_cache(bus, None)
+    }
+
+    /// Probes chip metadata (~10 ms) and either reuses the verified disk-cached factory DER cert
+    /// (skipping the ~236 ms 8-page I2C read on steady-state cold boots!) or reads all pages over
+    /// I2C and persists them best-effort (tolerating read-only boot filesystems cleanly).
+    pub fn init_with_cert_cache(
+        mut bus: B,
+        cert_cache_path: Option<&Path>,
+    ) -> Result<Self, MfiError> {
         let info = probe_chip_info(&mut bus)?;
+        if let Some(cache_path) = cert_cache_path
+            && let Some(cert_der) = load_cached_mfi_cert(cache_path, &info)
+        {
+            return Ok(Self {
+                bus: Mutex::new(bus),
+                info,
+                cert_der,
+                cert_from_disk_cache: true,
+            });
+        }
         let cert_der = read_certificate_pages(&mut bus, info.cert_len)?;
+        if let Some(cache_path) = cert_cache_path {
+            // Best-effort persist: ignore EROFS or transient FS errors so RO boot never fails MFi!
+            let _ = save_cached_mfi_cert(cache_path, &info, &cert_der);
+        }
         Ok(Self {
             bus: Mutex::new(bus),
             info,
             cert_der,
+            cert_from_disk_cache: false,
         })
+    }
+
+    pub fn cert_from_disk_cache(&self) -> bool {
+        self.cert_from_disk_cache
     }
 
     pub fn into_shared(self) -> Arc<dyn MfiProvider>
@@ -423,12 +608,29 @@ fn read_certificate_pages<B: MfiBus>(bus: &mut B, cert_len: u16) -> Result<Vec<u
 
 const SIGN_INITIAL_WAIT: Duration = Duration::from_millis(15);
 const SIGN_FAST_POLLS: usize = 10;
+const SIGN_MID_POLLS_END: usize = 22;
+const SIGN_HOT_POLLS_END: usize = 42;
 const SIGN_FAST_POLL_INTERVAL: Duration = Duration::from_millis(5);
+const SIGN_HOT_POLL_INTERVAL: Duration = Duration::from_millis(4);
 const SIGN_STEADY_POLL_INTERVAL: Duration = Duration::from_millis(10);
-/// 15 ms initial + 10 × 5 ms fast + 109 × 10 ms steady = 1,155 ms poll budget (>= 1,000 ms),
-/// covering both fast CP 2.0C/3.0 revisions (15-35 ms) and `ver=0x03` CP 2.0C (~220 ms).
-const SIGN_MAX_POLLS: usize = 120;
+/// 15 ms initial + 10 × 5 ms fast (`15..65 ms`) + 12 × 10 ms mid (`65..185 ms`)
+/// + 20 × 4 ms hot (`185..265 ms`, right across `ver=0x03` ~220 ms RSA completion)
+/// + 89 × 10 ms steady (`265..1,155 ms`) = 1,155 ms poll budget (>= 1,000 ms).
+const SIGN_MAX_POLLS: usize = 132;
 const SIGN_MAX_CONSECUTIVE_IO_ERRORS: usize = 3;
+
+#[inline]
+fn sign_poll_wait(poll_idx: usize) -> Duration {
+    if poll_idx < SIGN_FAST_POLLS {
+        SIGN_FAST_POLL_INTERVAL
+    } else if poll_idx < SIGN_MID_POLLS_END {
+        SIGN_STEADY_POLL_INTERVAL
+    } else if poll_idx < SIGN_HOT_POLLS_END {
+        SIGN_HOT_POLL_INTERVAL
+    } else {
+        SIGN_STEADY_POLL_INTERVAL
+    }
+}
 
 fn sign_challenge_on_bus<B: MfiBus>(bus: &mut B, challenge: &[u8]) -> Result<Vec<u8>, MfiError> {
     let clen = (challenge.len() as u16).to_be_bytes();
@@ -453,12 +655,7 @@ fn sign_challenge_on_bus<B: MfiBus>(bus: &mut B, challenge: &[u8]) -> Result<Vec
                     return Err(MfiError::Io(msg));
                 }
                 if poll_idx + 1 < SIGN_MAX_POLLS {
-                    let wait = if poll_idx < SIGN_FAST_POLLS {
-                        SIGN_FAST_POLL_INTERVAL
-                    } else {
-                        SIGN_STEADY_POLL_INTERVAL
-                    };
-                    bus.sign_wait(wait);
+                    bus.sign_wait(sign_poll_wait(poll_idx));
                 }
                 continue;
             }
@@ -486,12 +683,7 @@ fn sign_challenge_on_bus<B: MfiBus>(bus: &mut B, challenge: &[u8]) -> Result<Vec
             return Ok(sig);
         }
         if poll_idx + 1 < SIGN_MAX_POLLS {
-            let wait = if poll_idx < SIGN_FAST_POLLS {
-                SIGN_FAST_POLL_INTERVAL
-            } else {
-                SIGN_STEADY_POLL_INTERVAL
-            };
-            bus.sign_wait(wait);
+            bus.sign_wait(sign_poll_wait(poll_idx));
         }
     }
 
@@ -694,6 +886,25 @@ impl<T: RawI2cTransport> MfiBus for RetryingI2cBus<T> {
 /// failure), adding zero extra delay when attempt #1 succeeds.
 pub fn open_cached_with_retries<B, FWake, FOpen, FSleep>(
     max_attempts: usize,
+    wake_fn: FWake,
+    open_fn: FOpen,
+    sleep_fn: FSleep,
+) -> Result<CachedMfi<B>, MfiError>
+where
+    B: MfiBus,
+    FWake: FnMut(usize),
+    FOpen: FnMut(usize) -> Result<B, MfiError>,
+    FSleep: FnMut(Duration),
+{
+    open_cached_with_retries_and_cert_cache(max_attempts, None, wake_fn, open_fn, sleep_fn)
+}
+
+/// Variant of [`open_cached_with_retries`] that optionally reuses/persists a verified
+/// disk-cached factory DER certificate keyed by `(device_version, firmware_version, proto,
+/// device_id, cert_len)`.
+pub fn open_cached_with_retries_and_cert_cache<B, FWake, FOpen, FSleep>(
+    max_attempts: usize,
+    cert_cache_path: Option<&Path>,
     mut wake_fn: FWake,
     mut open_fn: FOpen,
     mut sleep_fn: FSleep,
@@ -715,7 +926,8 @@ where
             sleep_fn(backoff);
         }
         wake_fn(attempt);
-        match open_fn(attempt).and_then(CachedMfi::init) {
+        match open_fn(attempt).and_then(|bus| CachedMfi::init_with_cert_cache(bus, cert_cache_path))
+        {
             Ok(mfi) => return Ok(mfi),
             Err(e) => last_err = e,
         }
@@ -813,8 +1025,19 @@ pub mod linux {
         /// boot-once cached provider. Retries up to [`MAX_OPEN_INIT_ATTEMPTS`] times with a
         /// fresh wake pulse on transient boot/bus failures (zero extra delay when try #1 wins).
         pub fn open_cached(dev: &str, wake_gpio: Option<u32>) -> Result<CachedMfi<Self>, MfiError> {
-            open_cached_with_retries(
+            Self::open_cached_with_cert_cache(dev, wake_gpio, None)
+        }
+
+        /// Variant of [`Self::open_cached`] with optional verified disk-cached factory DER cert
+        /// (cuts steady-state cold-boot `mfi_ready` from ~348 ms down to ~75–85 ms).
+        pub fn open_cached_with_cert_cache(
+            dev: &str,
+            wake_gpio: Option<u32>,
+            cert_cache_path: Option<&Path>,
+        ) -> Result<CachedMfi<Self>, MfiError> {
+            open_cached_with_retries_and_cert_cache(
                 MAX_OPEN_INIT_ATTEMPTS,
+                cert_cache_path,
                 |_| {
                     if let Some(gpio) = wake_gpio {
                         Self::wake_gpio_pulse(gpio);
@@ -1496,5 +1719,91 @@ mod tests {
         }
         // 1 failed startup + exactly 1 shared single-flight recovery across all 4 callers!
         assert_eq!(init_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn cert_disk_cache_skips_i2c_pages_on_hit_and_rejects_mismatch_or_corrupt() {
+        let dir = std::env::temp_dir().join(format!("cprx-mfi-cert-cache-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cache_path = dir.join("mfi-cert.bin");
+
+        let mut cert = vec![0x30u8; 908];
+        cert[1] = 0x82;
+        cert[2] = 0x03;
+        cert[3] = 0x88;
+
+        let make_bus = || {
+            let mut bus = FakeMfiBus::new(cert.len());
+            bus.cert = cert.clone();
+            bus
+        };
+
+        // 1) Cold boot (cache miss): reads all 8 I2C cert pages and saves verified cache atomically
+        let bus1 = make_bus();
+        let mfi1 = CachedMfi::init_with_cert_cache(bus1, Some(&cache_path)).unwrap();
+        assert!(!mfi1.cert_from_disk_cache());
+        assert_eq!(mfi1.certificate_der(), cert.as_slice());
+        assert!(cache_path.exists());
+        let meta1 = fs::metadata(&cache_path).unwrap();
+
+        // 2) Second boot (cache hit): MUST NOT read any cert page register (0x31..=0x38) and MUST
+        //    skip rewriting the unchanged cache file (inode preserved, RO-p4 safe!)
+        let bus2 = make_bus();
+        let mfi2 = CachedMfi::init_with_cert_cache(bus2, Some(&cache_path)).unwrap();
+        assert!(mfi2.cert_from_disk_cache());
+        assert_eq!(mfi2.certificate_der(), cert.as_slice());
+        let bus2_reads = mfi2.bus.lock().unwrap().read_log.clone();
+        assert!(
+            bus2_reads.iter().all(|(reg, _)| *reg < REG_CERT_DATA_PAGE0),
+            "cache hit must skip all 0x31..=0x38 I2C cert page reads, got: {bus2_reads:?}"
+        );
+        let meta2 = fs::metadata(&cache_path).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(meta1.ino(), meta2.ino());
+        }
+
+        // 3) Corrupt CRC -> falls back to I2C page reads and refreshes cache cleanly
+        let mut raw = fs::read(&cache_path).unwrap();
+        let last = raw.len() - 1;
+        raw[last] ^= 0xFF;
+        fs::write(&cache_path, &raw).unwrap();
+        let bus3 = make_bus();
+        let mfi3 = CachedMfi::init_with_cert_cache(bus3, Some(&cache_path)).unwrap();
+        assert!(!mfi3.cert_from_disk_cache());
+        assert_eq!(mfi3.certificate_der(), cert.as_slice());
+
+        // 4) Chip metadata mismatch -> load_cached_mfi_cert rejects cleanly
+        let mut wrong_info = mfi3.chip_info();
+        wrong_info.device_id ^= 1;
+        assert!(load_cached_mfi_cert(&cache_path, &wrong_info).is_none());
+
+        // 5) Symlink cache path rejected on both read & save
+        #[cfg(unix)]
+        {
+            let target = dir.join("symlink-target.bin");
+            fs::write(&target, b"keep").unwrap();
+            let sym = dir.join("mfi-cert-sym.bin");
+            std::os::unix::fs::symlink(&target, &sym).unwrap();
+            assert!(load_cached_mfi_cert(&sym, &mfi3.chip_info()).is_none());
+            assert!(save_cached_mfi_cert(&sym, &mfi3.chip_info(), &cert).is_err());
+            assert_eq!(fs::read(&target).unwrap(), b"keep");
+        }
+
+        // 6) Verify stepped sign_poll_wait uses 4 ms hot window across 185..265 ms and >= 1000 ms budget
+        assert_eq!(sign_poll_wait(0), Duration::from_millis(5));
+        assert_eq!(sign_poll_wait(10), Duration::from_millis(10));
+        assert_eq!(sign_poll_wait(22), Duration::from_millis(4));
+        assert_eq!(sign_poll_wait(41), Duration::from_millis(4));
+        assert_eq!(sign_poll_wait(42), Duration::from_millis(10));
+        let total_budget: Duration = SIGN_INITIAL_WAIT
+            + (0..SIGN_MAX_POLLS - 1)
+                .map(sign_poll_wait)
+                .sum::<Duration>();
+        assert!(total_budget >= Duration::from_millis(1_000));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

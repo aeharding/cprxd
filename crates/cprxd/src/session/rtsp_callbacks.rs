@@ -85,7 +85,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.build_info_config()
     }
 
-    fn info_bplist_bytes(&self) -> Vec<u8> {
+    fn info_bplist_bytes(&self) -> Arc<[u8]> {
         let icon_count = self.state.oem_icons.lock().map(|g| g.len()).unwrap_or(0);
         if icon_count == 0 {
             let label = self
@@ -198,6 +198,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_rtsp_accepted(&self, peer: &str) {
         log::emit_boot_stage("rtsp_accept", Some(peer));
+        self.state.touch_carplay_incoming();
         // Always pause outbound `/ctrl-int/1/connect` invites while an RTSP handshake is active
         // (even when `should_defer_preauth_rtsp_radio_switch()` defers BT coex/paging changes);
         // `on_rtsp_closed(false)` immediately clears the pause if a pre-auth probe closes.
@@ -368,6 +369,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             self.state.boost_mdns_discovery();
         }
         self.state.restore_bt_coex("session_ended");
+        self.state.clear_carplay_incoming();
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.state.bt_ctl.lock()
             && let Some(ref ctl) = *g

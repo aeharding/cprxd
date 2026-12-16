@@ -1051,7 +1051,21 @@ fn continuity_loop_wakes_immediately_on_eventfd_for_commands_and_events() {
 
     // 1) Connect -> listener fd wakes poll(2) immediately and sends Hello + RadioPriority (< 150 ms vs 500 ms timeout)
     let t_conn = Instant::now();
-    let mut client = UnixStream::connect(&cfg.control_sock).unwrap();
+    let mut client = {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        loop {
+            match UnixStream::connect(&cfg.control_sock) {
+                Ok(s) => break s,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ConnectionRefused
+                        && Instant::now() < deadline =>
+                {
+                    thread::sleep(Duration::from_millis(2));
+                }
+                Err(e) => panic!("failed to connect to control.sock: {e}"),
+            }
+        }
+    };
     client
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
@@ -2425,6 +2439,126 @@ fn mfi_sap_bit26_flag_controls_airplay_features_in_info_plist() {
     assert_ne!(info_cfg.features & (1 << 32), 0);
     assert_ne!(info_cfg.features & (1 << 37), 0);
     assert_ne!(info_cfg.features & (1 << 38), 0);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_oem_icons_rewarms_arc_info_cache_for_plte_and_forget_cleans_rfcomm_channels_and_wake_file() {
+    use cprx_iap2::bt_cache::{
+        bt_rfcomm_channels_path, read_bt_rfcomm_channel, write_bt_rfcomm_channel,
+    };
+
+    fn make_plte_png(width: u32, height: u32) -> Vec<u8> {
+        fn push_chunk(out: &mut Vec<u8>, tag: &[u8; 4], payload: &[u8]) {
+            out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(payload);
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in tag.iter().chain(payload.iter()) {
+                crc ^= b as u32;
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+                }
+            }
+            out.extend_from_slice(&(!crc).to_be_bytes());
+        }
+        let mut png = Vec::new();
+        png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+        let mut ihdr = Vec::with_capacity(13);
+        ihdr.extend_from_slice(&width.to_be_bytes());
+        ihdr.extend_from_slice(&height.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 3, 0, 0, 0]); // bit_depth=8, color_type=3 (PLTE)
+        push_chunk(&mut png, b"IHDR", &ihdr);
+        push_chunk(&mut png, b"PLTE", &[5, 7, 11, 220, 224, 232]);
+        push_chunk(
+            &mut png,
+            b"IDAT",
+            &[0x78, 0x9C, 0x03, 0x00, 0x00, 0x00, 0x00, 0x01],
+        );
+        push_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-w13-plte-wake-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let icon_path = dir.join("oem-120.png");
+    std::fs::write(&icon_path, make_plte_png(120, 120)).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.run_dir = dir.clone();
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    cfg.oem_icon_dir = dir.join("empty-icons");
+
+    let store = Arc::new(Mutex::new(
+        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
+    ));
+    let st = SharedRuntimeState::new(
+        cfg.clone(),
+        Arc::new(AtomicBool::new(false)),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        store,
+        ActiveSessionControl::new(),
+    );
+
+    // Pre-warm info cache with empty icons, then apply PLTE icon via IPC and verify eager re-warm
+    // returns an Arc<[u8]> with zero redundant re-serialization on subsequent calls.
+    let before = st.cached_info_bplist_bytes();
+    let png_len = std::fs::metadata(&icon_path).unwrap().len() as usize;
+    st.apply_oem_icons_from_ipc(
+        "Vehicle".to_string(),
+        vec![crate::ipc::OemIconDescriptor {
+            width_px: 120,
+            height_px: 120,
+            prerendered: true,
+            byte_len: png_len,
+            path: Some(icon_path.to_string_lossy().into_owned()),
+        }],
+    );
+
+    let after1 = st.cached_info_bplist_bytes();
+    let after2 = st.cached_info_bplist_bytes();
+    assert_ne!(before.len(), after1.len());
+    assert!(Arc::ptr_eq(&after1, &after2));
+
+    // Wake file touch + ForgetDevice cleanup of both wake file and bt-rfcomm-channels.txt.
+    let rc_path = bt_rfcomm_channels_path(&cfg.bt_cache_path);
+    write_bt_rfcomm_channel(&rc_path, "AA:BB:CC:DD:EE:01", 19).unwrap();
+    write_bt_rfcomm_channel(&rc_path, "AA:BB:CC:DD:EE:02", 1).unwrap();
+    st.touch_carplay_incoming();
+    assert!(dir.join("carplay-incoming").exists());
+
+    super::continuity::handle_continuity_command(
+        &st,
+        ContinuityCommand::ForgetDevice {
+            bt_mac: Some("AA:BB:CC:DD:EE:01".into()),
+            controller_id: None,
+        },
+    );
+    assert!(!dir.join("carplay-incoming").exists());
+    assert_eq!(read_bt_rfcomm_channel(&rc_path, "AA:BB:CC:DD:EE:01"), None);
+    assert_eq!(
+        read_bt_rfcomm_channel(&rc_path, "AA:BB:CC:DD:EE:02"),
+        Some(1)
+    );
+
+    // ClearPairings removes remaining RFCOMM channels and wake file.
+    st.touch_carplay_incoming();
+    assert!(dir.join("carplay-incoming").exists());
+    super::continuity::handle_continuity_command(&st, ContinuityCommand::ClearPairings);
+    assert!(!dir.join("carplay-incoming").exists());
+    assert_eq!(read_bt_rfcomm_channel(&rc_path, "AA:BB:CC:DD:EE:02"), None);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

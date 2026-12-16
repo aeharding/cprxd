@@ -339,13 +339,26 @@ where
     (!is_connected(), start.elapsed())
 }
 
-/// Outcome of a synchronous BlueZ `Device1.Disconnect()` + `Connected=false` wait.
+/// Outcome of a synchronous BT ACL disconnect (kernel `MGMT_OP_DISCONNECT` primary,
+/// BlueZ D-Bus `Device1.Disconnect()` fallback).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BtAclDisconnectResult {
     pub peer_mac: Option<String>,
     pub confirmed: bool,
     pub elapsed_ms: u64,
+    pub via: &'static str,
     pub error: Option<String>,
+}
+
+/// Retry interval when polling for `/run/dbus/system_bus_socket` during early boot
+/// (allows host supervisors to defer `dbus-daemon` + `bluetoothd` behind splash/CarPlay bring-up).
+pub const DBUS_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+
+/// Returns `true` when late-starting BlueZ (`cprx-bluez` connecting after direct-RFCOMM
+/// already brought up CarPlay or entered handoff) MUST NOT emit a spurious `BT_WAITING_HCI`
+/// warning or initiate an unsolicited reconnect page.
+pub fn late_bluez_suppress_wait_or_page(wifi_carplay_active: bool, paging_paused: bool) -> bool {
+    wifi_carplay_active || paging_paused
 }
 
 /// Builds the ordered, deduplicated Bluetooth peer paging candidate list while strictly rejecting
@@ -752,19 +765,22 @@ impl DisconnectHoldState {
 #[cfg(feature = "bluez-dbus")]
 pub mod dbus_impl {
     use crate::bt_cache::{
-        clear_bt_last, list_bonded_peers, parse_mac, read_bt_last, write_bt_last,
+        bt_rfcomm_channels_path, clear_bt_last, clear_bt_rfcomm_channels, format_mac,
+        is_read_only_fs_err, list_bonded_peers, parse_mac, read_bt_last, read_bt_rfcomm_channel,
+        remove_bt_rfcomm_channel, write_bt_last, write_bt_rfcomm_channel,
     };
+    use crate::bt_mgmt::DirectRfcommOutcome;
     use crate::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode};
     use crate::rfcomm_runner::run_rfcomm_session;
     use cprx_mfi::MfiProvider;
-    use dbus::arg::{ArgType, OwnedFd, PropMap, RefArg, Variant};
+    use dbus::arg::{ArgType, OwnedFd, PropMap, RefArg, Variant, prop_cast};
     use dbus::blocking::Connection;
     use dbus::blocking::stdintf::org_freedesktop_dbus::Properties;
     use dbus::channel::{MatchingReceiver, Sender};
     use dbus::message::MatchRule;
     use std::collections::HashMap;
-    use std::os::unix::io::AsRawFd;
-    use std::path::{Path, PathBuf};
+    use std::os::unix::io::{AsRawFd, RawFd};
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -839,7 +855,13 @@ pub mod dbus_impl {
             peer_mac: String,
             confirmed: bool,
             elapsed_ms: u64,
+            via: &'static str,
             error: Option<String>,
+        },
+        DirectRfcomm {
+            peer_mac: String,
+            channel: u8,
+            outcome: String,
         },
         Iap2Event {
             peer_mac: String,
@@ -853,6 +875,9 @@ pub mod dbus_impl {
         pub hci: String,
         pub alias: String,
         pub bt_cache_path: PathBuf,
+        /// Directory holding standard BlueZ persistent adapter/peer `info` files
+        /// (default `/var/lib/bluetooth`). Strictly read-only on the direct-MGMT hot path.
+        pub bt_lib_dir: PathBuf,
         pub explicit_bt_mac: Option<String>,
         pub wifi_bssid: [u8; 6],
         pub wifi_ssid: String,
@@ -869,12 +894,20 @@ pub mod dbus_impl {
 
     type DisconnectReqSlot = Arc<Mutex<Option<(Option<String>, bool)>>>;
 
+    struct AtomicFlagResetGuard(Arc<AtomicBool>);
+    impl Drop for AtomicFlagResetGuard {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+
     /// Runtime handle allowing the AirPlay session to pause BT paging or disconnect BT ACL.
     #[derive(Clone)]
     pub struct BluezControl {
         hci: String,
         bt_cache_path: PathBuf,
         wifi_carplay_active: Arc<AtomicBool>,
+        bluez_online: Arc<AtomicBool>,
         explicit_pairing_until: Arc<Mutex<Option<Instant>>>,
         pause_paging_until: Arc<Mutex<Option<Instant>>>,
         last_connected_mac: Arc<Mutex<Option<String>>>,
@@ -882,6 +915,7 @@ pub mod dbus_impl {
         disconnect_req: DisconnectReqSlot,
         disable_bt_for_session: Arc<AtomicBool>,
         pager: Arc<Mutex<super::BtPagerState>>,
+        on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
     }
 
     impl BluezControl {
@@ -1009,18 +1043,57 @@ pub mod dbus_impl {
         }
 
         pub fn request_disconnect(&self, mac: Option<String>, clear_cache: bool) {
+            let resolved_before_clear = mac
+                .clone()
+                .filter(|m| parse_mac(m).is_some())
+                .or_else(|| self.last_connected_mac.lock().ok().and_then(|g| g.clone()))
+                .or_else(|| read_bt_last(&self.bt_cache_path));
             if clear_cache {
                 clear_bt_last(&self.bt_cache_path);
+                if let Ok(mut g) = self.last_connected_mac.lock() {
+                    *g = None;
+                }
+            }
+            if clear_cache {
+                // Pause briefly so a forgotten phone is never re-paged before Disconnect completes
+                self.pause_paging_for(Duration::from_secs(2));
+            }
+            // If `dbus-daemon` / `bluetoothd` have not come online yet (early deferred boot),
+            // fire immediate kernel `MGMT_OP_DISCONNECT` directly without waiting for BlueZ!
+            if !self.bluez_online.load(Ordering::Acquire) {
+                if let Some(target_mac) = resolved_before_clear {
+                    let hci = self.hci.clone();
+                    let on_status_disc = Arc::clone(&self.on_status);
+                    if let Err(e) =
+                        thread::Builder::new()
+                            .name("cprx-bt-disc".into())
+                            .spawn(move || {
+                                let res = disconnect_peer_sync(
+                                    &hci,
+                                    &target_mac,
+                                    super::POST_WIFI_DISCONNECT_WAIT,
+                                );
+                                on_status_disc(BtStatusEvent::AclDisconnected {
+                                    peer_mac: target_mac,
+                                    confirmed: res.confirmed,
+                                    elapsed_ms: res.elapsed_ms,
+                                    via: res.via,
+                                    error: res.error,
+                                });
+                            })
+                    {
+                        (self.on_status)(BtStatusEvent::Error(format!(
+                            "spawn cprx-bt-disc thread failed: {e}"
+                        )));
+                    }
+                }
+                return;
             }
             if let Ok(mut guard) = self.disconnect_req.lock() {
                 *guard = Some(match guard.take() {
                     Some((prev_mac, prev_clear)) => (mac.or(prev_mac), clear_cache || prev_clear),
                     None => (mac, clear_cache),
                 });
-            }
-            if clear_cache {
-                // Pause briefly so a forgotten phone is never re-paged before Disconnect completes
-                self.pause_paging_for(Duration::from_secs(2));
             }
         }
 
@@ -1069,6 +1142,7 @@ pub mod dbus_impl {
                     peer_mac: None,
                     confirmed: true,
                     elapsed_ms: 0,
+                    via: "none",
                     error: None,
                 };
             };
@@ -1139,6 +1213,7 @@ pub mod dbus_impl {
                 .or(last_mem)
                 .or_else(|| read_bt_last(&self.bt_cache_path));
             clear_bt_last(&self.bt_cache_path);
+            clear_bt_rfcomm_channels(&bt_rfcomm_channels_path(&self.bt_cache_path));
             if let Ok(mut p) = self.explicit_pairing_until.lock() {
                 *p = None;
             }
@@ -1178,6 +1253,22 @@ pub mod dbus_impl {
         timeout: Duration,
     ) -> super::BtAclDisconnectResult {
         let start = Instant::now();
+        // Fast path: Linux kernel `MGMT_OP_DISCONNECT (0x0014)` tears down BR/EDR ACL directly
+        // in ~50–155 ms (bypassing BlueZ's 2 s `DISCONNECT_TIMER` and working even before
+        // `dbus-daemon` / `bluetoothd` start). Falls back cleanly to BlueZ D-Bus if unavailable.
+        #[cfg(target_os = "linux")]
+        if let Ok(mgmt_res) = crate::bt_mgmt::linux::mgmt_disconnect_acl(hci, peer_mac, timeout)
+            && mgmt_res.confirmed
+        {
+            return super::BtAclDisconnectResult {
+                peer_mac: Some(peer_mac.to_string()),
+                confirmed: true,
+                elapsed_ms: mgmt_res.elapsed_ms,
+                via: "mgmt",
+                error: None,
+            };
+        }
+
         let dev_path = mac_to_device_path(hci, peer_mac);
         let conn = match Connection::new_system() {
             Ok(c) => c,
@@ -1186,11 +1277,13 @@ pub mod dbus_impl {
                     peer_mac: Some(peer_mac.to_string()),
                     confirmed: false,
                     elapsed_ms: start.elapsed().as_millis() as u64,
+                    via: "dbus",
                     error: Some(format!("dbus connect failed: {e}")),
                 };
             }
         };
-        let dbus_timeout = super::disconnect_dbus_timeout(timeout);
+        let rem_for_dbus = timeout.saturating_sub(start.elapsed());
+        let dbus_timeout = super::disconnect_dbus_timeout(rem_for_dbus);
         let dev_proxy = conn.with_proxy("org.bluez", &dev_path, dbus_timeout);
         if let Err(e) = dev_proxy.method_call::<(), _, _, _>("org.bluez.Device1", "Disconnect", ())
         {
@@ -1200,6 +1293,7 @@ pub mod dbus_impl {
                     peer_mac: Some(peer_mac.to_string()),
                     confirmed: true,
                     elapsed_ms: start.elapsed().as_millis() as u64,
+                    via: "dbus",
                     error: None,
                 };
             }
@@ -1207,6 +1301,7 @@ pub mod dbus_impl {
                 peer_mac: Some(peer_mac.to_string()),
                 confirmed: false,
                 elapsed_ms: start.elapsed().as_millis() as u64,
+                via: "dbus",
                 error: Some(msg),
             };
         }
@@ -1222,6 +1317,7 @@ pub mod dbus_impl {
             peer_mac: Some(peer_mac.to_string()),
             confirmed,
             elapsed_ms: start.elapsed().as_millis() as u64,
+            via: "dbus",
             error: None,
         }
     }
@@ -1259,23 +1355,42 @@ pub mod dbus_impl {
         conn: &Connection,
         adapter_path: &str,
         cfg: &BluezConfig,
+        wifi_active: bool,
         on_status: &dyn Fn(BtStatusEvent),
     ) -> Option<(String, bool, bool)> {
         let proxy = conn.with_proxy("org.bluez", adapter_path, Duration::from_secs(2));
-        let addr = proxy.get::<String>("org.bluez.Adapter1", "Address").ok()?;
+        // Single D-Bus `Properties.GetAll("org.bluez.Adapter1")` round-trip instead of 4 sequential calls!
+        let props = proxy.get_all("org.bluez.Adapter1").ok()?;
+        let addr = prop_cast::<String>(&props, "Address")?.clone();
         parse_mac(&addr)?;
-        set_adapter_bool(&proxy, "Powered", true, on_status);
-        if cfg.manage_discoverable {
-            set_adapter_string(&proxy, "Alias", &cfg.alias, on_status);
-            set_adapter_bool(&proxy, "Pairable", true, on_status);
-            set_adapter_bool(&proxy, "Discoverable", true, on_status);
+        let already_powered = prop_cast::<bool>(&props, "Powered")
+            .copied()
+            .unwrap_or(false);
+        let cur_alias = prop_cast::<String>(&props, "Alias").map(String::as_str);
+        let mut d = prop_cast::<bool>(&props, "Discoverable")
+            .copied()
+            .unwrap_or(false);
+        let mut p = prop_cast::<bool>(&props, "Pairable")
+            .copied()
+            .unwrap_or(false);
+
+        if !already_powered {
+            set_adapter_bool(&proxy, "Powered", true, on_status);
         }
-        let d = proxy
-            .get::<bool>("org.bluez.Adapter1", "Discoverable")
-            .unwrap_or(false);
-        let p = proxy
-            .get::<bool>("org.bluez.Adapter1", "Pairable")
-            .unwrap_or(false);
+        if cfg.manage_discoverable {
+            if cur_alias != Some(cfg.alias.as_str()) {
+                set_adapter_string(&proxy, "Alias", &cfg.alias, on_status);
+            }
+            let want_open = !wifi_active;
+            if p != want_open {
+                set_adapter_bool(&proxy, "Pairable", want_open, on_status);
+                p = want_open;
+            }
+            if d != want_open {
+                set_adapter_bool(&proxy, "Discoverable", want_open, on_status);
+                d = want_open;
+            }
+        }
         Some((addr.to_ascii_uppercase(), d, p))
     }
 
@@ -1400,7 +1515,277 @@ pub mod dbus_impl {
         all_ok
     }
 
-    /// Starts the BlueZ D-Bus thread (profile + EIR + SSP agent + bounded reconnect pager).
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_rfcomm_worker(
+        fd: RawFd,
+        peer_mac: String,
+        cfg: &BluezConfig,
+        adapter_mac_state: &Arc<Mutex<(String, [u8; 6])>>,
+        last_connected_mac: &Arc<Mutex<Option<String>>>,
+        mfi: &Arc<dyn MfiProvider>,
+        stop: &Arc<AtomicBool>,
+        active_rfcomm: &Arc<AtomicBool>,
+        pager: &Arc<Mutex<super::BtPagerState>>,
+        on_status: &Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
+    ) {
+        // Caller must have already claimed `active_rfcomm` via `compare_exchange(false, true)`.
+        let active_guard = AtomicFlagResetGuard(Arc::clone(active_rfcomm));
+
+        if parse_mac(&peer_mac).is_some() && peer_mac != "00:00:00:00:00:00" {
+            if let Err(e) = write_bt_last(&cfg.bt_cache_path, &peer_mac)
+                && !is_read_only_fs_err(&e)
+            {
+                on_status(BtStatusEvent::Error(format!(
+                    "write bt_last cache failed: {e}"
+                )));
+            }
+            if let Ok(mut g) = last_connected_mac.lock() {
+                *g = Some(peer_mac.clone());
+            }
+        }
+        on_status(BtStatusEvent::AclConnected {
+            peer_mac: peer_mac.clone(),
+        });
+
+        let serial = format!(
+            "CP{:02X}{:02X}{:02X}{:02X}",
+            cfg.wifi_bssid[2], cfg.wifi_bssid[3], cfg.wifi_bssid[4], cfg.wifi_bssid[5]
+        );
+        let adapter_mac_bytes = adapter_mac_state.lock().map(|g| g.1).unwrap_or([0u8; 6]);
+        let sess_cfg = Iap2SessionConfig {
+            mode: Iap2TransportMode::BluetoothBootstrap,
+            name: cfg.alias.clone(),
+            model: "cprxd-1".into(),
+            manufacturer: "cprxd".into(),
+            serial,
+            firmware_version: cfg.firmware_version.clone(),
+            hardware_version: "1.0".into(),
+            bt_mac: adapter_mac_bytes,
+            wifi_bssid: cfg.wifi_bssid,
+            wifi_ssid: cfg.wifi_ssid.clone(),
+            wifi_passphrase: cfg.wifi_passphrase.clone(),
+            wifi_channel: cfg.wifi_channel,
+            enable_location: false,
+            enable_route_guidance: false,
+            enable_call_state: false,
+        };
+
+        let mfi_t = Arc::clone(mfi);
+        let stop_t = Arc::clone(stop);
+        let on_status_t = Arc::clone(on_status);
+        let pager_t = Arc::clone(pager);
+        if let Err(e) = thread::Builder::new()
+            .name("cprx-iap2-bt".into())
+            .spawn(move || {
+                let _active_guard = active_guard;
+                let mut wifi_creds_sent = false;
+                let res = run_rfcomm_session(fd, sess_cfg, mfi_t, stop_t, |ev| {
+                    if matches!(ev, Iap2Event::WifiCredentialsSent) {
+                        wifi_creds_sent = true;
+                    }
+                    on_status_t(BtStatusEvent::Iap2Event {
+                        peer_mac: peer_mac.clone(),
+                        event: ev,
+                    });
+                });
+                if let Err(e) = res {
+                    on_status_t(BtStatusEvent::Error(format!("BT iAP2 session error: {e}")));
+                    // Back off 5 s after auth/identification errors so we don't thrash BT
+                    if let Ok(mut pg) = pager_t.lock() {
+                        pg.defer_at_least(Instant::now(), Duration::from_secs(5));
+                    }
+                }
+                drop(_active_guard);
+                // `run_rfcomm_session` has already closed `fd` via FdGuard.
+                on_status_t(BtStatusEvent::RfcommClosed {
+                    peer_mac,
+                    wifi_creds_sent,
+                });
+            })
+        {
+            unsafe {
+                libc::close(fd);
+            }
+            // `_active_guard` dropped automatically here on spawn failure
+            on_status(BtStatusEvent::Error(format!(
+                "spawn cprx-iap2-bt thread failed: {e}"
+            )));
+        }
+    }
+
+    /// Zero-D-Bus cold-boot fast connector: runs immediately at `DAEMON_START + ~5 ms` before
+    /// `dbus-daemon` / `bluetoothd` even start, bringing up `hci0` via Linux MGMT (`SET_BREDR`,
+    /// `SET_SSP`, `LOAD_LINK_KEYS`, `SET_POWERED`) if cold and dialing `(bt_last, cached_rc_channel)`
+    /// directly over `AF_BLUETOOTH` `BTPROTO_RFCOMM` (`BT_SECURITY_MEDIUM`).
+    #[cfg(target_os = "linux")]
+    #[allow(clippy::too_many_arguments)]
+    fn run_direct_rfcomm_boot_fast_path(
+        cfg: BluezConfig,
+        mfi: Arc<dyn MfiProvider>,
+        stop: Arc<AtomicBool>,
+        wifi_carplay_active: Arc<AtomicBool>,
+        explicit_pairing_until: Arc<Mutex<Option<Instant>>>,
+        pause_paging_until: Arc<Mutex<Option<Instant>>>,
+        last_connected_mac: Arc<Mutex<Option<String>>>,
+        disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
+        adapter_mac_state: Arc<Mutex<(String, [u8; 6])>>,
+        active_rfcomm: Arc<AtomicBool>,
+        page_in_flight: Arc<AtomicBool>,
+        pager: Arc<Mutex<super::BtPagerState>>,
+        on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
+    ) {
+        let Some(peer_mac) = read_bt_last(&cfg.bt_cache_path) else {
+            return;
+        };
+        let Some(peer_bytes) = parse_mac(&peer_mac) else {
+            return;
+        };
+        let channels_path = bt_rfcomm_channels_path(&cfg.bt_cache_path);
+        let Some(channel) = read_bt_rfcomm_channel(&channels_path, &peer_mac) else {
+            return;
+        };
+
+        let is_suppressed = || {
+            let now = Instant::now();
+            stop.load(Ordering::Relaxed)
+                || wifi_carplay_active.load(Ordering::Relaxed)
+                || active_rfcomm.load(Ordering::Relaxed)
+                || explicit_pairing_until
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|u| now < u)
+                || pause_paging_until
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|u| now < u)
+                || disconnect_hold
+                    .lock()
+                    .map(|h| h.is_paging_suppressed(now))
+                    .unwrap_or(false)
+        };
+        if is_suppressed() {
+            return;
+        }
+        if page_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        let _page_guard = AtomicFlagResetGuard(Arc::clone(&page_in_flight));
+
+        let local_adapter_mac = match crate::bt_mgmt::linux::ensure_hci_ready_for_direct_rfcomm(
+            &cfg.hci,
+            &cfg.bt_lib_dir,
+            &stop,
+            Duration::from_millis(1_500),
+        ) {
+            Ok(info) => {
+                let adapter_str = format_mac(&info.adapter_mac);
+                if let Ok(mut g) = adapter_mac_state.lock() {
+                    *g = (adapter_str.clone(), info.adapter_mac);
+                }
+                on_status(BtStatusEvent::HciReady {
+                    adapter_mac: adapter_str,
+                });
+                Some(info.adapter_mac)
+            }
+            Err(reason) => {
+                on_status(BtStatusEvent::DirectRfcomm {
+                    peer_mac,
+                    channel,
+                    outcome: format!("mgmt_fallback({reason})"),
+                });
+                return;
+            }
+        };
+
+        if is_suppressed() {
+            return;
+        }
+
+        on_status(BtStatusEvent::PageSent {
+            peer_mac: peer_mac.clone(),
+        });
+
+        match crate::bt_mgmt::linux::connect_direct_rfcomm(
+            local_adapter_mac,
+            peer_bytes,
+            channel,
+            Duration::from_millis(2_500),
+            is_suppressed,
+        ) {
+            DirectRfcommOutcome::Connected(fd) => {
+                if is_suppressed()
+                    || active_rfcomm
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                {
+                    unsafe {
+                        libc::close(fd);
+                    }
+                    return;
+                }
+                on_status(BtStatusEvent::DirectRfcomm {
+                    peer_mac: peer_mac.clone(),
+                    channel,
+                    outcome: "connected".into(),
+                });
+                spawn_rfcomm_worker(
+                    fd,
+                    peer_mac,
+                    &cfg,
+                    &adapter_mac_state,
+                    &last_connected_mac,
+                    &mfi,
+                    &stop,
+                    &active_rfcomm,
+                    &pager,
+                    &on_status,
+                );
+            }
+            DirectRfcommOutcome::ChannelRefused => {
+                if let Err(e) = remove_bt_rfcomm_channel(&channels_path, &peer_mac)
+                    && !is_read_only_fs_err(&e)
+                {
+                    on_status(BtStatusEvent::Error(format!(
+                        "remove stale bt-rfcomm-channels entry failed: {e}"
+                    )));
+                }
+                on_status(BtStatusEvent::DirectRfcomm {
+                    peer_mac,
+                    channel,
+                    outcome: "channel_refused_fallback".into(),
+                });
+            }
+            DirectRfcommOutcome::TimedOut => {
+                on_status(BtStatusEvent::DirectRfcomm {
+                    peer_mac,
+                    channel,
+                    outcome: "timeout_fallback".into(),
+                });
+            }
+            DirectRfcommOutcome::Aborted => {
+                on_status(BtStatusEvent::DirectRfcomm {
+                    peer_mac,
+                    channel,
+                    outcome: "aborted".into(),
+                });
+            }
+            DirectRfcommOutcome::Unavailable(msg) => {
+                on_status(BtStatusEvent::DirectRfcomm {
+                    peer_mac,
+                    channel,
+                    outcome: format!("unavailable_fallback({msg})"),
+                });
+            }
+        }
+    }
+
+    /// Starts the Direct-RFCOMM cold-boot fast path AND the BlueZ D-Bus manager thread
+    /// (profile + EIR + SSP agent + bounded reconnect pager, tolerant of deferred D-Bus startup).
     pub fn spawn_bluez_manager<F>(
         cfg: BluezConfig,
         mfi: Arc<dyn MfiProvider>,
@@ -1411,6 +1796,7 @@ pub mod dbus_impl {
         F: Fn(BtStatusEvent) + Send + Sync + 'static,
     {
         let wifi_carplay_active = Arc::new(AtomicBool::new(false));
+        let bluez_online = Arc::new(AtomicBool::new(false));
         let explicit_pairing_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let pause_paging_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
         let last_connected_mac: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
@@ -1418,11 +1804,22 @@ pub mod dbus_impl {
         let disconnect_req: DisconnectReqSlot = Arc::new(Mutex::new(None));
         let disable_bt_for_session = Arc::new(AtomicBool::new(false));
         let pager = Arc::new(Mutex::new(super::BtPagerState::new(Instant::now())));
+        let active_rfcomm = Arc::new(AtomicBool::new(false));
+        let page_in_flight = Arc::new(AtomicBool::new(false));
+        let initial_adapter_mac = cfg
+            .explicit_bt_mac
+            .as_deref()
+            .and_then(parse_mac)
+            .map(|b| (format_mac(&b), b))
+            .unwrap_or_else(|| (String::new(), [0u8; 6]));
+        let adapter_mac_state = Arc::new(Mutex::new(initial_adapter_mac));
+        let on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync> = Arc::new(on_status);
 
         let control = BluezControl {
             hci: cfg.hci.clone(),
             bt_cache_path: cfg.bt_cache_path.clone(),
             wifi_carplay_active: Arc::clone(&wifi_carplay_active),
+            bluez_online: Arc::clone(&bluez_online),
             explicit_pairing_until: Arc::clone(&explicit_pairing_until),
             pause_paging_until: Arc::clone(&pause_paging_until),
             last_connected_mac: Arc::clone(&last_connected_mac),
@@ -1430,9 +1827,41 @@ pub mod dbus_impl {
             disconnect_req: Arc::clone(&disconnect_req),
             disable_bt_for_session: Arc::clone(&disable_bt_for_session),
             pager: Arc::clone(&pager),
+            on_status: Arc::clone(&on_status),
         };
 
-        let on_status = Arc::new(on_status);
+        // Kick off zero-D-Bus Direct-RFCOMM fast connect FIRST (fires within ~5–15 ms of DAEMON_START
+        // when `bt-last.txt` + `bt-rfcomm-channels.txt` + BlueZ `[LinkKey]` are present!).
+        #[cfg(target_os = "linux")]
+        {
+            let cfg_d = cfg.clone();
+            let mfi_d = Arc::clone(&mfi);
+            let stop_d = Arc::clone(&stop);
+            let wifi_d = Arc::clone(&wifi_carplay_active);
+            let exp_d = Arc::clone(&explicit_pairing_until);
+            let pause_d = Arc::clone(&pause_paging_until);
+            let last_d = Arc::clone(&last_connected_mac);
+            let hold_d = Arc::clone(&disconnect_hold);
+            let ad_d = Arc::clone(&adapter_mac_state);
+            let rf_d = Arc::clone(&active_rfcomm);
+            let pif_d = Arc::clone(&page_in_flight);
+            let pg_d = Arc::clone(&pager);
+            let cb_d = Arc::clone(&on_status);
+            if let Err(e) = thread::Builder::new()
+                .name("cprx-bt-direct".into())
+                .spawn(move || {
+                    run_direct_rfcomm_boot_fast_path(
+                        cfg_d, mfi_d, stop_d, wifi_d, exp_d, pause_d, last_d, hold_d, ad_d, rf_d,
+                        pif_d, pg_d, cb_d,
+                    );
+                })
+            {
+                on_status(BtStatusEvent::Error(format!(
+                    "spawn cprx-bt-direct thread failed: {e}"
+                )));
+            }
+        }
+
         thread::Builder::new()
             .name("cprx-bluez".into())
             .spawn(move || {
@@ -1441,12 +1870,16 @@ pub mod dbus_impl {
                     mfi,
                     stop,
                     wifi_carplay_active,
+                    bluez_online,
                     explicit_pairing_until,
                     pause_paging_until,
                     last_connected_mac,
                     disconnect_hold,
                     disconnect_req,
                     disable_bt_for_session,
+                    adapter_mac_state,
+                    active_rfcomm,
+                    page_in_flight,
                     pager,
                     on_status,
                 );
@@ -1488,28 +1921,34 @@ pub mod dbus_impl {
         mfi: Arc<dyn MfiProvider>,
         stop: Arc<AtomicBool>,
         wifi_carplay_active: Arc<AtomicBool>,
+        bluez_online_flag: Arc<AtomicBool>,
         explicit_pairing_until: Arc<Mutex<Option<Instant>>>,
         pause_paging_until: Arc<Mutex<Option<Instant>>>,
         last_connected_mac: Arc<Mutex<Option<String>>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
         disconnect_req: DisconnectReqSlot,
         disable_bt_for_session: Arc<AtomicBool>,
+        adapter_mac_state: Arc<Mutex<(String, [u8; 6])>>,
+        active_rfcomm: Arc<AtomicBool>,
+        page_in_flight: Arc<AtomicBool>,
         pager: Arc<Mutex<super::BtPagerState>>,
         on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
     ) {
-        // Wait for dbus-daemon during early boot (50 ms poll).
+        // Gracefully tolerate deferred `dbus-daemon` startup (e.g., host starts D-Bus + BlueZ
+        // calmly after splash/CarPlay bring-up): poll every 200 ms with zero spam or crash.
         let conn = loop {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
             match Connection::new_system() {
                 Ok(c) => break c,
-                Err(_) => thread::sleep(Duration::from_millis(50)),
+                Err(_) => thread::sleep(super::DBUS_CONNECT_RETRY_INTERVAL),
             }
         };
 
         // Wait for `org.bluez` owner (checked via NameHasOwner before calling org.bluez) AND hci0,
-        // emitting rate-limited `BT_WAITING_HCI` after 5 s if BlueZ or hci0 is absent.
+        // emitting rate-limited `BT_WAITING_HCI` after 5 s if BlueZ or hci0 is absent (unless
+        // CarPlay already connected via zero-D-Bus Direct-RFCOMM!).
         let adapter_path = format!("/org/bluez/{}", cfg.hci);
         let wait_start = Instant::now();
         let mut next_hci_warn_at = wait_start + super::HCI_WAIT_WARN_INITIAL;
@@ -1519,21 +1958,36 @@ pub mod dbus_impl {
             }
             let bluez_online = bluez_has_owner(&conn);
             if bluez_online
-                && let Some(found) =
-                    probe_and_configure_adapter(&conn, &adapter_path, &cfg, on_status.as_ref())
+                && let Some(found) = probe_and_configure_adapter(
+                    &conn,
+                    &adapter_path,
+                    &cfg,
+                    wifi_carplay_active.load(Ordering::Relaxed),
+                    on_status.as_ref(),
+                )
             {
                 break found;
             }
             let now = Instant::now();
             if now >= next_hci_warn_at {
-                on_status(BtStatusEvent::WaitingHci {
-                    hci: cfg.hci.clone(),
-                    elapsed_s: wait_start.elapsed().as_secs(),
-                    bluez_online,
-                });
+                let paused = pause_paging_until
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|u| now < u);
+                if !super::late_bluez_suppress_wait_or_page(
+                    wifi_carplay_active.load(Ordering::Relaxed),
+                    paused,
+                ) {
+                    on_status(BtStatusEvent::WaitingHci {
+                        hci: cfg.hci.clone(),
+                        elapsed_s: wait_start.elapsed().as_secs(),
+                        bluez_online,
+                    });
+                }
                 next_hci_warn_at = now + super::HCI_WAIT_WARN_INTERVAL;
             }
-            thread::sleep(Duration::from_millis(50));
+            thread::sleep(super::DBUS_CONNECT_RETRY_INTERVAL);
         };
 
         let pairing_tracker = Arc::new(Mutex::new(super::AdapterPairingTracker::new(
@@ -1545,12 +1999,13 @@ pub mod dbus_impl {
             on_status(BtStatusEvent::AdapterPairingWindow { active: true });
         }
 
-        let adapter_mac_state = Arc::new(Mutex::new((
-            initial_mac.clone(),
-            parse_mac(&initial_mac).unwrap_or([0u8; 6]),
-        )));
-        let active_rfcomm = Arc::new(AtomicBool::new(false));
-        let bluez_online_flag = Arc::new(AtomicBool::new(true));
+        if let Ok(mut g) = adapter_mac_state.lock() {
+            *g = (
+                initial_mac.clone(),
+                parse_mac(&initial_mac).unwrap_or([0u8; 6]),
+            );
+        }
+        bluez_online_flag.store(true, Ordering::SeqCst);
         let rereg_seq = Arc::new(AtomicU32::new(0));
 
         // Subscribe to `org.freedesktop.DBus.NameOwnerChanged` strictly BEFORE querying
@@ -1824,108 +2279,61 @@ pub mod dbus_impl {
                             let _ = conn.send(msg.method_return());
 
                             if let Some(ofd) = owned_fd {
+                                let is_client_profile =
+                                    msg.path().is_some_and(|p| &*p == IAP2_CLIENT_PROFILE_PATH);
                                 let dup_fd = unsafe {
                                     libc::fcntl(ofd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0)
                                 };
                                 if dup_fd >= 0 {
-                                    if parse_mac(&peer_mac).is_some()
+                                    // Learn iPhone's outbound `IAP2_PHONE_UUID` RFCOMM channel ONLY
+                                    // on the outbound client profile (never pollute cache with our
+                                    // own inbound server channel 19!).
+                                    #[cfg(target_os = "linux")]
+                                    if is_client_profile
+                                        && parse_mac(&peer_mac).is_some()
                                         && peer_mac != "00:00:00:00:00:00"
+                                        && let Some(ch) =
+                                            crate::bt_mgmt::linux::get_rfcomm_peer_channel(dup_fd)
                                     {
-                                        if let Err(e) = write_bt_last(&bt_cache_c, &peer_mac) {
+                                        let ch_path = bt_rfcomm_channels_path(&bt_cache_c);
+                                        if let Err(e) =
+                                            write_bt_rfcomm_channel(&ch_path, &peer_mac, ch)
+                                            && !is_read_only_fs_err(&e)
+                                        {
                                             on_status_c(BtStatusEvent::Error(format!(
-                                                "write bt_last cache failed: {e}"
+                                                "write bt-rfcomm-channels cache failed: {e}"
                                             )));
                                         }
-                                        if let Ok(mut g) = last_mac_c.lock() {
-                                            *g = Some(peer_mac.clone());
-                                        }
                                     }
-                                    on_status_c(BtStatusEvent::AclConnected {
-                                        peer_mac: peer_mac.clone(),
-                                    });
+                                    #[cfg(not(target_os = "linux"))]
+                                    let _ = is_client_profile;
 
-                                    let serial = format!(
-                                        "CP{:02X}{:02X}{:02X}{:02X}",
-                                        cfg_c.wifi_bssid[2],
-                                        cfg_c.wifi_bssid[3],
-                                        cfg_c.wifi_bssid[4],
-                                        cfg_c.wifi_bssid[5]
-                                    );
-                                    let adapter_mac_bytes =
-                                        adapter_mac_c.lock().map(|g| g.1).unwrap_or([0u8; 6]);
-                                    let sess_cfg = Iap2SessionConfig {
-                                        mode: Iap2TransportMode::BluetoothBootstrap,
-                                        name: cfg_c.alias.clone(),
-                                        model: "cprxd-1".into(),
-                                        manufacturer: "cprxd".into(),
-                                        serial,
-                                        firmware_version: cfg_c.firmware_version.clone(),
-                                        hardware_version: "1.0".into(),
-                                        bt_mac: adapter_mac_bytes,
-                                        wifi_bssid: cfg_c.wifi_bssid,
-                                        wifi_ssid: cfg_c.wifi_ssid.clone(),
-                                        wifi_passphrase: cfg_c.wifi_passphrase.clone(),
-                                        wifi_channel: cfg_c.wifi_channel,
-                                        enable_location: false,
-                                        enable_route_guidance: false,
-                                        enable_call_state: false,
-                                    };
-
-                                    let mfi_t = Arc::clone(&mfi_c);
-                                    let stop_t = Arc::clone(&stop_c);
-                                    let on_status_t = Arc::clone(&on_status_c);
-                                    let active_flag = Arc::clone(&active_rfcomm_c);
-                                    let pager_t = Arc::clone(&pager_c);
-                                    active_flag.store(true, Ordering::SeqCst);
-
-                                    if let Err(e) = thread::Builder::new()
-                                        .name("cprx-iap2-bt".into())
-                                        .spawn(move || {
-                                            let mut wifi_creds_sent = false;
-                                            let res = run_rfcomm_session(
-                                                dup_fd,
-                                                sess_cfg,
-                                                mfi_t,
-                                                stop_t,
-                                                |ev| {
-                                                    if matches!(ev, Iap2Event::WifiCredentialsSent)
-                                                    {
-                                                        wifi_creds_sent = true;
-                                                    }
-                                                    on_status_t(BtStatusEvent::Iap2Event {
-                                                        peer_mac: peer_mac.clone(),
-                                                        event: ev,
-                                                    });
-                                                },
-                                            );
-                                            if let Err(e) = res {
-                                                on_status_t(BtStatusEvent::Error(format!(
-                                                    "BT iAP2 session error: {e}"
-                                                )));
-                                                // Back off 5 s after auth/identification errors so we don't thrash BT
-                                                if let Ok(mut pg) = pager_t.lock() {
-                                                    pg.defer_at_least(
-                                                        Instant::now(),
-                                                        Duration::from_secs(5),
-                                                    );
-                                                }
-                                            }
-                                            active_flag.store(false, Ordering::SeqCst);
-                                            // `run_rfcomm_session` has already closed `dup_fd` via FdGuard.
-                                            on_status_t(BtStatusEvent::RfcommClosed {
-                                                peer_mac,
-                                                wifi_creds_sent,
-                                            });
-                                        })
+                                    if active_rfcomm_c
+                                        .compare_exchange(
+                                            false,
+                                            true,
+                                            Ordering::SeqCst,
+                                            Ordering::SeqCst,
+                                        )
+                                        .is_err()
                                     {
                                         unsafe {
                                             libc::close(dup_fd);
                                         }
-                                        active_rfcomm_c.store(false, Ordering::SeqCst);
-                                        on_status_c(BtStatusEvent::Error(format!(
-                                            "spawn cprx-iap2-bt thread failed: {e}"
-                                        )));
+                                        return true;
                                     }
+                                    spawn_rfcomm_worker(
+                                        dup_fd,
+                                        peer_mac,
+                                        &cfg_c,
+                                        &adapter_mac_c,
+                                        &last_mac_c,
+                                        &mfi_c,
+                                        &stop_c,
+                                        &active_rfcomm_c,
+                                        &pager_c,
+                                        &on_status_c,
+                                    );
                                 }
                             }
                         } else {
@@ -1949,18 +2357,26 @@ pub mod dbus_impl {
             rereg_seq.fetch_add(1, Ordering::SeqCst);
         }
 
-        // Main D-Bus dispatch + bounded, non-glaring separate-connection active BT pager loop
-        let page_in_flight = Arc::new(AtomicBool::new(false));
-        let mut prev_wifi_active = false;
+        // Main D-Bus dispatch + bounded, non-glaring active BT pager loop.
+        // Initialize `prev_wifi_active` from live state so late-starting BlueZ (after direct-RFCOMM
+        // already launched CarPlay!) never fires a spurious transition or disrupts active CarPlay!
+        let mut prev_wifi_active = wifi_carplay_active.load(Ordering::Relaxed);
         let mut prev_explicit_pairing = false;
         let mut next_rereg_try = Instant::now();
         let mut rereg_wait_start: Option<Instant> = None;
         let mut next_rereg_warn_at: Option<Instant> = None;
+        let mut first_loop_iter = true;
 
         while !stop.load(Ordering::Relaxed) {
-            // Keep main D-Bus loop snappy (20 ms) so Profile1.NewConnection & PropertiesChanged
-            // fire with minimal latency and zero busy-spin!
-            let _ = conn.process(Duration::from_millis(20));
+            // Skip the initial 20 ms block on iteration #0 so cold-boot paging fires immediately
+            // if direct-RFCOMM did not already connect.
+            let process_timeout = if first_loop_iter {
+                first_loop_iter = false;
+                Duration::ZERO
+            } else {
+                Duration::from_millis(20)
+            };
+            let _ = conn.process(process_timeout);
 
             let now_loop = Instant::now();
 
@@ -1969,8 +2385,13 @@ pub mod dbus_impl {
             if target_rereg_seq != completed_rereg_seq && now_loop >= next_rereg_try {
                 let online_now = bluez_has_owner(&conn);
                 if online_now
-                    && let Some((new_mac, new_disc, new_pair)) =
-                        probe_and_configure_adapter(&conn, &adapter_path, &cfg, on_status.as_ref())
+                    && let Some((new_mac, new_disc, new_pair)) = probe_and_configure_adapter(
+                        &conn,
+                        &adapter_path,
+                        &cfg,
+                        wifi_carplay_active.load(Ordering::Relaxed),
+                        on_status.as_ref(),
+                    )
                 {
                     if let Ok(mut g) = adapter_mac_state.lock() {
                         *g = (new_mac.clone(), parse_mac(&new_mac).unwrap_or([0u8; 6]));
@@ -2074,9 +2495,7 @@ pub mod dbus_impl {
                         *g = None;
                     }
                 }
-                if let Some(mac) = target_mac
-                    && bluez_online_flag.load(Ordering::Relaxed)
-                {
+                if let Some(mac) = target_mac {
                     let hci = cfg.hci.clone();
                     let on_status_disc = Arc::clone(&on_status);
                     if let Err(e) =
@@ -2092,6 +2511,7 @@ pub mod dbus_impl {
                                     peer_mac: mac,
                                     confirmed: res.confirmed,
                                     elapsed_ms: res.elapsed_ms,
+                                    via: res.via,
                                     error: res.error,
                                 });
                             })
@@ -2145,7 +2565,7 @@ pub mod dbus_impl {
                     .unwrap_or_default();
                 let last_conn_opt = last_connected_mac.lock().ok().and_then(|g| g.clone());
                 let bt_last_opt = read_bt_last(&cfg.bt_cache_path);
-                let bonded = list_bonded_peers(Path::new("/var/lib/bluetooth"), &adapter_mac);
+                let bonded = list_bonded_peers(&cfg.bt_lib_dir, &adapter_mac);
                 let raw_candidates = super::collect_paging_candidates(
                     &adapter_mac,
                     last_conn_opt.as_deref(),
@@ -2171,52 +2591,164 @@ pub mod dbus_impl {
                 });
 
                 if let Some((peer_mac, launched_gen)) = target_and_gen {
+                    if page_in_flight
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .is_err()
+                    {
+                        continue;
+                    }
                     let dev_path = mac_to_device_path(&cfg.hci, &peer_mac);
-                    page_in_flight.store(true, Ordering::SeqCst);
                     on_status(BtStatusEvent::PageSent {
                         peer_mac: peer_mac.clone(),
                     });
 
-                    let pif = Arc::clone(&page_in_flight);
+                    let page_guard = AtomicFlagResetGuard(Arc::clone(&page_in_flight));
                     let pager_w = Arc::clone(&pager);
                     let on_status_w = Arc::clone(&on_status);
+                    let cfg_w = cfg.clone();
+                    let mfi_w = Arc::clone(&mfi);
+                    let stop_w = Arc::clone(&stop);
+                    let wifi_w = Arc::clone(&wifi_carplay_active);
+                    let active_rf_w = Arc::clone(&active_rfcomm);
+                    let adapter_mac_w = Arc::clone(&adapter_mac_state);
+                    let last_mac_w = Arc::clone(&last_connected_mac);
+                    let hold_w = Arc::clone(&disconnect_hold);
                     if let Err(e) =
                         thread::Builder::new()
                             .name("cprx-bt-page".into())
                             .spawn(move || {
-                                let outcome = match Connection::new_system() {
-                                    Ok(c) => {
-                                        let dev_proxy = c.with_proxy(
-                                            "org.bluez",
-                                            &dev_path,
-                                            Duration::from_millis(2500),
-                                        );
-                                        let res: Result<(), dbus::Error> = dev_proxy.method_call(
-                                            "org.bluez.Device1",
-                                            "ConnectProfile",
-                                            (IAP2_PHONE_UUID,),
-                                        );
-                                        match res {
-                                            Ok(()) => super::PageAttemptOutcome::Ok,
-                                            Err(err) => {
-                                                super::classify_page_error(&err.to_string())
+                                let _page_guard = page_guard;
+                                let mut outcome: Option<super::PageAttemptOutcome> = None;
+
+                                // Prefer direct `AF_BLUETOOTH` `BTPROTO_RFCOMM` when a cached channel
+                                // exists (skips BlueZ `psm=1` SDP even on walk-ups / `ConnectSession`!),
+                                // falling straight through to `Device1.ConnectProfile` on channel rotation.
+                                #[cfg(target_os = "linux")]
+                                {
+                                    let channels_path = bt_rfcomm_channels_path(&cfg_w.bt_cache_path);
+                                    if let Some(ch) = read_bt_rfcomm_channel(&channels_path, &peer_mac)
+                                        && let Some(peer_bytes) = parse_mac(&peer_mac)
+                                    {
+                                        let abort_fn = || {
+                                            stop_w.load(Ordering::Relaxed)
+                                                || wifi_w.load(Ordering::Relaxed)
+                                                || active_rf_w.load(Ordering::Relaxed)
+                                                || hold_w
+                                                    .lock()
+                                                    .map(|h| h.is_paging_suppressed(Instant::now()))
+                                                    .unwrap_or(false)
+                                        };
+                                        let local_mac = adapter_mac_w
+                                            .lock()
+                                            .ok()
+                                            .map(|g| g.1)
+                                            .filter(|m| *m != [0u8; 6]);
+                                        match crate::bt_mgmt::linux::connect_direct_rfcomm(
+                                            local_mac,
+                                            peer_bytes,
+                                            ch,
+                                            Duration::from_millis(2_000),
+                                            abort_fn,
+                                        ) {
+                                            DirectRfcommOutcome::Connected(fd) => {
+                                                if abort_fn()
+                                                    || active_rf_w
+                                                        .compare_exchange(
+                                                            false,
+                                                            true,
+                                                            Ordering::SeqCst,
+                                                            Ordering::SeqCst,
+                                                        )
+                                                        .is_err()
+                                                {
+                                                    unsafe {
+                                                        libc::close(fd);
+                                                    }
+                                                } else {
+                                                    on_status_w(BtStatusEvent::DirectRfcomm {
+                                                        peer_mac: peer_mac.clone(),
+                                                        channel: ch,
+                                                        outcome: "connected".into(),
+                                                    });
+                                                    spawn_rfcomm_worker(
+                                                        fd,
+                                                        peer_mac.clone(),
+                                                        &cfg_w,
+                                                        &adapter_mac_w,
+                                                        &last_mac_w,
+                                                        &mfi_w,
+                                                        &stop_w,
+                                                        &active_rf_w,
+                                                        &pager_w,
+                                                        &on_status_w,
+                                                    );
+                                                }
+                                                outcome = Some(super::PageAttemptOutcome::Ok);
+                                            }
+                                            DirectRfcommOutcome::ChannelRefused => {
+                                                if let Err(err) = remove_bt_rfcomm_channel(
+                                                    &channels_path,
+                                                    &peer_mac,
+                                                ) && !is_read_only_fs_err(&err)
+                                                {
+                                                    on_status_w(BtStatusEvent::Error(format!(
+                                                        "remove stale bt-rfcomm-channels entry failed: {err}"
+                                                    )));
+                                                }
+                                                on_status_w(BtStatusEvent::DirectRfcomm {
+                                                    peer_mac: peer_mac.clone(),
+                                                    channel: ch,
+                                                    outcome: "channel_refused_fallback".into(),
+                                                });
+                                            }
+                                            DirectRfcommOutcome::TimedOut => {
+                                                outcome = Some(super::PageAttemptOutcome::OtherError);
+                                            }
+                                            DirectRfcommOutcome::Aborted => {
+                                                outcome = Some(super::PageAttemptOutcome::Ok);
+                                            }
+                                            DirectRfcommOutcome::Unavailable(_) => {
+                                                // Fall through to BlueZ ConnectProfile
                                             }
                                         }
                                     }
-                                    Err(err) => {
-                                        on_status_w(BtStatusEvent::Error(format!(
-                                            "cprx-bt-page dbus connect failed: {err}"
-                                        )));
-                                        super::PageAttemptOutcome::OtherError
-                                    }
-                                };
-                                if let Ok(mut pg) = pager_w.lock() {
-                                    pg.record_outcome(launched_gen, Instant::now(), outcome);
                                 }
-                                pif.store(false, Ordering::SeqCst);
+
+                                let final_outcome = outcome.unwrap_or_else(|| {
+                                    match Connection::new_system() {
+                                        Ok(c) => {
+                                            let dev_proxy = c.with_proxy(
+                                                "org.bluez",
+                                                &dev_path,
+                                                Duration::from_millis(2500),
+                                            );
+                                            let res: Result<(), dbus::Error> = dev_proxy
+                                                .method_call(
+                                                    "org.bluez.Device1",
+                                                    "ConnectProfile",
+                                                    (IAP2_PHONE_UUID,),
+                                                );
+                                            match res {
+                                                Ok(()) => super::PageAttemptOutcome::Ok,
+                                                Err(err) => {
+                                                    super::classify_page_error(&err.to_string())
+                                                }
+                                            }
+                                        }
+                                        Err(err) => {
+                                            on_status_w(BtStatusEvent::Error(format!(
+                                                "cprx-bt-page dbus connect failed: {err}"
+                                            )));
+                                            super::PageAttemptOutcome::OtherError
+                                        }
+                                    }
+                                });
+                                if let Ok(mut pg) = pager_w.lock() {
+                                    pg.record_outcome(launched_gen, Instant::now(), final_outcome);
+                                }
                             })
                     {
-                        page_in_flight.store(false, Ordering::SeqCst);
+                        // `_page_guard` was moved into `spawn` failure path & dropped automatically!
                         if let Ok(mut pg) = pager.lock() {
                             pg.defer_at_least(Instant::now(), Duration::from_secs(2));
                         }
@@ -2696,5 +3228,16 @@ mod tests {
         assert!(!hold2.on_inbound_profile_connection(mac_a, t1, false));
         // Newly paired Phone B connecting releases displaced Phone A hold cleanly!
         assert!(hold2.on_device_connected(mac_b, t1, false));
+    }
+
+    #[test]
+    fn late_bluez_attach_policy_and_dbus_retry_interval_are_calm_and_non_disruptive() {
+        assert_eq!(DBUS_CONNECT_RETRY_INTERVAL, Duration::from_millis(200));
+        // Active Wi-Fi CarPlay or post-creds handoff pause MUST suppress spurious
+        // `BT_WAITING_HCI` warnings & unsolicited pages when D-Bus/BlueZ boot late.
+        assert!(late_bluez_suppress_wait_or_page(true, false));
+        assert!(late_bluez_suppress_wait_or_page(false, true));
+        assert!(late_bluez_suppress_wait_or_page(true, true));
+        assert!(!late_bluez_suppress_wait_or_page(false, false));
     }
 }

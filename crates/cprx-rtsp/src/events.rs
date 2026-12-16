@@ -302,7 +302,18 @@ pub fn spawn_reverse_event_channel(
                 match listener.accept() {
                     Ok((s, _)) => break s,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
+                        let rem_ms = accept_deadline
+                            .saturating_duration_since(Instant::now())
+                            .as_millis()
+                            .min(100) as libc::c_int;
+                        if rem_ms > 0 {
+                            let mut pfd = libc::pollfd {
+                                fd: listener.as_raw_fd(),
+                                events: libc::POLLIN,
+                                revents: 0,
+                            };
+                            let _ = unsafe { libc::poll(&mut pfd, 1, rem_ms) };
+                        }
                     }
                     Err(_) => {
                         sender_t.close();

@@ -942,6 +942,123 @@ impl MdnsControl {
     }
 }
 
+/// Parsed Linux `NETLINK_ROUTE` events relevant to `wlan0` fast mDNS bring-up.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct NetlinkRouteWake {
+    /// `RTM_NEWADDR` or `RTM_DELADDR` on `target_if_index` (e.g. `fe80::` or IPv4 just came up).
+    pub iface_addr_changed: bool,
+    /// `RTM_NEWNEIGH` with an active neighbor state (`REACHABLE`/`STALE`/`DELAY`/`PROBE`/`PERMANENT`)
+    /// on `target_if_index` (e.g. iPhone STA joined AP and started ARP/NDP).
+    pub neighbor_active: bool,
+}
+
+impl NetlinkRouteWake {
+    pub fn merge(&mut self, other: Self) {
+        self.iface_addr_changed |= other.iface_addr_changed;
+        self.neighbor_active |= other.neighbor_active;
+    }
+}
+
+const NLMSG_HDRLEN: usize = 16;
+const RTM_NEWADDR: u16 = 20;
+const RTM_DELADDR: u16 = 21;
+const RTM_NEWNEIGH: u16 = 28;
+// Active neighbor states: REACHABLE(0x02) | STALE(0x04) | DELAY(0x08) | PROBE(0x10) | PERMANENT(0x80)
+const NUD_ACTIVE_MASK: u16 = 0x02 | 0x04 | 0x08 | 0x10 | 0x80;
+
+/// Bounds-checked parser for raw Linux `NETLINK_ROUTE` datagrams (`RTM_NEWADDR`, `RTM_DELADDR`,
+/// `RTM_NEWNEIGH`) filtered strictly to `target_if_index`.
+pub fn parse_netlink_route_events(buf: &[u8], target_if_index: u32) -> NetlinkRouteWake {
+    let mut out = NetlinkRouteWake::default();
+    if target_if_index == 0 {
+        return out;
+    }
+    let mut off = 0usize;
+    while off + NLMSG_HDRLEN <= buf.len() {
+        let nlmsg_len =
+            u32::from_ne_bytes([buf[off], buf[off + 1], buf[off + 2], buf[off + 3]]) as usize;
+        if nlmsg_len < NLMSG_HDRLEN || off.saturating_add(nlmsg_len) > buf.len() {
+            break;
+        }
+        let nlmsg_type = u16::from_ne_bytes([buf[off + 4], buf[off + 5]]);
+        let payload = &buf[off + NLMSG_HDRLEN..off + nlmsg_len];
+        match nlmsg_type {
+            RTM_NEWADDR | RTM_DELADDR if payload.len() >= 8 => {
+                let ifa_index =
+                    u32::from_ne_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                if ifa_index == target_if_index {
+                    out.iface_addr_changed = true;
+                }
+            }
+            RTM_NEWNEIGH if payload.len() >= 12 => {
+                let ndm_ifindex =
+                    i32::from_ne_bytes([payload[4], payload[5], payload[6], payload[7]]);
+                let ndm_state = u16::from_ne_bytes([payload[8], payload[9]]);
+                if ndm_ifindex > 0
+                    && (ndm_ifindex as u32) == target_if_index
+                    && (ndm_state & NUD_ACTIVE_MASK) != 0
+                {
+                    out.neighbor_active = true;
+                }
+            }
+            _ => {}
+        }
+        let aligned = (nlmsg_len + 3) & !3;
+        if aligned == 0 {
+            break;
+        }
+        match off.checked_add(aligned) {
+            Some(next) if next <= buf.len() => off = next,
+            _ => break,
+        }
+    }
+    out
+}
+
+#[cfg(target_os = "linux")]
+struct OwnedNlFd(std::os::unix::io::RawFd);
+
+#[cfg(target_os = "linux")]
+impl Drop for OwnedNlFd {
+    fn drop(&mut self) {
+        if self.0 >= 0 {
+            unsafe {
+                libc::close(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_netlink_route_monitor() -> Option<OwnedNlFd> {
+    let fd = unsafe {
+        libc::socket(
+            libc::AF_NETLINK,
+            libc::SOCK_DGRAM | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK,
+            libc::NETLINK_ROUTE,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let guard = OwnedNlFd(fd);
+    let mut sa: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
+    sa.nl_family = libc::AF_NETLINK as libc::sa_family_t;
+    sa.nl_groups =
+        (libc::RTMGRP_NEIGH | libc::RTMGRP_IPV4_IFADDR | libc::RTMGRP_IPV6_IFADDR) as u32;
+    let rc = unsafe {
+        libc::bind(
+            fd,
+            &sa as *const libc::sockaddr_nl as *const libc::sockaddr,
+            std::mem::size_of::<libc::sockaddr_nl>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        return None;
+    }
+    Some(guard)
+}
+
 #[cfg(target_os = "linux")]
 pub fn spawn_mdns_responder<FAnn, FPeer, FIdle>(
     mut cfg: MdnsServiceConfig,
@@ -1034,7 +1151,11 @@ where
 
             let mut burst_origin = Instant::now();
             let mut burst_idx: usize = 0;
-            const BURST_SCHEDULE_MS: [u64; 4] = [150, 300, 500, 800];
+            const BURST_SCHEDULE_MS: [u64; 4] = [50, 120, 250, 500];
+
+            let nl_sock = open_netlink_route_monitor();
+            let mut nl_buf = [0u8; 4096];
+            let mut last_neigh_burst: Option<Instant> = None;
 
             let mut last_reannounce = Instant::now();
             let mut last_addr_refresh = Instant::now();
@@ -1085,8 +1206,56 @@ where
                         events: libc::POLLIN,
                         revents: 0,
                     },
+                    libc::pollfd {
+                        fd: nl_sock.as_ref().map(|s| s.0).unwrap_or(-1),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
                 ];
-                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 2, poll_ms) };
+                let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 3, poll_ms) };
+
+                // Drain NETLINK_ROUTE socket (zero extra threads): instant wakeup on wlan0
+                // IPv4/IPv6 address ready OR STA neighbor arrival (`RTM_NEWNEIGH`).
+                let mut nl_wake = NetlinkRouteWake::default();
+                if let Some(ref nl) = nl_sock
+                    && (pfds[2].revents & libc::POLLIN) != 0
+                {
+                    loop {
+                        let n = unsafe {
+                            libc::recv(
+                                nl.0,
+                                nl_buf.as_mut_ptr() as *mut libc::c_void,
+                                nl_buf.len(),
+                                libc::MSG_DONTWAIT,
+                            )
+                        };
+                        if n <= 0 {
+                            break;
+                        }
+                        nl_wake.merge(parse_netlink_route_events(
+                            &nl_buf[..n as usize],
+                            cur_if_index,
+                        ));
+                    }
+                }
+                if nl_wake.neighbor_active
+                    && is_idle()
+                    && last_neigh_burst.is_none_or(|t| t.elapsed() >= Duration::from_millis(300))
+                {
+                    let now_nl = Instant::now();
+                    last_neigh_burst = Some(now_nl);
+                    burst_origin = now_nl;
+                    burst_idx = 0;
+                    if let Ok(mut g) = boost_until.lock() {
+                        let min_until = now_nl + Duration::from_secs(4);
+                        if g.is_none_or(|u| u < min_until) {
+                            *g = Some(min_until);
+                        }
+                    }
+                    send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                    send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+                    last_ctrl_query = now_nl;
+                }
 
                 // Drain IPv6 socket
                 if let Some(ref s) = sock_v6 {
@@ -1141,13 +1310,14 @@ where
                     }
                 }
 
-                // Refresh wlan0 IPv4/IPv6 aggressively (50 ms) until both fe80:: and IPv4 are live, then 1 s!
+                // Refresh wlan0 IPv4/IPv6 immediately on Netlink IFADDR wakeup (fallback 50 ms
+                // until both fe80:: and IPv4 are live, then 1 s).
                 let refresh_iv = if cur_ipv4.is_none() || cur_ipv6.is_none() {
                     Duration::from_millis(50)
                 } else {
                     Duration::from_secs(1)
                 };
-                if last_addr_refresh.elapsed() >= refresh_iv {
+                if nl_wake.iface_addr_changed || last_addr_refresh.elapsed() >= refresh_iv {
                     last_addr_refresh = Instant::now();
                     let fresh = query_iface(&cfg.iface);
                     let if_changed = fresh.if_index > 0 && fresh.if_index != cur_if_index;
@@ -1184,7 +1354,7 @@ where
                 }
 
                 // Aggressive initial/post-WiFi-handoff announce + `_carplay-ctrl` burst
-                // (150 / 300 / 500 / 800 ms), then 300 ms while boosted, 1500 ms steady idle.
+                // (50 / 120 / 250 / 500 ms), then 300 ms while boosted, 1500 ms steady idle.
                 if is_idle() {
                     if burst_idx < BURST_SCHEDULE_MS.len()
                         && burst_origin.elapsed()
@@ -1513,6 +1683,70 @@ mod tests {
                 .get_host_addrs("phone.local")
                 .unwrap()
                 .contains(&IpAddr::V6(ip9))
+        );
+    }
+
+    fn build_nlmsg(nlmsg_type: u16, payload: &[u8]) -> Vec<u8> {
+        let total = NLMSG_HDRLEN + payload.len();
+        let aligned = (total + 3) & !3;
+        let mut out = vec![0u8; aligned];
+        out[0..4].copy_from_slice(&(total as u32).to_ne_bytes());
+        out[4..6].copy_from_slice(&nlmsg_type.to_ne_bytes());
+        out[NLMSG_HDRLEN..total].copy_from_slice(payload);
+        out
+    }
+
+    #[test]
+    fn netlink_route_parser_handles_ifaddr_active_neigh_and_malformed_frames() {
+        // 1) RTM_NEWADDR on target if_index=2 -> iface_addr_changed=true
+        let mut ifa = [0u8; 8];
+        ifa[4..8].copy_from_slice(&2u32.to_ne_bytes());
+        let w1 = parse_netlink_route_events(&build_nlmsg(RTM_NEWADDR, &ifa), 2);
+        assert!(w1.iface_addr_changed);
+        assert!(!w1.neighbor_active);
+
+        // Wrong interface (if_index=3) ignored
+        let mut ifa_other = [0u8; 8];
+        ifa_other[4..8].copy_from_slice(&3u32.to_ne_bytes());
+        let w_other = parse_netlink_route_events(&build_nlmsg(RTM_NEWADDR, &ifa_other), 2);
+        assert_eq!(w_other, NetlinkRouteWake::default());
+
+        // 2) RTM_NEWNEIGH NUD_REACHABLE(0x02) on if_index=2 -> neighbor_active=true
+        let mut ndm_ok = [0u8; 12];
+        ndm_ok[4..8].copy_from_slice(&2i32.to_ne_bytes());
+        ndm_ok[8..10].copy_from_slice(&0x02u16.to_ne_bytes());
+        let w2 = parse_netlink_route_events(&build_nlmsg(RTM_NEWNEIGH, &ndm_ok), 2);
+        assert!(!w2.iface_addr_changed);
+        assert!(w2.neighbor_active);
+
+        // NUD_FAILED(0x20) / NUD_INCOMPLETE(0x01) MUST NOT trigger spurious bursts
+        let mut ndm_fail = [0u8; 12];
+        ndm_fail[4..8].copy_from_slice(&2i32.to_ne_bytes());
+        ndm_fail[8..10].copy_from_slice(&0x21u16.to_ne_bytes());
+        assert_eq!(
+            parse_netlink_route_events(&build_nlmsg(RTM_NEWNEIGH, &ndm_fail), 2),
+            NetlinkRouteWake::default()
+        );
+
+        // 3) Multi-message buffer merges both flags cleanly
+        let mut multi = build_nlmsg(RTM_DELADDR, &ifa);
+        multi.extend_from_slice(&build_nlmsg(RTM_NEWNEIGH, &ndm_ok));
+        let wm = parse_netlink_route_events(&multi, 2);
+        assert!(wm.iface_addr_changed);
+        assert!(wm.neighbor_active);
+
+        // 4) Zero-length / truncated / target_if_index=0 never panic or loop
+        assert_eq!(
+            parse_netlink_route_events(&[0u8; 32], 2),
+            NetlinkRouteWake::default()
+        );
+        assert_eq!(
+            parse_netlink_route_events(&[0xFF; 16], 2),
+            NetlinkRouteWake::default()
+        );
+        assert_eq!(
+            parse_netlink_route_events(&multi, 0),
+            NetlinkRouteWake::default()
         );
     }
 }

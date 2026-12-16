@@ -6,8 +6,8 @@ use crate::events::{EventPriority, ReverseEventSender, spawn_reverse_event_chann
 use crate::info::{AccessoryInfoConfig, build_info_plist, encode_airplay_txt_record};
 use crate::rtsp_wire::{
     RtspConn, RtspRequest, RtspResponse, SessionLiveness, SessionLivenessSnapshot,
-    SessionStopSignal, StopReason, bind_dual_stack_tcp, normalize_ip, set_tcp_keepalive,
-    set_tcp_quickack,
+    SessionStopSignal, StopReason, bind_dual_stack_tcp, normalize_ip, set_socket_qos,
+    set_tcp_keepalive, set_tcp_quickack,
 };
 use crate::timesync::{spawn_keepalive_sink, spawn_timesync};
 use cprx_hap::auth_setup::handle_auth_setup;
@@ -213,9 +213,9 @@ impl WireModesState {
 /// Callbacks wired by `cprxd` to connect RTSP session events to Media, HID, BlueZ, and Continuity IPC.
 pub trait RtspCallbacks: Send + Sync + 'static {
     fn info_config(&self) -> AccessoryInfoConfig;
-    fn info_bplist_bytes(&self) -> Vec<u8> {
+    fn info_bplist_bytes(&self) -> Arc<[u8]> {
         let info = build_info_plist(&self.info_config());
-        bplist::encode(&info).unwrap_or_default()
+        bplist::encode(&info).unwrap_or_default().into()
     }
     fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig>;
     fn ev_ac_vo(&self) -> bool;
@@ -571,6 +571,9 @@ fn handle_rtsp_connection(
     let _ = stream.set_write_timeout(Some(RTSP_WRITE_TIMEOUT));
     set_tcp_keepalive(stream.as_raw_fd());
     set_tcp_quickack(stream.as_raw_fd());
+    if cb.ev_ac_vo() {
+        set_socket_qos(stream.as_raw_fd(), 0xC0); // WMM AC_VO (DSCP CS6) for fast RTSP startup
+    }
 
     let (peer_ip, peer_scope) = match peer_addr {
         SocketAddr::V4(v4) => (IpAddr::V4(*v4.ip()), 0u32),
@@ -854,16 +857,28 @@ fn handle_rtsp_connection(
                             .and_then(Plist::as_array)
                             .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("txtAirPlay")))
                     });
-                let body = if wants_txt_airplay {
+                let (body_len, resp_bytes) = if wants_txt_airplay {
                     let txt = encode_airplay_txt_record(&cb.info_config());
-                    bplist::encode(&Plist::dict(vec![("txtAirPlay", Plist::Data(txt))]))
-                        .unwrap_or_default()
+                    let body = bplist::encode(&Plist::dict(vec![("txtAirPlay", Plist::Data(txt))]))
+                        .unwrap_or_default();
+                    let len = body.len();
+                    let bytes = RtspResponse::encode_ok_slice(
+                        &cseq,
+                        Some("application/x-apple-binary-plist"),
+                        &body,
+                    );
+                    (len, bytes)
                 } else {
-                    cb.info_bplist_bytes()
+                    let body = cb.info_bplist_bytes();
+                    let len = body.len();
+                    let bytes = RtspResponse::encode_ok_slice(
+                        &cseq,
+                        Some("application/x-apple-binary-plist"),
+                        &body,
+                    );
+                    (len, bytes)
                 };
-                let body_len = body.len();
-                let resp = RtspResponse::ok(&cseq, Some("application/x-apple-binary-plist"), body);
-                if conn.write_all_rtsp(&resp.encode()).is_err() {
+                if conn.write_all_rtsp(&resp_bytes).is_err() {
                     disconnect_reason = Some("write_error");
                     break;
                 }

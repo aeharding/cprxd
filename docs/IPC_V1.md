@@ -34,6 +34,7 @@
    - `cprxd` **binds and owns** `/run/cprxd/control.sock` (`AF_UNIX`, `SOCK_STREAM`, mode **`0660`**), `/run/cprxd/hid.sock` (`AF_UNIX`, `SOCK_DGRAM`, mode **`0660`**), and `/run/cprxd/gps.sock` (`AF_UNIX`, `SOCK_DGRAM`, mode **`0660`**).
    - **Symlink-safe unlink:** Before removing an existing path prior to `bind()`, `cprxd` calls `lstat()` (`symlink_metadata`) and verifies `S_ISSOCK`. Regular files, directories, FIFOs, and symlinks are **never** unlinked.
    - **Unix sockets only:** `cprxd` speaks strictly over local `AF_UNIX` sockets (`/run/cprxd/{control,hid,gps}.sock`) — zero loopback UDP IPC sockets.
+   - **Early incoming-CarPlay wake hint (`<run-dir>/carplay-incoming`):** `cprxd` atomically touches a zero-byte regular file at `<run-dir>/carplay-incoming` on Bluetooth `WifiCredentialsSent` and RTSP TCP accept (and unlinks it on session teardown, `DisconnectSession`, `SetPairingMode(true)`, `ForgetDevice`, `ClearPairings`, and daemon shutdown) so host supervisors can pre-warm lazy video decoders ahead of `SCREEN_SETUP` without polling `control.sock`.
 2. **Hardware boundary & radio coexistence delegation:**
    - `cprxd` owns AirPlay TCP/UDP listeners on `--iface`, MFi 2.0C I2C (`--mfi-bus`), BlueZ iAP2 RFCOMM profile on `--hci`, and CarPlay ALSA playback/capture (`--alsa-dev`) only while a CarPlay audio stream is live (lazy open/close).
    - Display presentation, touch/knob hardware capture, and platform power/camera switching remain owned by the host compositor/supervisor.
@@ -109,7 +110,7 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 5. **`send_hid`** — `{"v":1,"ts_ms":1005,"cmd":{"type":"send_hid","action":{"kind":"acHomePulse"}}}`  
    `"action"` (`"kind"`, `camelCase`): `acHomePulse` (`>= 100 ms` hold), `acBack { pressed }`, `siriVoicePulse`, `playPausePulse`, `nextTrackPulse`, `prevTrackPulse`, `callAnswerPulse`, `callHangupPulse`.
 6. **`set_oem_icons`** — `{"v":1,"ts_ms":1013,"cmd":{"type":"set_oem_icons","label":"Car","icons":[...]}}`  
-   Fail-closed validation: `label <= 64 B` (no control chars), `<= 8` icons, each path `<= 256 B`, no `..`, regular file (`O_NOFOLLOW`), `<= 512 KiB`, valid PNG signature/IHDR/CRC-32, square `120`/`180`/`256` px.
+   Fail-closed validation: `label <= 64 B` (no control chars), `<= 8` icons, each path `<= 256 B`, no `..`, regular file (`O_NOFOLLOW`), `<= 512 KiB`, valid PNG signature/IHDR/CRC-32 (`bit_depth = 8`, `interlace = 0`, `color_type` in `2 | 3 | 6`; `color_type = 3` requires a single valid `PLTE` chunk of `3..=768` bytes divisible by `3` strictly before the first `IDAT`), square `120`/`180`/`256` px. Immediately re-warms the pre-serialized `GET /info` binary plist cache.
 7. **`send_location`** — `{"v":1,"ts_ms":1014,"cmd":{"type":"send_location","fix":{...},"nmea_sentences":[...]}}` (`fix` optional for NMEA-only feeders; `<= 16` sentences/batch)  
    Validates NMEA-0183 `*HH` XOR checksums, normalizes multi-GNSS `$GN` talkers to `$GP` (recomputing checksums), enforces `\r\n` framing, filters against iOS's active `LocationMask` (`$GPGGA`, `$GPRMC`, `$GPHDT`; cleanly ignores `$GPVTG`), rate-limits per sentence kind to `<= 2 Hz`, and forwards over Wi-Fi iAP2 `LocationInformation` (`0xFFFB`) only while iOS location is active. Never synthesizes mock GNSS unless `CPRX_BENCH_GPS=1`.
 8. **`set_nav_gain`** — `{"v":1,"ts_ms":1015,"cmd":{"type":"set_nav_gain","gain_db":-3.0}}`  
@@ -216,7 +217,7 @@ Accumulates rapid rotary spins into saturating `i8` `pending_wheel` under 1-in-f
 | **RTCP TimeSync / KeepAlive UDP** (`timingPort` / `keepAlivePort`) | **`AC_VO`** | `0xC0` (DSCP CS6) | Dual-stack UDP, never starved behind video bursts |
 | **Screen Video TCP** (H.264 RX) | **`AC_VI`** | `0x80` (DSCP CS4) | `SO_RCVBUF` unlocked (Linux TCP DRS unless `CPRX_SCREEN_RCVBUF > 0`), once-per-frame `TCP_QUICKACK` |
 | **Uplink Mic Audio UDP** (Siri / Call TX) | **`AC_BE`** | `0x00` | Cloned `dataPort` UDP fd, `SO_SNDBUF = 32768`, drop frames `> 160 ms` old |
-| **RTSP Control TCP** | `AC_BE` | `0x00` | `TCP_NODELAY=1`, `SO_KEEPALIVE` (`10 s` idle + `5×3 s` probes), `TCP_USER_TIMEOUT = 20 s` |
+| **RTSP Control TCP** | **`AC_VO`** (`CPRX_EV_AC_VO=1`) | `0xC0` (DSCP CS6) | `TCP_NODELAY=1`, `SO_KEEPALIVE` (`10 s` idle + `5×3 s` probes), `TCP_USER_TIMEOUT = 20 s` |
 | **Video Sink Unix Stream** (`--vpu-sock`) | N/A | N/A | `SO_SNDBUF = 1,048,576` (`1 MiB`) |
 
 ---
@@ -248,8 +249,10 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 | `--alsa-dev <dev>` | `CPRX_ALSA_DEV` | `hw:0,0` | Direct kernel Linux ALSA playback/capture PCM device |
 | `--rtsp-port <port>` | `CPRX_RTSP_PORT` | `7000` | AirPlay RTSP/1.0 TCP port |
 | `--mfi-bus <path>` | `CPRX_MFI_BUS` | `/dev/i2c-2` | Apple MFi 2.0C I2C device path (`0x10`) |
+| `--mfi-cert-cache <path\|none>` | `CPRX_MFI_CERT_CACHE` | `<homekit-dir>/mfi-cert.bin` | Verified factory MFi DER cert disk cache (`"MFI1"` + HW identity + CRC-32; `none` disables) |
 | `--homekit <path>` | `CPRX_HOMEKIT` | `/var/lib/cprxd/homekit.bin` | Persistent HAP pairing store (`.bin` or `.json`, `0600`) |
 | `--bt-cache <path>` | `CPRX_BT_CACHE` | `/var/lib/cprxd/bt-last.txt` | Cached last-connected Bluetooth MAC (`0600`) |
+| `--bt-lib-dir <dir>` | `CPRX_BT_LIB_DIR` | `/var/lib/bluetooth` | Read-only BlueZ link-key directory for zero-D-Bus cold-boot direct RFCOMM |
 | `--oem-icon-dir <dir>` | `CPRX_OEM_ICON_DIR` | `/usr/share/cprxd/assets` | Validated square `120`/`180`/`256` px OEM return icon PNGs |
 | `--oem-icon-label <label>` | `CPRX_OEM_ICON_LABEL` | `Car` | Label under OEM return icon |
 | `-v`, `--verbose` | `CPRX_VERBOSE` | `false` (`0`) | Enable `INFO` stderr logs |
@@ -265,7 +268,9 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 
 - **`homekit.bin` (`102 + 49 * N` bytes; `151` bytes for `N = 1` controller, `0600`):** Auto-detected by first byte (`0x53` = PKCS#8v2 Ed25519 binary layout; `'{'` = UTF-8 JSON `WIRE_SPEC.md §7.5`), persisted atomically via `<path>.tmp` (`0600`, `O_NOFOLLOW`) → `fsync` → `rename` → dir `fsync`.
 - **`bt-controller-map.txt` (`0600` sidecar alongside `homekit.bin`):** Sorted `<BT_MAC> <controller_id>` lines persisted atomically (`0600`, `O_NOFOLLOW`, `.tmp` → `fsync` → `rename` → dir `fsync`) on HAP Pair-Verify so `ForgetDevice { bt_mac: Some(_), controller_id: None }` prunes the forgotten phone's HAP key from `homekit.bin` without altering `homekit.bin`'s binary layout (with a safe single-controller fallback for legacy pre-map pairings). Removed automatically when empty or on `ClearPairings`.
-- **`bt-last.txt` (`0600`):** Single uppercase colon-separated MAC line (`AA:BB:CC:DD:EE:FF\n`), cleared atomically on `DisconnectSession { clear_bt_last: true }`, `ForgetDevice`, or `ClearPairings`.
+- **`bt-last.txt` (`0600`):** Single uppercase colon-separated MAC line (`AA:BB:CC:DD:EE:FF\n`, write skipped when unchanged, read-only FS tolerated), cleared atomically on `DisconnectSession { clear_bt_last: true }`, `ForgetDevice`, or `ClearPairings`.
+- **`bt-rfcomm-channels.txt` (`0600` sidecar alongside `bt-last.txt`):** Sorted `<BT_MAC> <rfcomm_channel:1..=30>` lines learned strictly from `getpeername()` on `IAP2_CLIENT_PROFILE_PATH` (write skipped when unchanged, read-only FS tolerated) so cold boots can dial `AF_BLUETOOTH` `BTPROTO_RFCOMM` directly without waiting for BlueZ/SDP; peer entry evicted on `ECONNREFUSED` or `ForgetDevice`, and file cleared on `ClearPairings`.
+- **`mfi-cert.bin` (`0600` sidecar alongside `homekit.bin`, or `--mfi-cert-cache`):** `"MFI1"` magic + hardware `(device_version, firmware_version, proto_major, proto_minor, device_id, cert_len)` + DER cert + IEEE CRC-32; skips 8 I2C cert-page reads on verified hit, skips write when unchanged, tolerates read-only FS.
 
 ---
 

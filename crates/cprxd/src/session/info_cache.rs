@@ -86,7 +86,7 @@ impl SharedRuntimeState {
         }
     }
 
-    pub fn cached_info_bplist_bytes(&self) -> Vec<u8> {
+    pub fn cached_info_bplist_bytes(&self) -> Arc<[u8]> {
         let night = self.night_mode.load(Ordering::Relaxed);
         let wifi_mac = self
             .wifi_mac_upper
@@ -110,12 +110,13 @@ impl SharedRuntimeState {
             && let Some((ref cached_key, ref bytes)) = *g
             && *cached_key == key
         {
-            return bytes.clone();
+            return Arc::clone(bytes);
         }
-        let encoded =
-            bplist::encode(&build_info_plist(&self.build_info_config())).unwrap_or_default();
+        let encoded: Arc<[u8]> = bplist::encode(&build_info_plist(&self.build_info_config()))
+            .unwrap_or_default()
+            .into();
         if let Ok(mut g) = self.info_cache.lock() {
-            *g = Some((key, encoded.clone()));
+            *g = Some((key, Arc::clone(&encoded)));
         }
         encoded
     }
@@ -157,6 +158,9 @@ impl SharedRuntimeState {
         if let Ok(mut c) = self.info_cache.lock() {
             *c = None;
         }
+        // Immediately pre-serialize the updated `/info` bplist off the RTSP hot path
+        // (on the `control.sock` IPC thread) so the first `GET /info` serves in 0.0 ms!
+        let _ = self.cached_info_bplist_bytes();
     }
 
     fn load_oem_icons_if_empty(&self) {

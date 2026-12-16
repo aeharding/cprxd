@@ -141,15 +141,15 @@ Multi-byte integers are **big-endian**.
      - **Read register:** First write `[reg]` (`flags = 0`), wait `500 µs` turnaround, then issue a separate read (`flags = I2C_M_RD = 0x0001`). Re-select `[reg]` before retrying `I2C_M_RD` on any `EAGAIN`/`EBUSY`/`ETIMEDOUT` error or after `4` consecutive read NACKs so the coprocessor register pointer never goes stale after bus recovery or auto-sleep.
      - **2-byte block info reads (`ver=0x03` silicon quirk):** Read `0x00` as **2 bytes** (`[DEVICE_VERSION, FIRMWARE_VERSION]`) and `0x02` as **2 bytes** (`[AUTH_PROTO_MAJOR, AUTH_PROTO_MINOR]`) instead of standalone 1-byte reads of `0x01`/`0x03` — on `ver=0x03` CP 2.0C silicon on i.MX6 `i2c-imx`, a standalone 1-byte `I2C_M_RD` of `0x01` deterministically drives `SDA` LOW and wedges the bus in `-EAGAIN` until hardware reset.
      - **Boot-probe & lazy recovery:** Retry full `open_cached` init up to `3` times with fresh `GPIO1_IO16` wake pulses on failure (zero extra delay when attempt #1 succeeds), and never permanently poison the lazy MFi provider on a transient startup error — allow bounded single-flight lazy re-initialization on later session calls.
-2. **Certificate read & boot-once caching:**
+2. **Certificate read, boot-once caching & verified disk cert cache (`mfi-cert.bin`):**
    - Read `0x30` (`CERT_DATA_LEN`, 2 B BE). Reject if `< 64` or `> 1280`.
    - Read `CERT_DATA_LEN` bytes starting at register `0x31` (either a single sequential read from `0x31` if supported by the adapter, or chunked 128-byte reads from registers `0x31`, `0x32`, ... up to `ceil(len / 128)` pages — chunking by 128-byte page registers `0x31 + page_idx` works universally across all I2C controllers).
-   - **Cache the DER certificate in memory once at daemon startup** — the X.509 certificate is factory-immutable and caching removes ~60–100 ms of I2C traffic from every Bluetooth/Wi-Fi reconnect!
+   - **Cache the factory-immutable DER certificate in memory AND optionally on disk** (`mfi-cert.bin`, magic `"MFI1"`, validated strictly against live hardware `(device_version, firmware_version, proto_major, proto_minor, device_id, cert_len)` + `0x30` ASN.1 SEQUENCE header + IEEE CRC-32). On a verified cache hit, all 8 I2C cert-page reads (`0x31..0x38`, ~250 ms at 100 kHz I2C) are skipped; on mismatch/corruption/missing file, `cprxd` falls back transparently to hardware I2C reads and rewrites atomically (tolerating read-only filesystems).
 3. **Challenge signing procedure (`sign_challenge(challenge)`):**
    1. Write `0x20` (`CHALLENGE_LEN`) = `(challenge.len() as u16).to_be_bytes()`.
    2. Write `0x21` (`CHALLENGE_DATA`) = `challenge`.
    3. Write `0x10` (`AUTH_CTRL_STATUS`) = `[0x01]`.
-   4. Sleep `15 ms`, then poll `0x10` for `>= 1,000 ms` total budget (`10 × 5 ms` fast polls for fast CP 2.0C/3.0 revisions, then `10 ms` steady polls up to `120` polls / `1,155 ms`, covering `ver=0x03` CP 2.0C's ~`220 ms` RSA-1024 latency and tolerating transient I2C NACKs while computing).
+   4. Sleep `15 ms`, then poll `0x10` for `>= 1,000 ms` total budget (`10 × 5 ms` fast polls for fast CP 2.0C/3.0 revisions, `10 ms` cruise, `4 ms` hot window across `185..265 ms` where `ver=0x03` CP 2.0C finishes RSA-1024, then `10 ms` steady polls totaling `1,155 ms`, tolerating up to 2 consecutive transient I2C NACKs while computing).
    5. Check status byte: if `(status & 0x80) != 0`, read `0x05` (`ERROR_CODE`) and return error.
    6. Read `0x11` (`CHALLENGE_RESP_LEN`, 2 B BE); validate `1 <= sig_len <= 256`.
    7. Read `0x12` (`CHALLENGE_RESP_DATA`, `sig_len` bytes).
@@ -204,10 +204,11 @@ Offset  Size  Value / Format
 - Attribute `0x0009` (BluetoothProfileDescriptorList): Serial Port (`0x1101`, version `0x0102`)
 - Attribute `0x0100` (ServiceName): `"Wireless iAP"`
 
-**Active Reconnect Policy:**
-- Persist the last successfully connected phone Bluetooth MAC (`AA:BB:CC:DD:EE:FF`) atomically to `CPRX_BT_CACHE` (default `/var/lib/cprxd/bt-last.txt`, `0600`).
-- On startup (and after disconnect), if `CPRX_BT_CACHE` holds a bonded BlueZ peer (verify `/var/lib/bluetooth/<adapter>/<peer>/info` contains `[LinkKey]`), initiate BlueZ `Device1.Connect()` / `ConnectProfile(IAP_CLIENT_UUID)` with bounded exponential backoff (`1 s -> 2 s -> 4 s`, capped at `5 s`), while always keeping the RFCOMM server listener open for incoming connections.
-- Once Wi-Fi CarPlay RTSP + Wi-Fi iAP2 is established, honor AirPlay `/command disableBluetooth` (disconnect BT ACL to free 2.4 GHz radio airtime on combo Wi-Fi/BT chips).
+**Active Reconnect & Direct Kernel RFCOMM/MGMT Fast Path:**
+- Persist the last successfully connected phone Bluetooth MAC (`AA:BB:CC:DD:EE:FF`) atomically to `CPRX_BT_CACHE` (default `/var/lib/cprxd/bt-last.txt`, `0600`, skipping writes when unchanged) and persist each phone's learned outbound `IAP2_PHONE_UUID` RFCOMM channel (`getpeername()` strictly on `IAP2_CLIENT_PROFILE_PATH`) in sibling `bt-rfcomm-channels.txt` (`0600`, skipping writes when unchanged).
+- On Linux cold boot, if `bt-last.txt`, a cached RFCOMM channel for that peer, and BlueZ's read-only `[LinkKey]` (`<bt-lib-dir>/<adapter>/<peer>/info`) are all present, `cprxd` brings `hci0` up directly via Linux Kernel Bluetooth Management Socket (`HCI_CHANNEL_CONTROL`, loading `[LinkKey]` via `MGMT_OP_LOAD_LINK_KEYS` only if `hci0` is cold/`Powered=0`) and dials `AF_BLUETOOTH` `BTPROTO_RFCOMM` (`BT_SECURITY_MEDIUM`) directly without waiting for `dbus-daemon`, `bluetoothd`, or a fresh SDP lookup. On cache miss, `ECONNREFUSED` (which evicts the stale cached channel), or first-time pairing, `cprxd` falls back cleanly to BlueZ `Device1.ConnectProfile(IAP_CLIENT_UUID)` with bounded exponential backoff (`1 s -> 2 s -> 4 s -> 8 s -> 15 s`), while keeping the RFCOMM server listener open for incoming connections.
+- During iAP2 RFCOMM bring-up, `IAP2_DETECT` retries at `40 ms` for the first `500 ms` (then `100 ms`), and post-`AccessoryWiFiConfigurationInformation` RFCOMM close waits `15 ms` after the final iAP2 ACK (`unacked == 0`, capped at `450 ms`) before closing.
+- Immediately after RFCOMM close (or on AirPlay `/command disableBluetooth`), `cprxd` disconnects the BT ACL directly via kernel `MGMT_OP_DISCONNECT` (`0x0014`, `BDADDR_BREDR`, completing in ~`50..155 ms` even before `bluetoothd` is online, with automatic BlueZ `Device1.Disconnect()` fallback) so 2.4 GHz combo radios enter Wi-Fi priority immediately with zero `LMP_DETACH` contention.
 
 ### 5.2 iAP2 Link Layer Framing (`0xFF 0x5A`)
 
@@ -401,7 +402,7 @@ Bind UDP port `5353` on multicast `224.0.0.251` (IPv4) and `ff02::fb` (IPv6) bou
 | 18 | `1 << 18` | `AUDIO_PCM` | Yes (mandatory for L16 PCM bring-up & fallback) |
 | 20 | `1 << 20` | `AUDIO_AAC_LC` | Yes (recommended for efficient `MainHighAudio` 102 media via MPL-2.0 `symphonia`) |
 | 21 | `1 << 21` | `AUDIO_AAC_ELD` | **Optional — DO NOT set unless a GPL-compatible AAC-ELD codec exists** (use **Opus** + **L16 PCM** instead; NEVER link `fdk-aac`!) |
-| 26 | `1 << 26` | `AUDIO_AES_128_MFI_SAP_V1` | Optional (legacy `/auth-setup` fallback) |
+| 26 | `1 << 26` | `AUDIO_AES_128_MFI_SAP_V1` | Recommended/Default (`CPRX_MFI_SAP_BIT26=1`; required by iOS 15.8.8 which closes RTSP after `pair-verify` if unset) |
 | 27 | `1 << 27` | `PAIRING` | Yes |
 | 29 | `1 << 29` | `UNIFIED_METADATA` | Yes |
 | 30 | `1 << 30` | `UNIFIED_BONJOUR` | Yes |
@@ -420,7 +421,7 @@ When an iPhone joins the head unit's Wi-Fi AP, iOS advertises `_carplay-ctrl._tc
 - `id` = Phone's Bluetooth MAC address (`AA:BB:CC:DD:EE:FF`)
 - `srcvers` = iOS AirPlay source version string
 
-The receiver MUST actively browse `_carplay-ctrl._tcp.local.` on `wlan0` and, upon resolving the phone's IPv6/IPv4 address and SRV port (prioritizing `fe80::` link-local with `sin6_scope_id = if_nametoindex(CPRX_IFACE)` first), open a TCP connection and send the exact HTTP/1.1 CarPlay Control invite:
+The receiver MUST actively browse `_carplay-ctrl._tcp.local.` on `wlan0` (paired on Linux with a non-blocking `AF_NETLINK` `NETLINK_ROUTE` monitor on `RTMGRP_NEIGH | RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR` so active `RTM_NEWNEIGH` ARP/NDP arrivals trigger an immediate rate-limited mDNS announce+query burst without waiting for a periodic timer) and, upon resolving the phone's IPv6/IPv4 address and SRV port, race the top `fe80::` link-local address (`sin6_scope_id = if_nametoindex(CPRX_IFACE)`) and top IPv4 address in parallel (`0 ms` Happy-Eyeballs via non-blocking `poll(2)`, `TCP_NODELAY`, `TCP_QUICKACK`, `DSCP CS6 = 0xC0`), immediately closing the losing socket and sending the exact HTTP/1.1 CarPlay Control invite:
 
 ```http
 GET /ctrl-int/1/connect HTTP/1.1\r\n

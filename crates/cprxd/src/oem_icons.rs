@@ -51,7 +51,8 @@ pub fn validate_path(path: &str) -> Result<(), &'static str> {
 }
 
 /// Validates PNG signature, IHDR, every chunk CRC-32, >= 1 non-empty IDAT, zero-length IEND,
-/// square 120/180/256 px 8-bit non-interlaced RGB/RGBA, and <= 512 KiB size.
+/// square 120/180/256 px 8-bit non-interlaced RGB/RGBA or indexed (`color_type = 3`, requiring
+/// one valid `PLTE` chunk `3..=768 B`, divisible by 3, strictly before `IDAT`), and <= 512 KiB size.
 pub fn validate_oem_png(bytes: &[u8]) -> Result<u16, &'static str> {
     if bytes.len() > MAX_OEM_ICON_BYTES {
         return Err("PNG exceeds 512 KiB");
@@ -80,15 +81,16 @@ pub fn validate_oem_png(bytes: &[u8]) -> Result<u16, &'static str> {
         return Err("PNG dimensions must be square 120/180/256 px");
     }
     if bit_depth != 8
-        || !matches!(color_type, 2 | 6)
+        || !matches!(color_type, 2 | 3 | 6)
         || compression != 0
         || filter != 0
         || interlace != 0
     {
-        return Err("PNG must be 8-bit non-interlaced RGB/RGBA");
+        return Err("PNG must be 8-bit non-interlaced RGB/RGBA/indexed");
     }
 
     let mut off = 33usize;
+    let mut saw_plte = false;
     let mut saw_idat = false;
     let mut saw_iend = false;
     while off + 12 <= bytes.len() {
@@ -112,6 +114,15 @@ pub fn validate_oem_png(bytes: &[u8]) -> Result<u16, &'static str> {
         if png_crc32(&bytes[off + 4..crc_start]) != stored_crc {
             return Err("PNG chunk CRC-32 mismatch");
         }
+        if ctype == b"PLTE" {
+            if saw_plte || saw_idat {
+                return Err("invalid PLTE placement");
+            }
+            if !(3..=768).contains(&clen) || !clen.is_multiple_of(3) {
+                return Err("invalid PLTE chunk length");
+            }
+            saw_plte = true;
+        }
         if ctype == b"IDAT" && clen > 0 {
             saw_idat = true;
         }
@@ -123,6 +134,9 @@ pub fn validate_oem_png(bytes: &[u8]) -> Result<u16, &'static str> {
             break;
         }
         off = next;
+    }
+    if color_type == 3 && !saw_plte {
+        return Err("indexed PNG missing valid PLTE before IDAT");
     }
     if !saw_idat || !saw_iend {
         return Err("PNG missing IDAT or IEND");
@@ -264,5 +278,91 @@ mod tests {
         assert!(errs.iter().any(|(_, e)| e.contains("PNG signature")));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_chunk(ctype: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut body = Vec::with_capacity(4 + data.len());
+        body.extend_from_slice(ctype);
+        body.extend_from_slice(data);
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out.extend_from_slice(&png_crc32(&body).to_be_bytes());
+        out
+    }
+
+    fn make_indexed_png(px: u32, plte_len: Option<usize>, plte_after_idat: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&PNG_SIG);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&px.to_be_bytes());
+        ihdr.extend_from_slice(&px.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 3, 0, 0, 0]); // 8-bit indexed (color_type=3), non-interlaced
+        out.extend_from_slice(&make_chunk(b"IHDR", &ihdr));
+        if !plte_after_idat && let Some(n) = plte_len {
+            out.extend_from_slice(&make_chunk(b"PLTE", &vec![0x11u8; n]));
+        }
+        out.extend_from_slice(&make_chunk(
+            b"IDAT",
+            b"\x78\x9c\x63\x00\x00\x00\x02\x00\x01",
+        ));
+        if plte_after_idat && let Some(n) = plte_len {
+            out.extend_from_slice(&make_chunk(b"PLTE", &vec![0x11u8; n]));
+        }
+        out.extend_from_slice(&make_chunk(b"IEND", &[]));
+        out
+    }
+
+    #[test]
+    fn validates_indexed_plte_pngs_and_rejects_malformed_plte() {
+        // Valid 8-bit color_type=3 indexed PNG (48 B = 16 RGB palette entries, matching IW10 icons)
+        for &sz in &[120u32, 180, 256] {
+            let png = make_indexed_png(sz, Some(48), false);
+            assert_eq!(validate_oem_png(&png), Ok(sz as u16));
+        }
+        // Valid max 768 B (256-entry) PLTE and min 3 B (1-entry) PLTE
+        assert_eq!(
+            validate_oem_png(&make_indexed_png(120, Some(3), false)),
+            Ok(120)
+        );
+        assert_eq!(
+            validate_oem_png(&make_indexed_png(256, Some(768), false)),
+            Ok(256)
+        );
+
+        // Missing PLTE -> rejected
+        assert!(validate_oem_png(&make_indexed_png(120, None, false)).is_err());
+        // PLTE after IDAT -> rejected
+        assert!(validate_oem_png(&make_indexed_png(120, Some(48), true)).is_err());
+        // Invalid PLTE lengths (0, 2, 4, 771) -> rejected
+        for bad_len in [0usize, 2, 4, 771] {
+            assert!(
+                validate_oem_png(&make_indexed_png(120, Some(bad_len), false)).is_err(),
+                "expected bad PLTE len {bad_len} to fail"
+            );
+        }
+        // Duplicate PLTE -> rejected
+        let mut dup = Vec::new();
+        dup.extend_from_slice(&PNG_SIG);
+        let mut ihdr = Vec::new();
+        ihdr.extend_from_slice(&120u32.to_be_bytes());
+        ihdr.extend_from_slice(&120u32.to_be_bytes());
+        ihdr.extend_from_slice(&[8, 3, 0, 0, 0]);
+        dup.extend_from_slice(&make_chunk(b"IHDR", &ihdr));
+        dup.extend_from_slice(&make_chunk(b"PLTE", &[0u8; 6]));
+        dup.extend_from_slice(&make_chunk(b"PLTE", &[0u8; 6]));
+        dup.extend_from_slice(&make_chunk(
+            b"IDAT",
+            b"\x78\x9c\x63\x00\x00\x00\x02\x00\x01",
+        ));
+        dup.extend_from_slice(&make_chunk(b"IEND", &[]));
+        assert!(validate_oem_png(&dup).is_err());
+
+        // Unsupported bit_depth=4 or interlace=1 -> rejected
+        let mut bad_depth = make_indexed_png(120, Some(48), false);
+        bad_depth[24] = 4;
+        let new_crc = png_crc32(&bad_depth[12..29]);
+        bad_depth[29..33].copy_from_slice(&new_crc.to_be_bytes());
+        assert!(validate_oem_png(&bad_depth).is_err());
     }
 }

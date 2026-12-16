@@ -45,7 +45,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-type InfoCacheEntry = ((bool, String, String, String, u32), Vec<u8>);
+type InfoCacheEntry = ((bool, String, String, String, u32), Arc<[u8]>);
 #[cfg(test)]
 type LocationTxHook = Arc<dyn Fn(&[u8]) -> Result<(), &'static str> + Send + Sync>;
 
@@ -1027,6 +1027,30 @@ impl SharedRuntimeState {
         }
     }
 
+    /// Touches the head-unit-agnostic `<run_dir>/carplay-incoming` wake hint file
+    /// (best-effort, symlink-safe) so external video decoders can prewarm ~1.5 s ahead of
+    /// `SCREEN_SETUP` without impacting idle no-phone boot latency.
+    pub fn touch_carplay_incoming(&self) {
+        let p = self.cfg.run_dir.join("carplay-incoming");
+        if std::fs::symlink_metadata(&p).is_ok() {
+            return;
+        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o644);
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let _ = opts.open(&p);
+    }
+
+    /// Removes `<run_dir>/carplay-incoming` when CarPlay disconnects or shuts down.
+    pub fn clear_carplay_incoming(&self) {
+        let _ = std::fs::remove_file(self.cfg.run_dir.join("carplay-incoming"));
+    }
+
     #[allow(dead_code)]
     pub fn disconnect_bt_acl_sync_keep_cache(&self, peer_mac: Option<String>, timeout: Duration) {
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
@@ -1040,16 +1064,18 @@ impl SharedRuntimeState {
                 let res = ctl.disconnect_and_wait(peer_mac, false, timeout);
                 if let Some(err) = res.error {
                     cprx_err!(
-                        "BT_ACL_DISCONNECT: reason=post_wifi_creds peer={:?} confirmed={} elapsed_ms={} err={err}",
+                        "BT_ACL_DISCONNECT: reason=post_wifi_creds peer={:?} via={} confirmed={} elapsed_ms={} err={err}",
                         res.peer_mac,
+                        res.via,
                         res.confirmed,
                         res.elapsed_ms
                     );
                 } else {
                     cprx_life!(
                         "BT_ACL_DISCONNECT",
-                        "reason=post_wifi_creds peer={:?} confirmed={} elapsed_ms={}",
+                        "reason=post_wifi_creds peer={:?} via={} confirmed={} elapsed_ms={}",
                         res.peer_mac,
+                        res.via,
                         res.confirmed,
                         res.elapsed_ms
                     );
@@ -1349,6 +1375,7 @@ impl SharedRuntimeState {
                 self.disconnect_cmd_active.store(true, Ordering::SeqCst);
             }
             self.session_ctl.disconnect_active();
+            self.clear_carplay_incoming();
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             if let Ok(g) = self.bt_ctl.lock()
                 && let Some(ref ctl) = *g

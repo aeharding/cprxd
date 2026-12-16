@@ -375,6 +375,25 @@ impl RtspResponse {
         out.extend_from_slice(&self.body);
         out
     }
+
+    /// Encodes a `200 OK` RTSP response directly from a borrowed body slice (avoids an
+    /// intermediate body `Vec<u8>` clone on hot cached responses like `GET /info`).
+    pub fn encode_ok_slice(cseq: &str, content_type: Option<&str>, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(128 + body.len());
+        let _ = write!(
+            out,
+            "RTSP/1.0 200 OK\r\nCSeq: {cseq}\r\nServer: AirTunes/320.20\r\n"
+        );
+        if let Some(ct) = content_type {
+            let _ = write!(out, "Content-Type: {ct}\r\n");
+        }
+        if !body.is_empty() {
+            let _ = write!(out, "Content-Length: {}\r\n", body.len());
+        }
+        out.extend_from_slice(b"\r\n");
+        out.extend_from_slice(body);
+        out
+    }
 }
 
 pub fn encode_rtsp_request(
