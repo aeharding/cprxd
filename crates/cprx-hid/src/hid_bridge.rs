@@ -317,7 +317,7 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
                     };
                     match msg {
                         HidDatagram::Touch(contacts) => {
-                            if let Some(rep) = resampler.feed(&contacts, rx_us) {
+                            for rep in resampler.feed(&contacts, rx_us) {
                                 let _ = sink.send_touch_report(&rep);
                             }
                             if resampler.any_streaming(rx_us) {
@@ -479,6 +479,7 @@ mod tests {
         accept_sends: AtomicBool,
         acks: std::sync::atomic::AtomicU32,
         reset: AtomicBool,
+        touch_reports: std::sync::Mutex<Vec<Vec<u8>>>,
         knob_attempts: std::sync::Mutex<Vec<([u8; 4], bool)>>,
         parse_errors: std::sync::Mutex<Vec<Vec<u8>>>,
     }
@@ -502,6 +503,7 @@ mod tests {
                 accept_sends: AtomicBool::new(accept),
                 acks: std::sync::atomic::AtomicU32::new(0),
                 reset: AtomicBool::new(false),
+                touch_reports: std::sync::Mutex::new(Vec::new()),
                 knob_attempts: std::sync::Mutex::new(Vec::new()),
                 parse_errors: std::sync::Mutex::new(Vec::new()),
             });
@@ -516,8 +518,14 @@ mod tests {
     }
 
     impl HidOutputSink for MockHidSink {
-        fn send_touch_report(&self, _report: &[u8]) -> bool {
-            self.state.accept_sends.load(Ordering::Acquire)
+        fn send_touch_report(&self, report: &[u8]) -> bool {
+            let ok = self.state.accept_sends.load(Ordering::Acquire);
+            self.state
+                .touch_reports
+                .lock()
+                .unwrap()
+                .push(report.to_vec());
+            ok
         }
 
         fn send_knob_report(&self, report: &[u8; 4]) -> bool {
@@ -772,6 +780,98 @@ mod tests {
             !sock_path.exists() && t_stop.elapsed().as_millis() < 250,
             "hid_bridge did not exit promptly on wake-signaled shutdown"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hid_bridge_flushes_pre_up_move_before_up_on_crisp_touch_flick() {
+        let dir = std::env::temp_dir().join(format!(
+            "cprx-hid-flick-{}-{}",
+            std::process::id(),
+            mono_us()
+        ));
+        let sock_path = dir.join("hid.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(WakeNotifier::new().expect("create WakeNotifier"));
+        let (sink, st) = MockHidSink::new_with_wake(true, Arc::clone(&wake));
+
+        spawn_hid_bridge(
+            &sock_path,
+            TouchResamplerConfig::default(),
+            0,
+            Arc::new(VideoFramePll::new()),
+            sink,
+            Arc::clone(&stop),
+        )
+        .unwrap();
+
+        let client = UnixDatagram::unbound().unwrap();
+        // Send a crisp 40 ms flick at ~100 Hz with a final zero-delta LVDS Up.
+        for (idx, msg) in [
+            "T 1 100 240",
+            "T 1 140 240",
+            "T 1 190 240",
+            "T 1 250 240",
+            "T 0 250 240",
+        ]
+        .iter()
+        .enumerate()
+        {
+            if idx > 0 {
+                thread::sleep(std::time::Duration::from_millis(10));
+            }
+            client.send_to(msg.as_bytes(), &sock_path).unwrap();
+        }
+
+        // Wait until the final Up report (slot 0 tip_switch == 0) is recorded.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if st
+                .touch_reports
+                .lock()
+                .unwrap()
+                .last()
+                .is_some_and(|r| r.len() == 24 && r[1] == 0)
+            {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for Up touch report"
+            );
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let reports = st.touch_reports.lock().unwrap().clone();
+        assert!(
+            reports.len() >= 4,
+            "expected Down + FirstMove + pre-Up Move + Up, got {} reports",
+            reports.len()
+        );
+        let decode0 = |r: &[u8]| {
+            (
+                r[1] != 0,
+                u16::from_le_bytes([r[2], r[3]]),
+                u16::from_le_bytes([r[4], r[5]]),
+            )
+        };
+        let up = decode0(&reports[reports.len() - 1]);
+        let last_move = decode0(&reports[reports.len() - 2]);
+        assert!(!up.0, "final report must be Up (touch=0)");
+        assert!(last_move.0, "penultimate report must be Move (touch=1)");
+        assert_eq!(
+            last_move.1, up.1,
+            "pre-Up Move and Up must share the same release X coordinate"
+        );
+        assert!(
+            last_move.1 > 140,
+            "final Move before Up must advance beyond FirstMove (140), got {}",
+            last_move.1
+        );
+
+        stop.store(true, Ordering::SeqCst);
+        wake.signal();
+        thread::sleep(std::time::Duration::from_millis(25));
         let _ = fs::remove_dir_all(&dir);
     }
 }

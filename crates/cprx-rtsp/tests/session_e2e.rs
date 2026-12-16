@@ -14,7 +14,7 @@ use cprx_hid::descriptors::{HID_TOUCH_UUID, KnobProfile};
 use cprx_iap2::control::{Iap2Event, Iap2SessionConfig};
 use cprx_rtsp::bplist::{self, Plist};
 use cprx_rtsp::events::ReverseEventSender;
-use cprx_rtsp::info::AccessoryInfoConfig;
+use cprx_rtsp::info::{AccessoryInfoConfig, DISPLAY_FEATURES_DEFAULT};
 use cprx_rtsp::rtsp_wire::{RtspConn, RtspResponse, encode_rtsp_request};
 use cprx_rtsp::server::{
     ActiveSessionControl, AudioStreamSetup, RtspCallbacks, ScreenStreamSetup, WireModesState,
@@ -65,6 +65,7 @@ impl RtspCallbacks for MockCallbacks {
             right_hand_drive: false,
             display_width: 800,
             display_height: 480,
+            display_features: DISPLAY_FEATURES_DEFAULT,
             max_fps: 60,
             primary_input_device: 3,
             hid_multitouch: true,

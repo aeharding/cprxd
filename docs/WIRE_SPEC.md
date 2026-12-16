@@ -627,7 +627,7 @@ Exact top-level binary plist keys returned by `cprxd` for the `800×480 @ 60 Hz`
       "widthPhysical": 156,                      // mm (automotive 7" 16:10/15:9 panel)
       "heightPhysical": 93,                      // mm
       "maxFPS": 60,                              // Overridable via CPRX_MAX_FPS (default 60)
-      "features": 14,                            // Bitmask: KNOBS (0x02) | LOWFI_TOUCH (0x04) | HIGHFI_TOUCH (0x08) = 0x0E (14)
+      "features": 10,                            // Bitmask: KNOBS (0x02) | HIGHFI_TOUCH (0x08) = 0x0A (10); overridable via CPRX_DISPLAY_FEATURES
       "primaryInputDevice": 3                    // 1=TouchScreen, 2=Touchpad, 3=Knob (default 3 from CPRX_PRIMARY_INPUT=knob)
     }
   ],

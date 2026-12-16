@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Session coordinator bridging RTSP, Screen H.264 -> VPU, Wi-Fi iAP2, BlueZ, and Continuity IPC.
 
+mod bt_map;
 mod coex;
 mod continuity;
 mod hid_sink;
@@ -14,6 +15,7 @@ pub use continuity::{ContinuityOutbox, spawn_continuity_loop};
 pub use hid_sink::{DaemonMixerCallbacks, HidBridgeSink};
 pub use rtsp_callbacks::DaemonRtspCallbacks;
 
+use self::bt_map::{BtControllerMap, map_path_for_homekit};
 use self::coex::BtCoexController;
 use self::hid_sink::{HID_WARN_LOG_INTERVAL, HidLogLimits};
 use self::phone_time::PhoneTimeTracker;
@@ -26,6 +28,7 @@ use cprx_hap::store::PairingStore;
 use cprx_hid::descriptors::DISPLAY_MAIN_UUID;
 use cprx_hid::pll::VideoFramePll;
 use cprx_hid::wake::WakeNotifier;
+use cprx_iap2::bt_cache::{format_mac, parse_mac, read_bt_last};
 use cprx_iap2::control::LocationMask;
 use cprx_media::mixer::AudioMixerHandle;
 use cprx_media::rtp_audio::RtpAudioStreamHandle;
@@ -136,6 +139,8 @@ pub struct SharedRuntimeState {
     pub session_gen: AtomicU32,
     pub continuity_out: ContinuityOutbox,
     pub store: Arc<Mutex<PairingStore>>,
+    pub(super) bt_controller_map_lock: Mutex<()>,
+    pub(super) last_bt_peer_mac: Mutex<Option<(String, Instant)>>,
     #[cfg(target_os = "linux")]
     pub mdns_ctl: Mutex<Option<cprx_rtsp::mdns::MdnsControl>>,
     pub ctrl_inviter: Mutex<Option<CarPlayCtrlInviter>>,
@@ -199,6 +204,8 @@ impl SharedRuntimeState {
             session_gen: AtomicU32::new(0),
             continuity_out: ContinuityOutbox::new(),
             store,
+            bt_controller_map_lock: Mutex::new(()),
+            last_bt_peer_mac: Mutex::new(None),
             #[cfg(target_os = "linux")]
             mdns_ctl: Mutex::new(None),
             ctrl_inviter: Mutex::new(None),
@@ -243,6 +250,77 @@ impl SharedRuntimeState {
     #[allow(dead_code)]
     pub fn notify_post_creds_rfcomm_closed(&self) {
         self.post_creds_rfcomm.notify_closed();
+    }
+
+    /// Records the most recently active Bluetooth peer MAC so the subsequent HAP Pair-Verify
+    /// can persist a 1:1 `bt_mac -> controller_id` mapping in `bt-controller-map.txt`.
+    #[allow(dead_code)]
+    pub fn record_bt_peer_mac(&self, peer_mac: &str) {
+        let Some(bytes) = parse_mac(peer_mac) else {
+            return;
+        };
+        if let Ok(mut g) = self.last_bt_peer_mac.lock() {
+            *g = Some((format_mac(&bytes), Instant::now()));
+        }
+    }
+
+    /// Associates a HAP-verified `controller_id` with its Bluetooth peer MAC in
+    /// `bt-controller-map.txt` (without altering `homekit.bin`'s binary format).
+    ///
+    /// Uses a fresh (`<= 120 s`) BT ACL/iAP2 peer MAC when available, falling back to
+    /// `bt-last.txt` ONLY when neither `controller_id` nor that cached MAC is already mapped
+    /// to another phone (preventing cross-phone misattribution in multi-phone households).
+    pub fn associate_verified_controller(&self, controller_id: &str) {
+        let fresh_bt = self
+            .last_bt_peer_mac
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+            .and_then(|(mac, ts)| {
+                if ts.elapsed() <= Duration::from_secs(120) {
+                    Some(mac)
+                } else {
+                    None
+                }
+            });
+
+        let map_path = map_path_for_homekit(&self.cfg.homekit_path);
+        let Ok(_guard) = self.bt_controller_map_lock.lock() else {
+            return;
+        };
+        let mut map = match BtControllerMap::load(&map_path) {
+            Ok(m) => m,
+            Err(e) => {
+                cprx_err!(
+                    "BT_CONTROLLER_MAP load failed ({}): {e}",
+                    map_path.display()
+                );
+                return;
+            }
+        };
+
+        let target_mac = if let Some(mac) = fresh_bt {
+            Some(mac)
+        } else if map.lookup_mac_for_controller(controller_id).is_none() {
+            read_bt_last(&self.cfg.bt_cache_path).filter(|mac| map.lookup_by_mac(mac).is_none())
+        } else {
+            None
+        };
+
+        if let Some(mac) = target_mac
+            && map.upsert(&mac, controller_id)
+        {
+            match map.save_atomic(&map_path) {
+                Ok(()) => cprx_life!(
+                    "BT_CONTROLLER_MAP",
+                    "action=upsert bt_mac={mac} controller_id={controller_id}"
+                ),
+                Err(e) => cprx_err!(
+                    "BT_CONTROLLER_MAP save failed ({}): {e}",
+                    map_path.display()
+                ),
+            }
+        }
     }
 
     pub fn mark_screen_expect_teardown(&self) {

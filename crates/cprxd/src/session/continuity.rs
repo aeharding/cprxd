@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Event-driven Control NDJSON IPC server (`control.sock`) and command dispatcher.
 
+use super::bt_map::{BtControllerMap, map_path_for_homekit};
 use super::hid_sink::dispatch_continuity_hid;
 use super::{DEFAULT_PAIRING_MODE_TIMEOUT, SharedRuntimeState};
 use crate::ipc::{
@@ -10,7 +11,7 @@ use crate::ipc::{
 use crate::log;
 use crate::{cprx_err, cprx_info, cprx_life};
 use cprx_hid::wake::WakeNotifier;
-use cprx_iap2::bt_cache::clear_bt_last;
+use cprx_iap2::bt_cache::{clear_bt_last, format_mac, parse_mac};
 use cprx_iap2::control::Iap2ControlSession;
 use cprx_rtsp::events::EventPriority;
 use cprx_rtsp::server::build_change_modes_plist;
@@ -254,34 +255,124 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             bt_mac,
             controller_id,
         } => {
-            cprx_life!(
-                "FORGET_DEVICE",
-                "bt_mac={bt_mac:?} controller_id={controller_id:?}"
-            );
-            state.set_user_disconnected(true);
             state.clear_ctrl_inviter_peers();
             state.send_mdns_goodbye();
             if state.session_ctl.is_active() {
                 state.disconnect_cmd_active.store(true, Ordering::SeqCst);
             }
             clear_bt_last(&state.cfg.bt_cache_path);
-            if let Some(ref cid) = controller_id {
-                let mut removed = false;
-                if let Ok(mut s) = state.store.lock() {
-                    match s.remove_controller(cid) {
-                        Ok(r) => removed = r,
-                        Err(e) => cprx_err!("ForgetDevice remove_controller failed: {e}"),
+
+            let norm_mac = bt_mac
+                .as_deref()
+                .and_then(parse_mac)
+                .map(|b| format_mac(&b));
+            if let Ok(mut g) = state.last_bt_peer_mac.lock()
+                && (norm_mac.is_none()
+                    || g.as_ref().map(|(m, _)| m.as_str()) == norm_mac.as_deref())
+            {
+                *g = None;
+            }
+
+            let map_path = map_path_for_homekit(&state.cfg.homekit_path);
+            let mut removed = false;
+            let mut removed_cid: Option<String> = None;
+            let mut matched = "none";
+            let mut remaining_controllers = 0usize;
+
+            if let Ok(_map_guard) = state.bt_controller_map_lock.lock() {
+                let mut map = match BtControllerMap::load(&map_path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        cprx_err!(
+                            "ForgetDevice BT_CONTROLLER_MAP load failed ({}): {e}",
+                            map_path.display()
+                        );
+                        BtControllerMap::default()
                     }
+                };
+
+                if let Ok(mut s) = state.store.lock() {
+                    s.sync_from_disk();
+                    let target_cid: Option<(String, &'static str)> = if let Some(ref cid) =
+                        controller_id
+                    {
+                        Some((cid.clone(), "explicit_id"))
+                    } else if let Some(ref mac) = bt_mac {
+                        if let Some(mapped) = map.lookup_by_mac(mac) {
+                            Some((mapped, "bt_map"))
+                        } else if let Some(sole) = s.single_controller_id().map(str::to_string) {
+                            let sole_owner = map.lookup_mac_for_controller(&sole);
+                            if sole_owner.is_none() || sole_owner == norm_mac {
+                                Some((sole, "single_controller_fallback"))
+                            } else {
+                                matched = "other_phone_mapped";
+                                None
+                            }
+                        } else {
+                            if s.paired_count() > 0 {
+                                matched = "unmapped";
+                            }
+                            None
+                        }
+                    } else {
+                        None
+                    };
+
+                    if let Some((cid, how)) = target_cid {
+                        matched = how;
+                        match s.remove_controller(&cid) {
+                            Ok(r) => {
+                                removed = r;
+                                if r {
+                                    removed_cid = Some(cid);
+                                }
+                            }
+                            Err(e) => cprx_err!("ForgetDevice remove_controller failed: {e}"),
+                        }
+                    }
+                    remaining_controllers = s.paired_count();
                 }
-                if removed && let Ok(mut c) = state.info_cache.lock() {
-                    *c = None;
+
+                if map.remove_by_mac_or_controller(
+                    bt_mac.as_deref(),
+                    removed_cid.as_deref().or(controller_id.as_deref()),
+                ) && let Err(e) = map.save_atomic(&map_path)
+                {
+                    cprx_err!(
+                        "ForgetDevice BT_CONTROLLER_MAP save failed ({}): {e}",
+                        map_path.display()
+                    );
                 }
             }
+
+            if removed && let Ok(mut c) = state.info_cache.lock() {
+                *c = None;
+            }
+
+            // When forgetting the last paired controller (0 remaining), clear suppression just
+            // like ClearPairings so no blank `user_disconnected=true` trap blocks the next phone.
+            // When other paired controllers remain, suppress auto-reconnect until explicit connect.
+            if remaining_controllers == 0 {
+                state.clear_mdns_autoconnect_suppression();
+                state.pause_ctrl_inviter(Duration::from_secs(3));
+            } else {
+                state.set_user_disconnected(true);
+            }
+
+            cprx_life!(
+                "FORGET_DEVICE",
+                "bt_mac={bt_mac:?} controller_id={controller_id:?} hap_removed={removed} matched={matched} remaining_controllers={remaining_controllers}"
+            );
+
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             if let Ok(g) = state.bt_ctl.lock()
                 && let Some(ref ctl) = *g
             {
-                ctl.request_disconnect_user(bt_mac, true, false);
+                if remaining_controllers == 0 {
+                    ctl.clear_all_pairings_disconnect_peer(bt_mac);
+                } else {
+                    ctl.request_disconnect_user(bt_mac, true, false);
+                }
             }
             #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
             let _ = bt_mac;
@@ -302,6 +393,18 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 state.disconnect_cmd_active.store(true, Ordering::SeqCst);
             }
             clear_bt_last(&state.cfg.bt_cache_path);
+            if let Ok(mut g) = state.last_bt_peer_mac.lock() {
+                *g = None;
+            }
+            let map_path = map_path_for_homekit(&state.cfg.homekit_path);
+            if let Ok(_map_guard) = state.bt_controller_map_lock.lock()
+                && let Err(e) = BtControllerMap::clear(&map_path)
+            {
+                cprx_err!(
+                    "ClearPairings BT_CONTROLLER_MAP clear failed ({}): {e}",
+                    map_path.display()
+                );
+            }
             if let Ok(mut s) = state.store.lock()
                 && let Err(e) = s.clear_controllers()
             {

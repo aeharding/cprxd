@@ -185,6 +185,7 @@ Single-line ASCII datagrams (`<= 128` bytes, reject control characters other tha
 Automotive digitizers commonly sample at **50 Hz (`20 ms`)** while CarPlay renders at **60 Hz (`16.667 ms`)**. `cprxd` includes a deterministic fixed-point **PWL-EMA 4-slot resampler + Wait-Free 32-bit Seqlock Video-Frame PLL** (enabled by default, `CPRX_TOUCH_RESAMPLE=1`):
 
 - **0 ms press & drag-start latency:** Finger `Down`, first movement, and `Up` emit immediately.
+- **Velocity-preserving `Up` flush:** When a finger lifts and its velocity-consistent release coordinate advances past the last emitted `Move`, `cprxd` flushes a final `touch=1` report at the release coordinate immediately before `touch=0` so iOS gesture recognizers observe real release displacement. Single `< 25 ms` stationary lift-debounce repeats preserve velocity (only genuine `>= 25 ms` holds zero velocity), `< 2 ms` burst samples recompute velocity against the prior sample without halving speed, and the lift extrapolation window spans `<= 50 ms`.
 - **Piecewise-Linear interpolation (`t_eval <= t_last`):** Zero overshoot, zero phase lag at `t_eval = now_us - latency_us` (default `10 ms`).
 - **Bounded extrapolation (`t_eval > t_last`):** Clamped to `min(max_pred_us, 0.6 * dt_last)` with `0.65/0.35` fixed-point Q12 velocity EMA (`(166 * v_new + 90 * v_prev) / 256`).
 - **Chromium monotonicity invariant:** Output coordinates never snap backward against the latest real hardware chord (`cdx*rdx + cdy*rdy < 0` clamps to last emitted coordinate).
@@ -245,7 +246,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 
 ### 7.2 Additional Tuning Variables (`CPRX_*`)
 
-- **Input & Modes:** `CPRX_PRIMARY_INPUT` (`knob`|`touch`|`touchpad`, default `knob`), `CPRX_KNOB_MODE` (`full`|`apple_dial`, default `full`), `CPRX_AC_HOME_MODE` (`soft_home`|`consumer`|`menu`|`request_ui`|`knob`, default `soft_home`), `CPRX_SOFT_HOME_XY`, `CPRX_HID_MT` (`1`), `CPRX_MAX_FPS` (`60`), `CPRX_RIGHT_HAND_DRIVE` (`0`), `CPRX_OEM_RETURN_TAKE_SCREEN` (`0`).
+- **Input & Modes:** `CPRX_PRIMARY_INPUT` (`knob`|`touch`|`touchpad`, default `knob`), `CPRX_DISPLAY_FEATURES` (decimal or `0x` hex `displays[0].features` bitmask, default `10` = `0x0A` `KNOBS | HIGHFI_TOUCH`), `CPRX_KNOB_MODE` (`full`|`apple_dial`, default `full`), `CPRX_AC_HOME_MODE` (`soft_home`|`consumer`|`menu`|`request_ui`|`knob`, default `soft_home`), `CPRX_SOFT_HOME_XY`, `CPRX_HID_MT` (`1`), `CPRX_MAX_FPS` (`60`), `CPRX_RIGHT_HAND_DRIVE` (`0`), `CPRX_OEM_RETURN_TAKE_SCREEN` (`0`).
 - **Touch Resampler & Socket QoS:** `CPRX_TOUCH_RESAMPLE` (`1`), `CPRX_TOUCH_RS_LATENCY_US` (`10000`), `CPRX_TOUCH_RS_MAX_PRED_US` (`8000`), `CPRX_TOUCH_RS_PHASE_US` (`0`), `CPRX_TOUCH_COALESCE` (`1`), `CPRX_EV_AC_VO` (`1`), `CPRX_EV_STOP_WAIT` (`1`), `CPRX_SCREEN_RCVBUF` (`0` = unlocked DRS), `CPRX_MIC_TX_SNDBUF` (`32768`).
 - **Wi-Fi / Bluetooth:** `CPRX_CHANNEL` (`6`), `CPRX_BSSID`, `CPRX_BT_MAC`, `CPRX_WIFI_IAP2` (`1`), `CPRX_IAP2_ROUTE_GUIDANCE` (`1`), `CPRX_IAP2_CALL_STATE` (`1`), `CPRX_BT_DISABLE_ON_IAP2` (`1`), `CPRX_BT_MANAGE_AGENT` (`0`), `CPRX_BT_MANAGE_DISCOVERABLE` (`0`).
 - **Fail-Closed Bench Opt-Ins:** `CPRX_BENCH_GPS` (exact `"1"` only) and `CPRX_BENCH_KEYS` (exact `"1"` only).
@@ -253,6 +254,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 ### 7.3 On-Disk Pairing Files (`homekit.bin` / `homekit.json` & `bt-last.txt`)
 
 - **`homekit.bin` (`102 + 49 * N` bytes; `151` bytes for `N = 1` controller, `0600`):** Auto-detected by first byte (`0x53` = PKCS#8v2 Ed25519 binary layout; `'{'` = UTF-8 JSON `WIRE_SPEC.md §7.5`), persisted atomically via `<path>.tmp` (`0600`, `O_NOFOLLOW`) → `fsync` → `rename` → dir `fsync`.
+- **`bt-controller-map.txt` (`0600` sidecar alongside `homekit.bin`):** Sorted `<BT_MAC> <controller_id>` lines persisted atomically (`0600`, `O_NOFOLLOW`, `.tmp` → `fsync` → `rename` → dir `fsync`) on HAP Pair-Verify so `ForgetDevice { bt_mac: Some(_), controller_id: None }` prunes the forgotten phone's HAP key from `homekit.bin` without altering `homekit.bin`'s binary layout (with a safe single-controller fallback for legacy pre-map pairings). Removed automatically when empty or on `ClearPairings`.
 - **`bt-last.txt` (`0600`):** Single uppercase colon-separated MAC line (`AA:BB:CC:DD:EE:FF\n`), cleared atomically on `DisconnectSession { clear_bt_last: true }`, `ForgetDevice`, or `ClearPairings`.
 
 ---
@@ -261,7 +263,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 
 ### 8.1 Always-On `LIFE` Lines & Column-0 `BOOT_STAGE` Markers
 
-Even in quiet mode (`CPRX_VERBOSE=0`), `cprxd` emits monotonic `[<secs:5>.<ms:03>s LIFE  cprxd]` lifecycle transitions (`DAEMON_START`, `CONTROL_LISTENING`, `HID_LISTENING`, `HID_FIRST_TOUCH`, `HID_FIRST_KNOB`, `HID_PARSE_ERR`, `HID_DROP_NO_SESSION`, `OEM_ICONS_READY`, `OEM_ICONS_EMPTY`, `OEM_ICON_ERR`, `SESSION_CONNECTED`, `SESSION_LIVENESS`, `SESSION_DISCONNECTED`, `BT_WAITING_HCI`, `BT_HCI_READY`, `BT_IAP2_CONNECTED`, `BT_RFCOMM_CLOSED`, `BT_COEX`, `BT_ACL_DISCONNECT`, `DISABLE_BLUETOOTH`, `SCREEN_SETUP`, `SCREEN_FIRST_IDR`, `SCREEN_CADENCE`, `SCREEN_CLOSED`, `CARPLAY_OPEN_AUDIO`, `CARPLAY_CLOSE_AUDIO`, `AUDIO_RX_ERR`, `CARPLAY_AUDIO_DUCK`, `CARPLAY_AUDIO_UNDUCK`, `CARPLAY_ALT_AUDIO_STATE`, `CARPLAY_AUDIO_NAV_SPLIT`, `SET_PAIRING_MODE`, `PAIRING_MODE_SUPPRESS`, `RECONNECT_SUPPRESS`, `FORGET_DEVICE`, `CLEAR_PAIRINGS`, `DISCONNECT_SESSION`, `CONNECT_SESSION`) and column-0 `BOOT_STAGE stage=<name> ts_us=<mono_us> [detail=<token>]` markers to `stderr`. Secrets (`CPRX_PASS`, Ed25519 seeds) are **never** logged.
+Even in quiet mode (`CPRX_VERBOSE=0`), `cprxd` emits monotonic `[<secs:5>.<ms:03>s LIFE  cprxd]` lifecycle transitions (`DAEMON_START`, `CONTROL_LISTENING`, `HID_LISTENING`, `HID_FIRST_TOUCH`, `HID_FIRST_KNOB`, `HID_PARSE_ERR`, `HID_DROP_NO_SESSION`, `OEM_ICONS_READY`, `OEM_ICONS_EMPTY`, `OEM_ICON_ERR`, `SESSION_CONNECTED`, `SESSION_LIVENESS`, `SESSION_DISCONNECTED`, `BT_WAITING_HCI`, `BT_HCI_READY`, `BT_IAP2_CONNECTED`, `BT_RFCOMM_CLOSED`, `BT_COEX`, `BT_ACL_DISCONNECT`, `BT_CONTROLLER_MAP`, `DISABLE_BLUETOOTH`, `SCREEN_SETUP`, `SCREEN_FIRST_IDR`, `SCREEN_CADENCE`, `SCREEN_CLOSED`, `CARPLAY_OPEN_AUDIO`, `CARPLAY_CLOSE_AUDIO`, `AUDIO_RX_ERR`, `CARPLAY_AUDIO_DUCK`, `CARPLAY_AUDIO_UNDUCK`, `CARPLAY_ALT_AUDIO_STATE`, `CARPLAY_AUDIO_NAV_SPLIT`, `SET_PAIRING_MODE`, `PAIRING_MODE_SUPPRESS`, `RECONNECT_SUPPRESS`, `FORGET_DEVICE`, `CLEAR_PAIRINGS`, `DISCONNECT_SESSION`, `CONNECT_SESSION`) and column-0 `BOOT_STAGE stage=<name> ts_us=<mono_us> [detail=<token>]` markers to `stderr`. Secrets (`CPRX_PASS`, Ed25519 seeds) are **never** logged.
 
 ### 8.2 Bounded ~64 KiB In-Memory Ring Flight Recorder (`SIGUSR1` / `DumpDiag`)
 

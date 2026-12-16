@@ -178,6 +178,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_pair_verify_ok(&self, controller_id: &str) {
         log::emit_boot_stage("pair_verify_ok", Some(controller_id));
+        self.state.associate_verified_controller(controller_id);
         self.state.pause_bt_paging(Duration::from_secs(10));
     }
 

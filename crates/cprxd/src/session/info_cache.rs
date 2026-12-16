@@ -67,6 +67,7 @@ impl SharedRuntimeState {
             right_hand_drive: self.cfg.right_hand_drive,
             display_width: self.cfg.display_width,
             display_height: self.cfg.display_height,
+            display_features: self.cfg.display_features,
             max_fps: self.cfg.max_fps,
             primary_input_device: self.cfg.primary_input as u8,
             hid_multitouch: self.cfg.hid_mt,

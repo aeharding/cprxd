@@ -947,17 +947,27 @@ pub mod dbus_impl {
             self.request_disconnect(mac, clear_cache);
         }
 
-        /// Handles `ClearPairings`: clears `bt-last.txt`, in-memory `last_connected_mac`, and all
-        /// suppression state WITHOUT arming a blank `(user_disconnected=true, suppressed_mac=None)`
-        /// trap that would reject future inbound `Profile1.NewConnection` attempts, pauses paging
-        /// briefly while bonds are removed, and disconnects any currently connected BT ACL.
+        /// Handles `ClearPairings` (and `ForgetDevice` when removing the last remaining pairing):
+        /// clears `bt-last.txt`, in-memory `last_connected_mac`, and all suppression state
+        /// WITHOUT arming a blank `(user_disconnected=true, suppressed_mac=None)` trap that would
+        /// reject future inbound `Profile1.NewConnection` attempts, pauses paging briefly while
+        /// bonds are removed, and disconnects any currently connected BT ACL.
         pub fn clear_all_pairings_disconnect(&self) {
+            self.clear_all_pairings_disconnect_peer(None);
+        }
+
+        /// Variant of [`Self::clear_all_pairings_disconnect`] targeting an explicit `target_mac`
+        /// when known (falling back to in-memory `last_connected_mac` / `bt-last.txt`).
+        pub fn clear_all_pairings_disconnect_peer(&self, target_mac: Option<String>) {
             let now = Instant::now();
-            let active_mac = self
+            let last_mem = self
                 .last_connected_mac
                 .lock()
                 .ok()
-                .and_then(|mut g| g.take())
+                .and_then(|mut g| g.take());
+            let active_mac = target_mac
+                .filter(|m| parse_mac(m).is_some())
+                .or(last_mem)
                 .or_else(|| read_bt_last(&self.bt_cache_path));
             clear_bt_last(&self.bt_cache_path);
             if let Ok(mut p) = self.explicit_pairing_until.lock() {

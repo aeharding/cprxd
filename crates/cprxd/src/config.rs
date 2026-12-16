@@ -10,6 +10,7 @@
 //! Redacts Wi-Fi passphrase in `Debug` and fails closed on `CPRX_BENCH_GPS`
 //! (only exact `"1"` enables bench mock GNSS).
 
+use cprx_rtsp::info::DISPLAY_FEATURES_DEFAULT;
 use std::env;
 use std::fmt;
 use std::path::PathBuf;
@@ -94,6 +95,7 @@ pub struct EnvConfig {
     pub bt_coex_mode: BtCoexMode,
     pub display_width: u16,
     pub display_height: u16,
+    pub display_features: u32,
     pub primary_input: PrimaryInput,
     pub iface: String,
     pub ssid: String,
@@ -148,6 +150,7 @@ impl fmt::Debug for EnvConfig {
             .field("bt_coex_mode", &self.bt_coex_mode)
             .field("display_width", &self.display_width)
             .field("display_height", &self.display_height)
+            .field("display_features", &self.display_features)
             .field("primary_input", &self.primary_input)
             .field("iface", &self.iface)
             .field("ssid", &self.ssid)
@@ -222,6 +225,21 @@ fn parse_dimension(raw: &str, min: u16, max: u16, name: &str) -> Result<u16, Str
     Ok(v)
 }
 
+/// Parses `CPRX_DISPLAY_FEATURES` (decimal or `0x`-prefixed hex bitmask in `1..=0xFFFF`).
+pub fn parse_display_features(raw: &str) -> Option<u32> {
+    let s = raw.trim();
+    let v = if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        s.parse::<u32>().ok()?
+    };
+    if (1..=0xFFFF).contains(&v) {
+        Some(v)
+    } else {
+        None
+    }
+}
+
 impl EnvConfig {
     pub fn from_env() -> Self {
         let run_dir = PathBuf::from(
@@ -249,6 +267,9 @@ impl EnvConfig {
         let display_height = env_var("CPRX_HEIGHT")
             .and_then(|s| parse_dimension(&s, MIN_HEIGHT, MAX_HEIGHT, "CPRX_HEIGHT").ok())
             .unwrap_or(DEFAULT_HEIGHT);
+        let display_features = env_var("CPRX_DISPLAY_FEATURES")
+            .and_then(|s| parse_display_features(&s))
+            .unwrap_or(DISPLAY_FEATURES_DEFAULT);
 
         let primary_input = match env_var("CPRX_PRIMARY_INPUT").as_deref() {
             Some("touch") => PrimaryInput::TouchScreen,
@@ -295,6 +316,7 @@ impl EnvConfig {
             bt_coex_mode,
             display_width,
             display_height,
+            display_features,
             primary_input,
             iface: env_var("CPRX_IFACE").unwrap_or_else(|| "wlan0".into()),
             ssid: env_var("CPRX_SSID").unwrap_or_else(|| "CarPlay-AP".into()),
@@ -566,6 +588,20 @@ mod tests {
     }
 
     #[test]
+    fn parse_display_features_accepts_decimal_and_hex_and_rejects_zero_or_invalid() {
+        assert_eq!(DISPLAY_FEATURES_DEFAULT, 0x0A);
+        assert_eq!(parse_display_features("10"), Some(10));
+        assert_eq!(parse_display_features("0x0A"), Some(10));
+        assert_eq!(parse_display_features(" 0X0e "), Some(14));
+        assert_eq!(parse_display_features("8"), Some(8));
+        assert_eq!(parse_display_features("0"), None);
+        assert_eq!(parse_display_features("0x0"), None);
+        assert_eq!(parse_display_features("0x10000"), None);
+        assert_eq!(parse_display_features("bogus"), None);
+        assert_eq!(parse_display_features(""), None);
+    }
+
+    #[test]
     fn cli_flags_configure_sidecar_sockets_coex_geometry_and_bose() {
         let mut cfg = EnvConfig::from_env();
         assert_eq!(cfg.run_dir, PathBuf::from("/run/cprxd"));
@@ -575,6 +611,7 @@ mod tests {
         assert!(!cfg.advertise_aac_lc);
         assert_eq!(cfg.bt_coex_mode, BtCoexMode::Auto);
         assert_eq!((cfg.display_width, cfg.display_height), (800, 480));
+        assert_eq!(cfg.display_features, 10);
 
         let args: Vec<String> = [
             "--run-dir",

@@ -326,6 +326,15 @@ impl PairingStore {
         self.controllers.len()
     }
 
+    /// Returns the sole paired controller ID when exactly one controller is stored.
+    pub fn single_controller_id(&self) -> Option<&str> {
+        if self.controllers.len() == 1 {
+            Some(self.controllers[0].0.as_str())
+        } else {
+            None
+        }
+    }
+
     /// Case-insensitive controller ID lookup (iOS may send uppercase or lowercase RFC 4122 UUIDs).
     pub fn find_controller(&self, id: &str) -> Option<VerifyingKey> {
         let (_, pk) = self

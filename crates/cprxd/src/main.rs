@@ -303,7 +303,7 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} bluez_dbus={} iface={} hci={} channel={} ssid={:?} rtsp_port={} geom={}x{} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} alsa_dev={} aac_lc={} bose_nav_split={} bt_agent={} bt_disc={}",
+        "version={} neon={} bluez_dbus={} iface={} hci={} channel={} ssid={:?} rtsp_port={} geom={}x{} disp_feat=0x{:x} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} alsa_dev={} aac_lc={} bose_nav_split={} bt_agent={} bt_disc={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg!(all(target_os = "linux", feature = "bluez-dbus")),
@@ -314,6 +314,7 @@ fn main() -> ExitCode {
         cfg.rtsp_port,
         cfg.display_width,
         cfg.display_height,
+        cfg.display_features,
         cfg.bt_coex_mode,
         cfg.run_dir.display(),
         cfg.vpu_stream_sock.display(),
@@ -633,6 +634,7 @@ fn main() -> ExitCode {
                     cprx_info!("BT active page sent to {peer_mac}");
                 }
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::AclConnected { peer_mac } => {
+                    state_bt.record_bt_peer_mac(&peer_mac);
                     log::emit_boot_stage("iap2_connected", Some(&peer_mac));
                     log::emit_boot_stage("bt_acl_connected", Some(&peer_mac));
                     cprx_life!("BT_IAP2_CONNECTED", "peer_mac={peer_mac}");
@@ -672,6 +674,7 @@ fn main() -> ExitCode {
                             log::emit_boot_stage("iap2_auth_ok", Some(&peer_mac));
                         }
                         cprx_iap2::control::Iap2Event::WifiCredentialsSent => {
+                            state_bt.record_bt_peer_mac(&peer_mac);
                             log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
                             // Pause BT paging 8 s, boost mDNS, wait directly for RFCOMM close
                             // (bounded at 550 ms), then synchronously disconnect BT ACL & wait up

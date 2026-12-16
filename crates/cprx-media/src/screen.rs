@@ -600,6 +600,13 @@ where
     thread::Builder::new()
         .name("cprx-screen".into())
         .spawn(move || {
+            // Gently elevate video decrypt/VPU-handoff thread priority on Linux if permitted
+            // (below ALSA mixer -15, above background tasks on dual-core embedded CPUs).
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, -10);
+            }
+
             let mut stream = loop {
                 if stop.load(Ordering::Relaxed) {
                     return;

@@ -22,6 +22,14 @@ pub const FMT_OPUS_16000_MONO: u64 = 1 << 28;
 pub const FMT_OPUS_24000_MONO: u64 = 1 << 29;
 pub const FMT_OPUS_48000_MONO: u64 = 1 << 30;
 
+// Display capability bitmask (`displays[0].features`, docs/WIRE_SPEC.md §8.2)
+pub const DISPLAY_FEATURE_KNOBS: u32 = 1 << 1; // 0x02
+pub const DISPLAY_FEATURE_LOWFI_TOUCH: u32 = 1 << 2; // 0x04
+pub const DISPLAY_FEATURE_HIGHFI_TOUCH: u32 = 1 << 3; // 0x08
+/// Default `displays[0].features` bitmask: `KNOBS (0x02) | HIGHFI_TOUCH (0x08) = 0x0A` (10).
+/// Omits conflicting `LOWFI_TOUCH (0x04)` so iOS classifies touch input strictly as high-fidelity.
+pub const DISPLAY_FEATURES_DEFAULT: u32 = DISPLAY_FEATURE_KNOBS | DISPLAY_FEATURE_HIGHFI_TOUCH;
+
 #[derive(Debug, Clone)]
 pub struct OemIconInfo {
     pub width_px: u16,
@@ -46,6 +54,7 @@ pub struct AccessoryInfoConfig {
     pub right_hand_drive: bool,
     pub display_width: u16,
     pub display_height: u16,
+    pub display_features: u32,
     pub max_fps: u8,
     pub primary_input_device: u8,
     pub hid_multitouch: bool,
@@ -357,7 +366,14 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
                 ("widthPhysical", Plist::UInt(phys_w)),
                 ("heightPhysical", Plist::UInt(phys_h)),
                 ("maxFPS", Plist::UInt(u64::from(cfg.max_fps))),
-                ("features", Plist::UInt(14)), // KNOBS | LOWFI_TOUCH | HIGHFI_TOUCH
+                (
+                    "features",
+                    Plist::UInt(u64::from(if cfg.display_features == 0 {
+                        DISPLAY_FEATURES_DEFAULT
+                    } else {
+                        cfg.display_features
+                    })),
+                ), // Default 0x0A (10): KNOBS | HIGHFI_TOUCH
                 (
                     "primaryInputDevice",
                     Plist::UInt(u64::from(cfg.primary_input_device)),
@@ -446,6 +462,7 @@ mod tests {
             right_hand_drive: false,
             display_width: 800,
             display_height: 480,
+            display_features: DISPLAY_FEATURES_DEFAULT,
             max_fps: 60,
             primary_input_device: 3,
             hid_multitouch: true,
@@ -501,7 +518,54 @@ mod tests {
             disp.get("primaryInputDevice").and_then(Plist::as_u64),
             Some(3)
         );
-        assert_eq!(disp.get("features").and_then(Plist::as_u64), Some(14));
+        assert_eq!(
+            disp.get("features").and_then(Plist::as_u64),
+            Some(u64::from(DISPLAY_FEATURES_DEFAULT))
+        );
+        assert_eq!(disp.get("features").and_then(Plist::as_u64), Some(10));
+    }
+
+    #[test]
+    fn info_bplist_respects_display_features_override_and_falls_back_from_zero() {
+        let mut cfg = AccessoryInfoConfig {
+            device_id_mac: "02:11:22:33:44:56".into(),
+            bt_mac: "02:11:22:33:44:55".into(),
+            features: 0x0000_0061_4444_0380,
+            status_flags: 0x04,
+            model: "CarPlay".into(),
+            name: "CarPlay".into(),
+            source_version: "320.20".into(),
+            protocol_version: "1.0".into(),
+            pi_uuid: "11111111-2222-4333-8444-555555555555".into(),
+            pk_bytes: [0xAB; 32],
+            night_mode: false,
+            right_hand_drive: false,
+            display_width: 800,
+            display_height: 480,
+            display_features: DISPLAY_FEATURE_HIGHFI_TOUCH,
+            max_fps: 60,
+            primary_input_device: 3,
+            hid_multitouch: true,
+            knob_profile: KnobProfile::Full,
+            oem_icon_label: "Car".into(),
+            oem_icons: Vec::new(),
+            advertise_aac_lc: false,
+            advertise_opus: true,
+        };
+        let pl = build_info_plist(&cfg);
+        let disp = &pl.get("displays").and_then(Plist::as_array).unwrap()[0];
+        assert_eq!(disp.get("features").and_then(Plist::as_u64), Some(8));
+
+        cfg.display_features = 0;
+        let pl_default = build_info_plist(&cfg);
+        let disp_default = &pl_default
+            .get("displays")
+            .and_then(Plist::as_array)
+            .unwrap()[0];
+        assert_eq!(
+            disp_default.get("features").and_then(Plist::as_u64),
+            Some(10)
+        );
     }
 
     #[test]
@@ -521,6 +585,7 @@ mod tests {
             right_hand_drive: false,
             display_width: 800,
             display_height: 480,
+            display_features: DISPLAY_FEATURES_DEFAULT,
             max_fps: 60,
             primary_input_device: 3,
             hid_multitouch: true,

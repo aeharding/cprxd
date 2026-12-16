@@ -1154,3 +1154,149 @@ fn post_creds_rfcomm_waiter_wakes_immediately_and_isolates_generations() {
     assert!(t3.elapsed() >= Duration::from_millis(30));
     assert!(t3.elapsed() < Duration::from_millis(200));
 }
+
+#[test]
+fn forget_device_prunes_hap_controller_via_bt_map_and_single_controller_fallback() {
+    use super::bt_map::{BtControllerMap, map_path_for_homekit};
+
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-forget-hap-map-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    let map_path = map_path_for_homekit(&cfg.homekit_path);
+
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let cid_b = "22222222-2222-4222-8222-222222222222";
+    let mac_a = "AA:BB:CC:DD:EE:01";
+    let mac_b = "AA:BB:CC:DD:EE:02";
+    let mac_unpaired = "AA:BB:CC:DD:EE:99";
+
+    let mut store_init = PairingStore::load_or_init(&cfg.homekit_path).unwrap();
+    let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
+        .unwrap()
+        .public_key_bytes();
+    let pk_b = PairingStore::generate_fresh(dir.join("kb.bin"))
+        .unwrap()
+        .public_key_bytes();
+    store_init.upsert_controller(cid_a.into(), pk_a).unwrap();
+    store_init.upsert_controller(cid_b.into(), pk_b).unwrap();
+    // Binary homekit.bin stays exact 102 + 49 * 2 = 200 bytes
+    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 200);
+
+    let store = Arc::new(Mutex::new(store_init));
+    let st = SharedRuntimeState::new(
+        cfg.clone(),
+        Arc::new(AtomicBool::new(false)),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        Arc::clone(&store),
+        ActiveSessionControl::new(),
+    );
+    let rtsp_cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+
+    // 1) Pair-Verify associates each phone's BT MAC -> HAP controller_id in bt-controller-map.txt
+    //    without altering homekit.bin binary size.
+    st.record_bt_peer_mac(mac_a);
+    rtsp_cb.on_pair_verify_ok(cid_a);
+    st.record_bt_peer_mac(mac_b);
+    rtsp_cb.on_pair_verify_ok(cid_b);
+    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 200);
+    let map = BtControllerMap::load(&map_path).unwrap();
+    assert_eq!(map.lookup_by_mac(mac_a).as_deref(), Some(cid_a));
+    assert_eq!(map.lookup_by_mac(mac_b).as_deref(), Some(cid_b));
+
+    // Direct Wi-Fi reconnect from Phone A (without fresh BT ACL, while bt-last.txt points to
+    // Phone B) must NOT overwrite Phone B's mapping!
+    cprx_iap2::bt_cache::write_bt_last(&cfg.bt_cache_path, mac_b).unwrap();
+    *st.last_bt_peer_mac.lock().unwrap() = None;
+    rtsp_cb.on_pair_verify_ok(cid_a);
+    let map_after_wifi = BtControllerMap::load(&map_path).unwrap();
+    assert_eq!(map_after_wifi.lookup_by_mac(mac_a).as_deref(), Some(cid_a));
+    assert_eq!(map_after_wifi.lookup_by_mac(mac_b).as_deref(), Some(cid_b));
+
+    // 2) ForgetDevice { bt_mac: Some(mac_a), controller_id: None } prunes ONLY Phone A's HAP key,
+    //    shrinks homekit.bin 200 B -> 151 B, keeps Phone B intact, and suppresses auto-reconnect.
+    st.handle_continuity_command(ContinuityCommand::ForgetDevice {
+        bt_mac: Some(mac_a.to_ascii_lowercase()),
+        controller_id: None,
+    });
+    assert_eq!(store.lock().unwrap().paired_count(), 1);
+    assert!(store.lock().unwrap().find_controller(cid_a).is_none());
+    assert!(store.lock().unwrap().find_controller(cid_b).is_some());
+    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 151);
+    assert!(st.is_user_disconnected());
+    let map_after_a = BtControllerMap::load(&map_path).unwrap();
+    assert_eq!(map_after_a.lookup_by_mac(mac_a), None);
+    assert_eq!(map_after_a.lookup_by_mac(mac_b).as_deref(), Some(cid_b));
+
+    // 3) Forgetting an unrelated BT-only phone when the sole HAP controller is explicitly mapped
+    //    to Phone B must NOT wipe Phone B's HAP key!
+    st.handle_continuity_command(ContinuityCommand::ForgetDevice {
+        bt_mac: Some(mac_unpaired.into()),
+        controller_id: None,
+    });
+    assert_eq!(store.lock().unwrap().paired_count(), 1);
+    assert!(store.lock().unwrap().find_controller(cid_b).is_some());
+    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 151);
+
+    // 4) Forgetting Phone B removes the last HAP controller (151 B -> 102 B), unlinks
+    //    bt-controller-map.txt, and clears user_disconnected so no blank suppression trap remains!
+    st.handle_continuity_command(ContinuityCommand::ForgetDevice {
+        bt_mac: Some(mac_b.into()),
+        controller_id: None,
+    });
+    assert_eq!(store.lock().unwrap().paired_count(), 0);
+    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 102);
+    assert!(!map_path.exists());
+    assert!(!st.is_user_disconnected());
+    assert!(!st.is_mdns_autoconnect_suppressed());
+
+    // 5) Legacy pre-map single-controller fallback: 1 controller in homekit.bin (151 B), ZERO
+    //    bt-controller-map.txt on disk -> ForgetDevice { bt_mac: Some(...), controller_id: None }
+    //    prunes the sole HAP key cleanly down to 102 B and clears suppression!
+    store
+        .lock()
+        .unwrap()
+        .upsert_controller(cid_a.into(), pk_a)
+        .unwrap();
+    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 151);
+    assert!(!map_path.exists());
+    st.handle_continuity_command(ContinuityCommand::ForgetDevice {
+        bt_mac: Some(mac_a.into()),
+        controller_id: None,
+    });
+    assert_eq!(store.lock().unwrap().paired_count(), 0);
+    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 102);
+    assert!(!st.is_user_disconnected());
+    assert!(!st.is_mdns_autoconnect_suppressed());
+    let reloaded = PairingStore::load_existing(&cfg.homekit_path).unwrap();
+    assert_eq!(reloaded.paired_count(), 0);
+
+    // 6) ClearPairings removes bt-controller-map.txt too.
+    store
+        .lock()
+        .unwrap()
+        .upsert_controller(cid_a.into(), pk_a)
+        .unwrap();
+    st.record_bt_peer_mac(mac_a);
+    rtsp_cb.on_pair_verify_ok(cid_a);
+    assert!(map_path.exists());
+    st.handle_continuity_command(ContinuityCommand::ClearPairings);
+    assert!(!map_path.exists());
+    assert_eq!(store.lock().unwrap().paired_count(), 0);
+    assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 102);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
