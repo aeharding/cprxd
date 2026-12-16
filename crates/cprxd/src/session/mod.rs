@@ -344,6 +344,7 @@ pub struct SharedRuntimeState {
     last_suppress_log: Mutex<Option<Instant>>,
     live_device_name: Mutex<Option<String>>,
     phone_time: Mutex<PhoneTimeTracker>,
+    mfi_provider: Mutex<Option<Arc<dyn cprx_mfi::MfiProvider>>>,
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
     pub bt_ctl: Mutex<Option<cprx_iap2::bluez::dbus_impl::BluezControl>>,
 }
@@ -419,9 +420,27 @@ impl SharedRuntimeState {
             last_suppress_log: Mutex::new(None),
             live_device_name: Mutex::new(None),
             phone_time: Mutex::new(PhoneTimeTracker::default()),
+            mfi_provider: Mutex::new(None),
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             bt_ctl: Mutex::new(None),
         })
+    }
+
+    pub fn set_mfi_provider(&self, mfi: Arc<dyn cprx_mfi::MfiProvider>) {
+        if let Ok(mut g) = self.mfi_provider.lock() {
+            *g = Some(mfi);
+        }
+    }
+
+    /// Lock-free fast-path retry to persist `mfi-cert.bin` once storage transitions from
+    /// early-boot read-only (`EROFS`) to read-write. No-op once already persisted or cached.
+    pub fn try_persist_mfi_cert_cache(&self) {
+        let mfi = self.mfi_provider.lock().ok().and_then(|g| g.clone());
+        if let Some(mfi) = mfi
+            && mfi.try_persist_cert_cache()
+        {
+            cprx_life!("MFI_CERT_CACHE_SAVED", "path={:?}", self.cfg.mfi_cert_cache);
+        }
     }
 
     pub fn reset_hid_session_flags(&self) {

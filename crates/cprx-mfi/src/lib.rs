@@ -113,6 +113,12 @@ pub trait MfiProvider: Send + Sync {
     fn chip_info(&self) -> MfiChipInfo;
     fn certificate_der(&self) -> &[u8];
     fn sign_challenge(&self, challenge: &[u8]) -> Result<Vec<u8>, MfiError>;
+    /// Lock-free fast-path retry to persist the hardware-verified DER cert cache (`mfi-cert.bin`)
+    /// once persistent storage transitions from early-boot read-only (`EROFS`) to read-write.
+    /// Returns `true` iff the cache file was newly persisted on this call; no-op once persisted.
+    fn try_persist_cert_cache(&self) -> bool {
+        false
+    }
 }
 
 /// Boot-once cached, mutex-serialized MFi 2.0C driver.
@@ -121,6 +127,8 @@ pub struct CachedMfi<B: MfiBus> {
     info: MfiChipInfo,
     cert_der: Vec<u8>,
     cert_from_disk_cache: bool,
+    cert_cache_path: Option<PathBuf>,
+    cert_cache_persisted: std::sync::atomic::AtomicBool,
 }
 
 const MFI_CERT_CACHE_MAGIC: &[u8; 4] = b"MFI1";
@@ -282,7 +290,8 @@ impl<B: MfiBus> CachedMfi<B> {
 
     /// Probes chip metadata (~10 ms) and either reuses the verified disk-cached factory DER cert
     /// (skipping the ~236 ms 8-page I2C read on steady-state cold boots!) or reads all pages over
-    /// I2C and persists them best-effort (tolerating read-only boot filesystems cleanly).
+    /// I2C and persists them best-effort (tolerating read-only boot filesystems cleanly, and
+    /// arming lock-free lazy retry via [`MfiProvider::try_persist_cert_cache`] once storage is RW).
     pub fn init_with_cert_cache(
         mut bus: B,
         cert_cache_path: Option<&Path>,
@@ -296,23 +305,32 @@ impl<B: MfiBus> CachedMfi<B> {
                 info,
                 cert_der,
                 cert_from_disk_cache: true,
+                cert_cache_path: Some(cache_path.to_path_buf()),
+                cert_cache_persisted: std::sync::atomic::AtomicBool::new(true),
             });
         }
         let cert_der = read_certificate_pages(&mut bus, info.cert_len)?;
-        if let Some(cache_path) = cert_cache_path {
-            // Best-effort persist: ignore EROFS or transient FS errors so RO boot never fails MFi!
-            let _ = save_cached_mfi_cert(cache_path, &info, &cert_der);
-        }
+        let persisted = match cert_cache_path {
+            Some(cache_path) => save_cached_mfi_cert(cache_path, &info, &cert_der).is_ok(),
+            None => true,
+        };
         Ok(Self {
             bus: Mutex::new(bus),
             info,
             cert_der,
             cert_from_disk_cache: false,
+            cert_cache_path: cert_cache_path.map(Path::to_path_buf),
+            cert_cache_persisted: std::sync::atomic::AtomicBool::new(persisted),
         })
     }
 
     pub fn cert_from_disk_cache(&self) -> bool {
         self.cert_from_disk_cache
+    }
+
+    pub fn cert_cache_persisted(&self) -> bool {
+        self.cert_cache_persisted
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     pub fn into_shared(self) -> Arc<dyn MfiProvider>
@@ -336,11 +354,38 @@ impl<B: MfiBus> MfiProvider for CachedMfi<B> {
         if challenge.is_empty() || challenge.len() > MFI_CHALLENGE_MAX_BYTES {
             return Err(MfiError::InvalidChallengeLength(challenge.len()));
         }
-        let mut bus = self
-            .bus
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        sign_challenge_on_bus(&mut *bus, challenge)
+        let sig = {
+            let mut bus = self
+                .bus
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            sign_challenge_on_bus(&mut *bus, challenge)?
+        };
+        // Opportunistically persist deferred cert cache if startup hit early-boot EROFS.
+        let _ = self.try_persist_cert_cache();
+        Ok(sig)
+    }
+
+    fn try_persist_cert_cache(&self) -> bool {
+        if self
+            .cert_cache_persisted
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return false;
+        }
+        let Some(ref cache_path) = self.cert_cache_path else {
+            self.cert_cache_persisted
+                .store(true, std::sync::atomic::Ordering::Release);
+            return false;
+        };
+        match save_cached_mfi_cert(cache_path, &self.info, &self.cert_der) {
+            Ok(wrote) => {
+                self.cert_cache_persisted
+                    .store(true, std::sync::atomic::Ordering::Release);
+                wrote
+            }
+            Err(_) => false,
+        }
     }
 }
 
@@ -553,6 +598,11 @@ impl MfiProvider for LazyMfiProvider {
             Ok(p) => p.sign_challenge(challenge),
             Err(msg) => Err(MfiError::Io(msg)),
         }
+    }
+
+    fn try_persist_cert_cache(&self) -> bool {
+        // Non-blocking: only persist if MFi startup has already finished cleanly.
+        self.ready.get().is_some_and(|p| p.try_persist_cert_cache())
     }
 }
 
@@ -1803,6 +1853,39 @@ mod tests {
                 .map(sign_poll_wait)
                 .sum::<Duration>();
         assert!(total_budget >= Duration::from_millis(1_000));
+
+        // 7) Deferred retry after early-RO / failed startup save: place a regular file blocking
+        //    parent creation (fails even as root inside Docker!), verify init succeeds with
+        //    cert_cache_persisted=false, then unblock directory and verify try_persist_cert_cache()
+        //    persists atomically ONCE and becomes a zero-I/O no-op thereafter.
+        let ro_slot = dir.join("deferred-parent");
+        fs::write(&ro_slot, b"blocker").unwrap();
+        let deferred_cache = ro_slot.join("mfi-cert.bin");
+        let mfi_def = CachedMfi::init_with_cert_cache(make_bus(), Some(&deferred_cache)).unwrap();
+        assert!(!mfi_def.cert_from_disk_cache());
+        assert!(!mfi_def.cert_cache_persisted());
+        assert!(!mfi_def.try_persist_cert_cache());
+        assert!(!mfi_def.cert_cache_persisted());
+
+        fs::remove_file(&ro_slot).unwrap();
+        fs::create_dir_all(&ro_slot).unwrap();
+        assert!(mfi_def.try_persist_cert_cache());
+        assert!(mfi_def.cert_cache_persisted());
+        assert!(deferred_cache.exists());
+        let def_meta1 = fs::metadata(&deferred_cache).unwrap();
+
+        // Repeat call is a lock-free no-op returning false and preserving inode
+        assert!(!mfi_def.try_persist_cert_cache());
+        let def_meta2 = fs::metadata(&deferred_cache).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(def_meta1.ino(), def_meta2.ino());
+        }
+        assert_eq!(
+            load_cached_mfi_cert(&deferred_cache, &mfi_def.chip_info()).as_deref(),
+            Some(cert.as_slice())
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

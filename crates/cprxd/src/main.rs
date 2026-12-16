@@ -407,6 +407,9 @@ fn main() -> ExitCode {
         Arc::clone(&store),
         session_ctl.clone(),
     );
+    if let Some(ref mfi_arc) = mfi {
+        state.set_mfi_provider(Arc::clone(mfi_arc));
+    }
 
     // 1. Start Direct-RFCOMM cold-boot fast path + BlueZ D-Bus manager FIRST (fires within
     //    ~5–15 ms of DAEMON_START before mixer/HID/RTSP/mDNS and without waiting on dbus-daemon!)
@@ -443,6 +446,7 @@ fn main() -> ExitCode {
                     );
                 }
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::ProfilesReady => {
+                    state_bt.try_persist_mfi_cert_cache();
                     log::emit_boot_stage("bluez_profiles_ready", None);
                 }
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::AdapterPairingWindow { active } => {

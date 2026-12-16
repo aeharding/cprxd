@@ -762,6 +762,45 @@ impl DisconnectHoldState {
     }
 }
 
+/// Bounded in-memory guard recording `(peer_mac, rfcomm_channel)` pairs that returned
+/// `ECONNREFUSED` (`ChannelRefused`) during direct `BTPROTO_RFCOMM` dial.
+/// Prevents re-dialing a stale cached channel if `bt-rfcomm-channels.txt` could not be pruned
+/// on disk yet (e.g., early read-only boot `EROFS`); cleared for `peer_mac` as soon as BlueZ
+/// `Profile1.NewConnection` learns a fresh channel or on `ClearPairings` / `ForgetDevice`.
+#[derive(Debug, Default)]
+pub struct RefusedRfcommCache {
+    entries: Vec<(String, u8)>,
+}
+
+impl RefusedRfcommCache {
+    const MAX_ENTRIES: usize = 16;
+
+    pub fn record_refused(&mut self, peer_mac: &str, channel: u8) {
+        let up = peer_mac.to_ascii_uppercase();
+        if self.entries.iter().any(|(m, c)| m == &up && *c == channel) {
+            return;
+        }
+        if self.entries.len() >= Self::MAX_ENTRIES {
+            self.entries.remove(0);
+        }
+        self.entries.push((up, channel));
+    }
+
+    pub fn is_refused(&self, peer_mac: &str, channel: u8) -> bool {
+        let up = peer_mac.to_ascii_uppercase();
+        self.entries.iter().any(|(m, c)| m == &up && *c == channel)
+    }
+
+    pub fn clear_peer(&mut self, peer_mac: &str) {
+        let up = peer_mac.to_ascii_uppercase();
+        self.entries.retain(|(m, _)| m != &up);
+    }
+
+    pub fn clear_all(&mut self) {
+        self.entries.clear();
+    }
+}
+
 #[cfg(feature = "bluez-dbus")]
 pub mod dbus_impl {
     use crate::bt_cache::{
@@ -915,6 +954,7 @@ pub mod dbus_impl {
         disconnect_req: DisconnectReqSlot,
         disable_bt_for_session: Arc<AtomicBool>,
         pager: Arc<Mutex<super::BtPagerState>>,
+        refused_rfcomm: Arc<Mutex<super::RefusedRfcommCache>>,
         on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
     }
 
@@ -1050,6 +1090,11 @@ pub mod dbus_impl {
                 .or_else(|| read_bt_last(&self.bt_cache_path));
             if clear_cache {
                 clear_bt_last(&self.bt_cache_path);
+                if let Some(ref peer) = resolved_before_clear
+                    && let Ok(mut rc) = self.refused_rfcomm.lock()
+                {
+                    rc.clear_peer(peer);
+                }
                 if let Ok(mut g) = self.last_connected_mac.lock() {
                     *g = None;
                 }
@@ -1214,6 +1259,9 @@ pub mod dbus_impl {
                 .or_else(|| read_bt_last(&self.bt_cache_path));
             clear_bt_last(&self.bt_cache_path);
             clear_bt_rfcomm_channels(&bt_rfcomm_channels_path(&self.bt_cache_path));
+            if let Ok(mut rc) = self.refused_rfcomm.lock() {
+                rc.clear_all();
+            }
             if let Ok(mut p) = self.explicit_pairing_until.lock() {
                 *p = None;
             }
@@ -1632,6 +1680,7 @@ pub mod dbus_impl {
         active_rfcomm: Arc<AtomicBool>,
         page_in_flight: Arc<AtomicBool>,
         pager: Arc<Mutex<super::BtPagerState>>,
+        refused_rfcomm: Arc<Mutex<super::RefusedRfcommCache>>,
         on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
     ) {
         let Some(peer_mac) = read_bt_last(&cfg.bt_cache_path) else {
@@ -1644,6 +1693,13 @@ pub mod dbus_impl {
         let Some(channel) = read_bt_rfcomm_channel(&channels_path, &peer_mac) else {
             return;
         };
+        if refused_rfcomm
+            .lock()
+            .map(|rc| rc.is_refused(&peer_mac, channel))
+            .unwrap_or(false)
+        {
+            return;
+        }
 
         let is_suppressed = || {
             let now = Instant::now();
@@ -1682,7 +1738,10 @@ pub mod dbus_impl {
             &stop,
             Duration::from_millis(1_500),
         ) {
-            Ok(info) => {
+            Ok((info, warnings)) => {
+                for w in warnings {
+                    on_status(BtStatusEvent::Error(w));
+                }
                 let adapter_str = format_mac(&info.adapter_mac);
                 if let Ok(mut g) = adapter_mac_state.lock() {
                     *g = (adapter_str.clone(), info.adapter_mac);
@@ -1747,6 +1806,9 @@ pub mod dbus_impl {
                 );
             }
             DirectRfcommOutcome::ChannelRefused => {
+                if let Ok(mut rc) = refused_rfcomm.lock() {
+                    rc.record_refused(&peer_mac, channel);
+                }
                 if let Err(e) = remove_bt_rfcomm_channel(&channels_path, &peer_mac)
                     && !is_read_only_fs_err(&e)
                 {
@@ -1804,6 +1866,7 @@ pub mod dbus_impl {
         let disconnect_req: DisconnectReqSlot = Arc::new(Mutex::new(None));
         let disable_bt_for_session = Arc::new(AtomicBool::new(false));
         let pager = Arc::new(Mutex::new(super::BtPagerState::new(Instant::now())));
+        let refused_rfcomm = Arc::new(Mutex::new(super::RefusedRfcommCache::default()));
         let active_rfcomm = Arc::new(AtomicBool::new(false));
         let page_in_flight = Arc::new(AtomicBool::new(false));
         let initial_adapter_mac = cfg
@@ -1827,6 +1890,7 @@ pub mod dbus_impl {
             disconnect_req: Arc::clone(&disconnect_req),
             disable_bt_for_session: Arc::clone(&disable_bt_for_session),
             pager: Arc::clone(&pager),
+            refused_rfcomm: Arc::clone(&refused_rfcomm),
             on_status: Arc::clone(&on_status),
         };
 
@@ -1846,13 +1910,14 @@ pub mod dbus_impl {
             let rf_d = Arc::clone(&active_rfcomm);
             let pif_d = Arc::clone(&page_in_flight);
             let pg_d = Arc::clone(&pager);
+            let ref_d = Arc::clone(&refused_rfcomm);
             let cb_d = Arc::clone(&on_status);
             if let Err(e) = thread::Builder::new()
                 .name("cprx-bt-direct".into())
                 .spawn(move || {
                     run_direct_rfcomm_boot_fast_path(
                         cfg_d, mfi_d, stop_d, wifi_d, exp_d, pause_d, last_d, hold_d, ad_d, rf_d,
-                        pif_d, pg_d, cb_d,
+                        pif_d, pg_d, ref_d, cb_d,
                     );
                 })
             {
@@ -1881,6 +1946,7 @@ pub mod dbus_impl {
                     active_rfcomm,
                     page_in_flight,
                     pager,
+                    refused_rfcomm,
                     on_status,
                 );
             })
@@ -1932,6 +1998,7 @@ pub mod dbus_impl {
         active_rfcomm: Arc<AtomicBool>,
         page_in_flight: Arc<AtomicBool>,
         pager: Arc<Mutex<super::BtPagerState>>,
+        refused_rfcomm: Arc<Mutex<super::RefusedRfcommCache>>,
         on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
     ) {
         // Gracefully tolerate deferred `dbus-daemon` startup (e.g., host starts D-Bus + BlueZ
@@ -2197,6 +2264,7 @@ pub mod dbus_impl {
             let last_mac_c = Arc::clone(&last_connected_mac);
             let pager_c = Arc::clone(&pager);
             let hold_nc = Arc::clone(&disconnect_hold);
+            let refused_nc = Arc::clone(&refused_rfcomm);
             let bt_cache_c = cfg.bt_cache_path.clone();
 
             conn.start_receive(
@@ -2295,6 +2363,9 @@ pub mod dbus_impl {
                                         && let Some(ch) =
                                             crate::bt_mgmt::linux::get_rfcomm_peer_channel(dup_fd)
                                     {
+                                        if let Ok(mut rc) = refused_nc.lock() {
+                                            rc.clear_peer(&peer_mac);
+                                        }
                                         let ch_path = bt_rfcomm_channels_path(&bt_cache_c);
                                         if let Err(e) =
                                             write_bt_rfcomm_channel(&ch_path, &peer_mac, ch)
@@ -2306,7 +2377,7 @@ pub mod dbus_impl {
                                         }
                                     }
                                     #[cfg(not(target_os = "linux"))]
-                                    let _ = is_client_profile;
+                                    let _ = (is_client_profile, &refused_nc);
 
                                     if active_rfcomm_c
                                         .compare_exchange(
@@ -2613,6 +2684,7 @@ pub mod dbus_impl {
                     let adapter_mac_w = Arc::clone(&adapter_mac_state);
                     let last_mac_w = Arc::clone(&last_connected_mac);
                     let hold_w = Arc::clone(&disconnect_hold);
+                    let refused_w = Arc::clone(&refused_rfcomm);
                     if let Err(e) =
                         thread::Builder::new()
                             .name("cprx-bt-page".into())
@@ -2627,6 +2699,10 @@ pub mod dbus_impl {
                                 {
                                     let channels_path = bt_rfcomm_channels_path(&cfg_w.bt_cache_path);
                                     if let Some(ch) = read_bt_rfcomm_channel(&channels_path, &peer_mac)
+                                        && !refused_w
+                                            .lock()
+                                            .map(|rc| rc.is_refused(&peer_mac, ch))
+                                            .unwrap_or(false)
                                         && let Some(peer_bytes) = parse_mac(&peer_mac)
                                     {
                                         let abort_fn = || {
@@ -2686,6 +2762,9 @@ pub mod dbus_impl {
                                                 outcome = Some(super::PageAttemptOutcome::Ok);
                                             }
                                             DirectRfcommOutcome::ChannelRefused => {
+                                                if let Ok(mut rc) = refused_w.lock() {
+                                                    rc.record_refused(&peer_mac, ch);
+                                                }
                                                 if let Err(err) = remove_bt_rfcomm_channel(
                                                     &channels_path,
                                                     &peer_mac,
@@ -3239,5 +3318,25 @@ mod tests {
         assert!(late_bluez_suppress_wait_or_page(false, true));
         assert!(late_bluez_suppress_wait_or_page(true, true));
         assert!(!late_bluez_suppress_wait_or_page(false, false));
+    }
+
+    #[test]
+    fn refused_rfcomm_cache_blocks_stale_channel_until_fresh_channel_or_clear() {
+        let mut cache = RefusedRfcommCache::default();
+        assert!(!cache.is_refused("58:e2:8f:45:90:a9", 1));
+        cache.record_refused("58:e2:8f:45:90:a9", 1);
+        assert!(cache.is_refused("58:E2:8F:45:90:A9", 1));
+        assert!(!cache.is_refused("58:E2:8F:45:90:A9", 2));
+        assert!(!cache.is_refused("E4:53:41:B8:C2:05", 1));
+
+        // Dedup does not duplicate entries; other peer unaffected when clearing first peer
+        cache.record_refused("58:E2:8F:45:90:A9", 1);
+        cache.record_refused("E4:53:41:B8:C2:05", 7);
+        cache.clear_peer("58:e2:8f:45:90:a9");
+        assert!(!cache.is_refused("58:E2:8F:45:90:A9", 1));
+        assert!(cache.is_refused("E4:53:41:B8:C2:05", 7));
+
+        cache.clear_all();
+        assert!(!cache.is_refused("E4:53:41:B8:C2:05", 7));
     }
 }

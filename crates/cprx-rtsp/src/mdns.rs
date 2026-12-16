@@ -1216,9 +1216,11 @@ where
 
                 // Drain NETLINK_ROUTE socket (zero extra threads): instant wakeup on wlan0
                 // IPv4/IPv6 address ready OR STA neighbor arrival (`RTM_NEWNEIGH`).
+                // Also handle `POLLERR` (e.g., kernel `ENOBUFS` overflow) by draining `recv()`
+                // so `poll()` never busy-spins on an uncleared socket error!
                 let mut nl_wake = NetlinkRouteWake::default();
                 if let Some(ref nl) = nl_sock
-                    && (pfds[2].revents & libc::POLLIN) != 0
+                    && (pfds[2].revents & (libc::POLLIN | libc::POLLERR)) != 0
                 {
                     loop {
                         let n = unsafe {
@@ -1229,7 +1231,17 @@ where
                                 libc::MSG_DONTWAIT,
                             )
                         };
-                        if n <= 0 {
+                        if n < 0 {
+                            let err = io::Error::last_os_error();
+                            if err.raw_os_error() == Some(libc::ENOBUFS) {
+                                // Kernel dropped Netlink events -> refresh iface addresses calmly
+                                // and keep draining until EAGAIN clears the socket error queue.
+                                nl_wake.iface_addr_changed = true;
+                                continue;
+                            }
+                            break;
+                        }
+                        if n == 0 {
                             break;
                         }
                         nl_wake.merge(parse_netlink_route_events(

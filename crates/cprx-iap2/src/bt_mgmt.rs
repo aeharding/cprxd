@@ -20,10 +20,10 @@ use crate::bt_cache::BluezLinkKey;
 pub const MGMT_HDR_SIZE: usize = 6;
 pub const MGMT_OP_READ_INFO: u16 = 0x0004;
 pub const MGMT_OP_SET_POWERED: u16 = 0x0005;
+pub const MGMT_OP_SET_FAST_CONNECTABLE: u16 = 0x0008;
 pub const MGMT_OP_SET_SSP: u16 = 0x000B;
 pub const MGMT_OP_LOAD_LINK_KEYS: u16 = 0x0012;
 pub const MGMT_OP_DISCONNECT: u16 = 0x0014;
-pub const MGMT_OP_SET_FAST_CONNECTABLE: u16 = 0x001F;
 pub const MGMT_OP_SET_BREDR: u16 = 0x002A;
 pub const MGMT_OP_SET_SECURE_CONN: u16 = 0x002D;
 
@@ -448,12 +448,14 @@ pub mod linux {
     /// Ensures `hci` is powered with BR/EDR + SSP + persisted `[LinkKey]`s loaded so direct
     /// `AF_BLUETOOTH` `BTPROTO_RFCOMM` works immediately even before `dbus-daemon`/`bluetoothd`
     /// start. If `hci` is already powered, returns immediately without touching kernel link keys.
+    /// Non-fatal best-effort MGMT warnings (`SET_SECURE_CONN`, `SET_FAST_CONNECTABLE`) are
+    /// returned alongside [`MgmtControllerInfo`] so callers can log them loudly instead of swallowing.
     pub fn ensure_hci_ready_for_direct_rfcomm(
         hci: &str,
         bt_lib_dir: &Path,
         stop: &AtomicBool,
         wait_budget: Duration,
-    ) -> Result<MgmtControllerInfo, String> {
+    ) -> Result<(MgmtControllerInfo, Vec<String>), String> {
         let hci_index = parse_hci_index(hci).ok_or_else(|| format!("invalid hci name '{hci}'"))?;
         let sock = open_mgmt_socket().map_err(|e| format!("open MGMT socket failed: {e}"))?;
 
@@ -490,7 +492,7 @@ pub mod linux {
 
         let plan = plan_cold_power_on(&info);
         if !plan.set_powered {
-            return Ok(info);
+            return Ok((info, Vec::new()));
         }
 
         let adapter_mac_str = format_mac(&info.adapter_mac);
@@ -503,6 +505,7 @@ pub mod linux {
         }
 
         let cmd_timeout = Duration::from_millis(1_000);
+        let mut warnings = Vec::new();
         if plan.set_bredr {
             let (st, _) = mgmt_transact(sock.0, hci_index, MGMT_OP_SET_BREDR, &[1u8], cmd_timeout)
                 .map_err(|e| format!("MGMT SET_BREDR failed: {e}"))?;
@@ -518,14 +521,34 @@ pub mod linux {
             }
         }
         if plan.set_secure_conn {
-            // Best-effort: some older controllers advertise the bit only partially; ignore non-fatal rejection.
-            let _ = mgmt_transact(
+            match mgmt_transact(
                 sock.0,
                 hci_index,
                 MGMT_OP_SET_SECURE_CONN,
                 &[1u8],
                 cmd_timeout,
-            );
+            ) {
+                Ok((MGMT_STATUS_SUCCESS, _)) => {}
+                Ok((st, _)) => warnings.push(format!("MGMT SET_SECURE_CONN status=0x{st:02x}")),
+                Err(e) => warnings.push(format!("MGMT SET_SECURE_CONN failed: {e}")),
+            }
+        }
+        // Per Linux `net/bluetooth/mgmt.c`, `MGMT_OP_SET_FAST_CONNECTABLE (0x0008)` works while
+        // powered off prior to `SET_POWERED(1)`, saving an extra post-power-on HCI round-trip.
+        if plan.set_fast_connectable {
+            match mgmt_transact(
+                sock.0,
+                hci_index,
+                MGMT_OP_SET_FAST_CONNECTABLE,
+                &[1u8],
+                cmd_timeout,
+            ) {
+                Ok((MGMT_STATUS_SUCCESS, _)) => {}
+                Ok((st, _)) => {
+                    warnings.push(format!("MGMT SET_FAST_CONNECTABLE status=0x{st:02x}"));
+                }
+                Err(e) => warnings.push(format!("MGMT SET_FAST_CONNECTABLE failed: {e}")),
+            }
         }
         if plan.load_link_keys {
             let payload = encode_load_link_keys_params(&keys);
@@ -552,16 +575,7 @@ pub mod linux {
         if st != MGMT_STATUS_SUCCESS {
             return Err(format!("MGMT SET_POWERED status=0x{st:02x}"));
         }
-        if plan.set_fast_connectable {
-            let _ = mgmt_transact(
-                sock.0,
-                hci_index,
-                MGMT_OP_SET_FAST_CONNECTABLE,
-                &[1u8],
-                cmd_timeout,
-            );
-        }
-        Ok(info)
+        Ok((info, warnings))
     }
 
     /// Immediately disconnects a BR/EDR peer ACL via kernel `MGMT_OP_DISCONNECT` (`0x0014`).
@@ -771,6 +785,32 @@ mod tests {
 
     #[test]
     fn mgmt_disconnect_and_load_link_keys_wire_vectors() {
+        // Exact wire vectors locking EVERY Linux `include/net/bluetooth/mgmt.h` opcode we send.
+        assert_eq!(
+            encode_mgmt_cmd(MGMT_OP_READ_INFO, 0, &[]),
+            vec![0x04, 0x00, 0x00, 0x00, 0x00, 0x00]
+        );
+        assert_eq!(
+            encode_mgmt_cmd(MGMT_OP_SET_POWERED, 0, &[1]),
+            vec![0x05, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]
+        );
+        assert_eq!(
+            encode_mgmt_cmd(MGMT_OP_SET_FAST_CONNECTABLE, 0, &[1]),
+            vec![0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]
+        );
+        assert_eq!(
+            encode_mgmt_cmd(MGMT_OP_SET_SSP, 0, &[1]),
+            vec![0x0B, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]
+        );
+        assert_eq!(
+            encode_mgmt_cmd(MGMT_OP_SET_BREDR, 0, &[1]),
+            vec![0x2A, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]
+        );
+        assert_eq!(
+            encode_mgmt_cmd(MGMT_OP_SET_SECURE_CONN, 0, &[1]),
+            vec![0x2D, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]
+        );
+
         // Exact wire bytes matching live silicon capture (`w12_hci_mon.log` MGMT_OP_DISCONNECT 0x0014)
         let peer = parse_mac("58:E2:8F:45:90:A9").unwrap();
         let disc = encode_mgmt_cmd(MGMT_OP_DISCONNECT, 0, &encode_disconnect_params(peer));

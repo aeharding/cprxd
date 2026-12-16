@@ -269,7 +269,7 @@ pub fn clear_bt_rfcomm_channels(path: &Path) {
 
 fn parse_hex_16(s: &str) -> Option<[u8; 16]> {
     let trimmed = s.trim();
-    if trimmed.len() != 32 {
+    if !trimmed.is_ascii() || trimmed.len() != 32 {
         return None;
     }
     let mut out = [0u8; 16];
@@ -530,9 +530,25 @@ Source=1
             ]
         );
 
-        // Missing [LinkKey] or truncated Key returns None
+        // Missing [LinkKey], truncated Key, or 32-byte non-ASCII UTF-8 Key returns None (zero panic!)
         assert!(parse_bluez_info_link_key("[General]\nName=x\n", peer).is_none());
         assert!(parse_bluez_info_link_key("[LinkKey]\nKey=AABB\nType=4\n", peer).is_none());
+        let non_ascii_32b = "é".repeat(16); // 32 UTF-8 bytes, 2 bytes per char
+        assert_eq!(non_ascii_32b.len(), 32);
+        assert!(
+            parse_bluez_info_link_key(&format!("[LinkKey]\nKey={non_ascii_32b}\nType=4\n"), peer)
+                .is_none()
+        );
+        // 32-byte UTF-8 where index 2 lands strictly INSIDE a 3-byte char ('€')
+        let boundary_split_32b = format!("A{}{}", "€".repeat(10), "B");
+        assert_eq!(boundary_split_32b.len(), 32);
+        assert!(
+            parse_bluez_info_link_key(
+                &format!("[LinkKey]\nKey={boundary_split_32b}\nType=4\n"),
+                peer
+            )
+            .is_none()
+        );
 
         // Directory loader reads multiple paired peers sorted & skips corrupt entries
         let dir = std::env::temp_dir().join(format!("cprx-bt-lk-{}", std::process::id()));

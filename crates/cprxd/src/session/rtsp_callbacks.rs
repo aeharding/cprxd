@@ -199,6 +199,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     fn on_rtsp_accepted(&self, peer: &str) {
         log::emit_boot_stage("rtsp_accept", Some(peer));
         self.state.touch_carplay_incoming();
+        self.state.try_persist_mfi_cert_cache();
         // Always pause outbound `/ctrl-int/1/connect` invites while an RTSP handshake is active
         // (even when `should_defer_preauth_rtsp_radio_switch()` defers BT coex/paging changes);
         // `on_rtsp_closed(false)` immediately clears the pause if a pre-auth probe closes.
@@ -248,6 +249,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     fn on_session_live(&self, device_name: Option<String>, _event_tx: ReverseEventSender) {
         log::inc_sessions_connected();
         cprx_life!("SESSION_CONNECTED", "device={device_name:?} wireless=true");
+        self.state.try_persist_mfi_cert_cache();
         if let Ok(mut g) = self.state.live_device_name.lock() {
             *g = device_name.clone();
         }
