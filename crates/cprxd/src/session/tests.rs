@@ -395,7 +395,7 @@ fn set_pairing_mode_suppresses_rtsp_tcp_reconnect_expires_on_timeout_and_logs() 
         "incoming RTSP TCP MUST be refused during pairing_mode=true"
     );
 
-    let diag = log::snapshot_diag(0);
+    let diag = log::snapshot_diag(0, 0);
     assert!(
         diag.lines.iter().any(
             |l| l.contains("pairing_mode=true: suppressing CarPlay auto-reconnect source=rtsp")
@@ -704,7 +704,7 @@ fn explicit_disconnect_refuses_rtsp_and_clears_ctrl_inviter_until_connect_sessio
         "RTSP must refuse reconnect while user_disconnected"
     );
 
-    let diag = log::snapshot_diag(0);
+    let diag = log::snapshot_diag(0, 0);
     assert!(
         diag.lines
             .iter()
@@ -788,7 +788,7 @@ fn hid_bridge_sink_returns_false_when_idle_and_logs_drops_and_parse_errors_rate_
     sink.on_parse_error(b"M keyframe\x00bad");
     sink.on_parse_error(b"T 1 999 240");
 
-    let diag = log::snapshot_diag(0);
+    let diag = log::snapshot_diag(0, 0);
     assert!(
         diag.lines
             .iter()
@@ -963,7 +963,7 @@ fn oem_icons_monotonic_gen_invalidates_info_cache_and_logs_empty_ready_err() {
         ContinuityEvent::DisableBluetooth { device_id } if device_id == "aa:bb:cc:dd:ee:ff"
     )));
 
-    let diag = log::snapshot_diag(0);
+    let diag = log::snapshot_diag(0, 0);
     assert!(
         diag.lines.iter().any(|l| l.contains("OEM_ICONS_EMPTY:")),
         "expected OEM_ICONS_EMPTY in flight recorder: {:?}",
@@ -1933,5 +1933,227 @@ fn post_creds_handoff_completes_after_deferred_mdns_and_rtsp_and_session_live_ov
     assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
 
     stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn gps_sock_and_send_location_end_to_end_normalizes_filters_rate_limits_and_replays_location_control()
+ {
+    use cprx_iap2::control::{CsmMessage, Iap2Event, LocationMask, MSG_LOCATION_INFO};
+    use cprx_iap2::nmea::nmea_xor_checksum;
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixDatagram, UnixStream};
+
+    let make_nmea = |body: &str| -> String { format!("${body}*{:02X}", nmea_xor_checksum(body)) };
+
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-gps-e2e-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.run_dir = dir.clone();
+    cfg.control_sock = dir.join("control.sock");
+    cfg.gps_sock = dir.join("gps.sock");
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.json");
+
+    let store = Arc::new(Mutex::new(
+        PairingStore::load_or_init(&cfg.homekit_path).unwrap(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = SharedRuntimeState::new(
+        cfg.clone(),
+        Arc::clone(&stop),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        store,
+        ActiveSessionControl::new(),
+    );
+
+    let captured_csms: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_hook = Arc::clone(&captured_csms);
+    *st.location_tx_hook.lock().unwrap() = Some(Arc::new(move |bytes: &[u8]| {
+        cap_hook.lock().unwrap().push(bytes.to_vec());
+        Ok(())
+    }));
+
+    spawn_continuity_loop(Arc::clone(&st), Arc::clone(&stop));
+
+    // Wait for both control.sock and gps.sock to bind
+    let wait_bind = Instant::now() + Duration::from_secs(2);
+    while (!cfg.control_sock.exists() || !cfg.gps_sock.exists()) && Instant::now() < wait_bind {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cfg.control_sock.exists());
+    assert!(cfg.gps_sock.exists());
+
+    let mut ctrl_client = UnixStream::connect(&cfg.control_sock).unwrap();
+    ctrl_client
+        .set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let mut rx_buf = [0u8; 4096];
+    let _ = ctrl_client.read(&mut rx_buf).unwrap(); // Hello + initial RadioPriority
+
+    let gps_tx = UnixDatagram::unbound().unwrap();
+    let gngga = make_nmea("GNGGA,120000.00,3720.0940,N,12200.5400,W,1,09,0.9,20.0,M,-32.0,M,,");
+    let gnrmc = make_nmea("GNRMC,120000.00,A,3720.0940,N,12200.5400,W,10.5,90.0,010126,,,A");
+    let gpvtg = make_nmea("GPVTG,90.0,T,,M,10.5,N,19.4,K,A");
+    let gnhdt = make_nmea("GNHDT,180.5,T");
+
+    // 1) While !location_active, raw gps.sock datagrams fail closed silently (0 CSMs sent)
+    gps_tx
+        .send_to(format!("{gngga}\r\n{gnrmc}\r\n").as_bytes(), &cfg.gps_sock)
+        .unwrap();
+    thread::sleep(Duration::from_millis(40));
+    assert!(captured_csms.lock().unwrap().is_empty());
+
+    // 2) Phone sends 0xFFFA with filter params [0x0000, 0x8001, 0x8002] -> LocationControl active!
+    let rtsp_cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+    rtsp_cb.on_wifi_iap2_event(Iap2Event::LocationControl {
+        active: true,
+        mask: LocationMask {
+            gpgga: true,
+            gprmc: true,
+            gphdt: false,
+        },
+        raw_param_ids: vec![0x0000, 0x8001, 0x8002],
+    });
+
+    // Late-connecting control.sock client must receive LocationControl replay when session is live!
+    let replay = st.initial_control_events_inner(true);
+    assert!(
+        replay.iter().any(|ev| matches!(
+            ev,
+            ContinuityEvent::LocationControl { active: true, mask }
+                if mask.gpgga && mask.gprmc && !mask.gphdt
+        )),
+        "initial_control_events_inner(true) must replay active LocationControl: {replay:?}"
+    );
+
+    // Connected control.sock client receives live LocationControl { active: true }
+    let mut loc_buf = String::new();
+    let wait_loc = Instant::now() + Duration::from_secs(2);
+    while !loc_buf.contains(r#""type":"location_control","active":true"#)
+        && Instant::now() < wait_loc
+    {
+        if let Ok(n) = ctrl_client.read(&mut rx_buf)
+            && n > 0
+        {
+            loc_buf.push_str(&String::from_utf8_lossy(&rx_buf[..n]));
+        }
+    }
+    assert!(
+        loc_buf.contains(r#""type":"location_control","active":true"#),
+        "expected location_control active=true event, got: {loc_buf}"
+    );
+
+    // 3) Mixed datagram over gps.sock: valid $GNGGA + valid ignored $GPVTG + valid $GNRMC + bad checksum
+    let mixed = format!("{gngga}\n{gpvtg}\n{gnrmc}\n$GPGGA,bad*00\n");
+    gps_tx.send_to(mixed.as_bytes(), &cfg.gps_sock).unwrap();
+
+    let wait_csm = Instant::now() + Duration::from_secs(2);
+    while captured_csms.lock().unwrap().is_empty() && Instant::now() < wait_csm {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(captured_csms.lock().unwrap().len(), 1);
+    let csm1 = CsmMessage::decode(&captured_csms.lock().unwrap()[0]).unwrap();
+    assert_eq!(csm1.msg_id, MSG_LOCATION_INFO);
+    let sent_strings: Vec<String> = csm1
+        .params
+        .iter()
+        .map(|(pid, val)| {
+            assert_eq!(*pid, 0x0000);
+            assert_eq!(
+                val.last(),
+                Some(&0),
+                "iAP2 NMEA param must be NUL-terminated"
+            );
+            std::str::from_utf8(&val[..val.len() - 1])
+                .unwrap()
+                .to_string()
+        })
+        .collect();
+    let expected_gga = format!(
+        "{}\r\n",
+        make_nmea("GPGGA,120000.00,3720.0940,N,12200.5400,W,1,09,0.9,20.0,M,-32.0,M,,")
+    );
+    let expected_rmc = format!(
+        "{}\r\n",
+        make_nmea("GPRMC,120000.00,A,3720.0940,N,12200.5400,W,10.5,90.0,010126,,,A")
+    );
+    assert_eq!(sent_strings, vec![expected_gga, expected_rmc]);
+
+    // 4) Immediate repeat of $GNGGA within 500 ms is throttled by per-kind <= 2 Hz limiter
+    gps_tx
+        .send_to(format!("{gngga}\r\n").as_bytes(), &cfg.gps_sock)
+        .unwrap();
+    thread::sleep(Duration::from_millis(40));
+    assert_eq!(
+        captured_csms.lock().unwrap().len(),
+        1,
+        "repeat $GNGGA inside 500 ms window must be rate-limited"
+    );
+
+    // 5) Enable GPHDT and send SendLocation WITHOUT `fix` over control.sock -> shares pipeline &
+    //    delivers immediately because GPHDT has an independent per-kind rate-limit slot!
+    rtsp_cb.on_wifi_iap2_event(Iap2Event::LocationControl {
+        active: true,
+        mask: LocationMask {
+            gpgga: true,
+            gprmc: true,
+            gphdt: true,
+        },
+        raw_param_ids: vec![0x8001, 0x8002, 0x8007],
+    });
+    let cmd = format!(
+        r#"{{"v":1,"ts_ms":42,"cmd":{{"type":"send_location","nmea_sentences":["{gnhdt}"]}}}}"#
+    );
+    ctrl_client
+        .write_all(format!("{cmd}\n").as_bytes())
+        .unwrap();
+    let wait_csm2 = Instant::now() + Duration::from_secs(2);
+    while captured_csms.lock().unwrap().len() < 2 && Instant::now() < wait_csm2 {
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(captured_csms.lock().unwrap().len(), 2);
+    let csm2 = CsmMessage::decode(&captured_csms.lock().unwrap()[1]).unwrap();
+    assert_eq!(csm2.msg_id, MSG_LOCATION_INFO);
+    assert_eq!(csm2.params.len(), 1);
+    let hdt_val = &csm2.params[0].1;
+    assert_eq!(
+        std::str::from_utf8(&hdt_val[..hdt_val.len() - 1]).unwrap(),
+        format!("{}\r\n", make_nmea("GPHDT,180.5,T"))
+    );
+
+    // 6) Session teardown clears location_active and emits LocationControl { active: false }
+    rtsp_cb.on_session_ended("test_teardown");
+    assert!(!st.location_active.load(Ordering::Acquire));
+    let mut collected = String::new();
+    let wait_end = Instant::now() + Duration::from_secs(2);
+    while !collected.contains(r#""type":"location_control","active":false"#)
+        && Instant::now() < wait_end
+    {
+        if let Ok(n) = ctrl_client.read(&mut rx_buf)
+            && n > 0
+        {
+            collected.push_str(&String::from_utf8_lossy(&rx_buf[..n]));
+        }
+    }
+    assert!(
+        collected.contains(r#""type":"location_control","active":false"#),
+        "session end must broadcast LocationControl active=false, got: {collected}"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
+    thread::sleep(Duration::from_millis(30));
     let _ = std::fs::remove_dir_all(&dir);
 }

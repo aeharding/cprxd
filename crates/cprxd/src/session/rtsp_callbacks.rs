@@ -10,7 +10,7 @@ use crate::ipc::{
 use crate::log;
 use crate::{cprx_err, cprx_info, cprx_life};
 use cprx_hid::wake::WakeNotifier;
-use cprx_iap2::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode};
+use cprx_iap2::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode, LocationMask};
 use cprx_media::rtp_audio::{RtpAudioStreamConfig, spawn_rtp_audio_stream};
 use cprx_media::screen::{ScreenStreamConfig, spawn_screen_receiver};
 use cprx_rtsp::events::ReverseEventSender;
@@ -248,6 +248,11 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             *g = device_name.clone();
         }
         self.state.mark_hid_session_reset();
+        self.state.location_active.store(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.state.location_mask.lock() {
+            *g = LocationMask::default();
+        }
+        self.state.reset_location_forwarder();
         self.state.consume_bt_handoff_on_session_live();
         self.state.post_creds_rfcomm.notify_all();
         self.state
@@ -321,20 +326,24 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_session_ended(&self, reason: &str) {
         self.state.session_gen.fetch_add(1, Ordering::SeqCst);
-        let trims = self
+        let (trims, xruns) = self
             .state
             .audio_mixer()
-            .map(|m| m.trim_count())
-            .unwrap_or(0);
+            .map(|m| (m.trim_count(), m.xrun_count()))
+            .unwrap_or((0, 0));
         cprx_life!(
             "SESSION_DISCONNECTED",
-            "reason={reason} audio_trims={trims}"
+            "reason={reason} audio_trims={trims} alsa_xruns={xruns}"
         );
         if let Ok(mut g) = self.state.live_device_name.lock() {
             *g = None;
         }
         self.state.clear_active_session_peer();
-        self.state.location_active.store(false, Ordering::SeqCst);
+        let was_loc_active = self.state.location_active.swap(false, Ordering::SeqCst);
+        if let Ok(mut g) = self.state.location_mask.lock() {
+            *g = LocationMask::default();
+        }
+        self.state.reset_location_forwarder();
         self.state.pll.reset();
         self.state.reset_hid_session_flags();
         self.state.mark_hid_session_reset();
@@ -363,6 +372,14 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             ctl.set_wifi_carplay_active(false);
         }
         self.state.clear_phone_time_on_session_end();
+        if was_loc_active {
+            self.state
+                .continuity_out
+                .push(ContinuityEvent::LocationControl {
+                    active: false,
+                    mask: NmeaSentenceMask::default(),
+                });
+        }
         self.state
             .continuity_out
             .push(ContinuityEvent::SessionState {
@@ -640,10 +657,43 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_wifi_iap2_event(&self, event: Iap2Event) {
         match event {
-            Iap2Event::LocationControl { active, mask } => {
+            Iap2Event::Identified => {
+                cprx_life!(
+                    "WIFI_IAP2_IDENTIFIED",
+                    "location=true route_guidance={} call_state={}",
+                    self.state.cfg.iap2_route_guidance,
+                    self.state.cfg.iap2_call_state
+                );
+            }
+            Iap2Event::AuthFailed => {
+                cprx_err!("WIFI_IAP2_ERROR: stage=auth reason=auth_failed");
+            }
+            Iap2Event::IdentificationRejected => {
+                cprx_err!("WIFI_IAP2_ERROR: stage=identification reason=rejected");
+            }
+            Iap2Event::LocationControl {
+                active,
+                mask,
+                raw_param_ids,
+            } => {
+                let raw_hex: Vec<String> = raw_param_ids
+                    .iter()
+                    .map(|id| format!("0x{id:04x}"))
+                    .collect();
+                cprx_life!(
+                    "LOCATION_CONTROL",
+                    "active={active} gpgga={} gprmc={} gphdt={} raw_params=[{}]",
+                    mask.gpgga,
+                    mask.gprmc,
+                    mask.gphdt,
+                    raw_hex.join(",")
+                );
                 self.state.location_active.store(active, Ordering::SeqCst);
                 if let Ok(mut g) = self.state.location_mask.lock() {
                     *g = mask;
+                }
+                if !active {
+                    self.state.reset_location_forwarder();
                 }
                 self.state
                     .continuity_out

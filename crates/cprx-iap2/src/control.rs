@@ -244,7 +244,11 @@ pub enum Iap2Event {
     Identified,
     IdentificationRejected,
     WifiCredentialsSent,
-    LocationControl { active: bool, mask: LocationMask },
+    LocationControl {
+        active: bool,
+        mask: LocationMask,
+        raw_param_ids: Vec<u16>,
+    },
     RouteGuidance(RouteGuidanceUpdateData),
     CallState(CallStateUpdateData),
 }
@@ -338,29 +342,40 @@ impl Iap2ControlSession {
                 }
             }
             MSG_START_LOCATION => {
+                let raw_param_ids: Vec<u16> =
+                    msg.params.iter().take(16).map(|&(pid, _)| pid).collect();
                 let mut mask = LocationMask::default();
-                if msg.params.is_empty() {
+                for &(pid, _) in &msg.params {
+                    match pid {
+                        // Bare NMEA flags (0x0001..0x0007) AND min-interval filter params
+                        // (0x8001=32769 GGA, 0x8002=32770 RMC, 0x8007=32775 HDT).
+                        0x0001 | 0x8001 => mask.gpgga = true,
+                        0x0002 | 0x8002 => mask.gprmc = true,
+                        0x0007 | 0x8007 => mask.gphdt = true,
+                        _ => {}
+                    }
+                }
+                // If iOS sent no recognized NMEA selector params (e.g. empty params or only
+                // ComponentID 0x0000), enable all advertised sentence types rather than silently
+                // dropping 100% of vehicle GNSS updates!
+                if !(mask.gpgga || mask.gprmc || mask.gphdt) {
                     mask = LocationMask {
                         gpgga: true,
                         gprmc: true,
                         gphdt: true,
                     };
-                } else {
-                    for &(pid, _) in &msg.params {
-                        match pid {
-                            0x0001 => mask.gpgga = true,
-                            0x0002 => mask.gprmc = true,
-                            0x0007 => mask.gphdt = true,
-                            _ => {}
-                        }
-                    }
                 }
-                events.push(Iap2Event::LocationControl { active: true, mask });
+                events.push(Iap2Event::LocationControl {
+                    active: true,
+                    mask,
+                    raw_param_ids,
+                });
             }
             MSG_STOP_LOCATION => {
                 events.push(Iap2Event::LocationControl {
                     active: false,
                     mask: LocationMask::default(),
+                    raw_param_ids: Vec::new(),
                 });
             }
             MSG_ROUTE_GUIDANCE_UPDATE => {
@@ -635,5 +650,97 @@ mod tests {
             .unwrap();
         assert!(out2.is_empty());
         assert!(evs2.is_empty());
+    }
+
+    #[test]
+    fn start_location_information_handles_min_interval_filter_params_and_component_id_fallback() {
+        let mfi = MockMfiProvider::new(vec![0x30; 128], vec![0xAA; 128]);
+        let cfg = Iap2SessionConfig {
+            mode: Iap2TransportMode::WifiInSession,
+            name: "CarPlay".into(),
+            model: "cprxd-1".into(),
+            manufacturer: "cprxd".into(),
+            serial: "GL00112233".into(),
+            firmware_version: "0.1.0".into(),
+            hardware_version: "1.0".into(),
+            bt_mac: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            wifi_bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+            wifi_ssid: "CarPlay-AP".into(),
+            wifi_passphrase: "test-passphrase-123".into(),
+            wifi_channel: 11,
+            enable_location: true,
+            enable_route_guidance: true,
+            enable_call_state: true,
+        };
+        let mut sess = Iap2ControlSession::new(cfg);
+
+        // 1) iOS sends 0xFFFA with ComponentID (0x0000) + min-interval filter params (0x8001/0x8002/0x8007)
+        let mut req1 = CsmMessage::new(MSG_START_LOCATION);
+        req1.push_u16(0x0000, 4001);
+        req1.push_u16(0x8001, 1000); // GPGGA min interval ms
+        req1.push_u16(0x8002, 1000); // GPRMC min interval ms
+        req1.push_u16(0x8007, 1000); // GPHDT min interval ms
+        let (_, evs1) = sess.handle_message(&req1.encode(), &mfi).unwrap();
+        assert_eq!(
+            evs1,
+            vec![Iap2Event::LocationControl {
+                active: true,
+                mask: LocationMask {
+                    gpgga: true,
+                    gprmc: true,
+                    gphdt: true,
+                },
+                raw_param_ids: vec![0x0000, 0x8001, 0x8002, 0x8007],
+            }]
+        );
+
+        // 2) Selective filter params (0x8001 + 0x8002 only) keeps gphdt=false
+        let mut req2 = CsmMessage::new(MSG_START_LOCATION);
+        req2.push_u16(0x0000, 4001);
+        req2.push_u16(0x8001, 1000);
+        req2.push_u16(0x8002, 1000);
+        let (_, evs2) = sess.handle_message(&req2.encode(), &mfi).unwrap();
+        assert_eq!(
+            evs2,
+            vec![Iap2Event::LocationControl {
+                active: true,
+                mask: LocationMask {
+                    gpgga: true,
+                    gprmc: true,
+                    gphdt: false,
+                },
+                raw_param_ids: vec![0x0000, 0x8001, 0x8002],
+            }]
+        );
+
+        // 3) ComponentID-only 0xFFFA falls back to all advertised sentences (never all-false!)
+        let mut req3 = CsmMessage::new(MSG_START_LOCATION);
+        req3.push_u16(0x0000, 4001);
+        let (_, evs3) = sess.handle_message(&req3.encode(), &mfi).unwrap();
+        assert_eq!(
+            evs3,
+            vec![Iap2Event::LocationControl {
+                active: true,
+                mask: LocationMask {
+                    gpgga: true,
+                    gprmc: true,
+                    gphdt: true,
+                },
+                raw_param_ids: vec![0x0000],
+            }]
+        );
+
+        // 4) StopLocationInformation (0xFFFC) clears mask and deactivates
+        let (_, evs4) = sess
+            .handle_message(&CsmMessage::new(MSG_STOP_LOCATION).encode(), &mfi)
+            .unwrap();
+        assert_eq!(
+            evs4,
+            vec![Iap2Event::LocationControl {
+                active: false,
+                mask: LocationMask::default(),
+                raw_param_ids: Vec::new(),
+            }]
+        );
     }
 }

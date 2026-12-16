@@ -209,12 +209,24 @@ impl ReverseEventSender {
         );
     }
 
-    pub fn send_iap2_message(&self, data: &[u8]) {
-        self.send_command(
+    /// Returns `true` when the reverse event channel is open and the iAP2 queue has ample
+    /// headroom (`< 16` pending items, well below the 32-item cap) so sequenced iAP2 link packets
+    /// can be enqueued without risking queue-overflow drops and `tx_seq` gaps.
+    pub fn can_queue_iap2(&self) -> bool {
+        self.inner
+            .0
+            .lock()
+            .map(|st| !st.closed && st.iap2.len() < 16)
+            .unwrap_or(false)
+    }
+
+    pub fn send_iap2_message(&self, data: &[u8]) -> bool {
+        self.send_command_inner(
             "iAPSendMessage",
             Plist::dict(vec![("data", Plist::Data(data.to_vec()))]),
             EventPriority::Iap2,
-        );
+            None,
+        )
     }
 
     pub fn close(&self) {

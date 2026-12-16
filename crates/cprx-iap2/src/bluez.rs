@@ -7,16 +7,16 @@ use std::time::{Duration, Instant};
 
 /// Maximum synchronous wait for BlueZ `Device1.Connected=false` after `WifiCredentialsSent`
 /// so `LMP_DETACH` completes over the air while `bt_coex_state=1` is still enabled.
-/// Real dual-radio `Device1.Disconnect()` teardown can take 380–2,000 ms under 2.4 GHz
-/// contention; `2,500 ms` gives safe headroom against premature D-Bus reply timeouts while still
-/// returning immediately once `Connected=false`.
-pub const POST_WIFI_DISCONNECT_WAIT: Duration = Duration::from_millis(2_500);
+/// Real dual-radio `Device1.Disconnect()` teardown can take 380–2,450 ms under 2.4 GHz
+/// contention; `3,000 ms` gives comfortable headroom against premature D-Bus reply timeouts
+/// while still returning immediately once `Connected=false`.
+pub const POST_WIFI_DISCONNECT_WAIT: Duration = Duration::from_millis(3_000);
 /// Floor for BlueZ `Device1.Disconnect()` D-Bus reply timeouts in `disconnect_peer_sync`.
-pub const BT_DISCONNECT_DBUS_TIMEOUT_MIN: Duration = Duration::from_millis(2_500);
+pub const BT_DISCONNECT_DBUS_TIMEOUT_MIN: Duration = Duration::from_millis(3_000);
 /// Hard upper cap for BlueZ `Device1.Disconnect()` D-Bus reply timeouts in `disconnect_peer_sync`.
-pub const BT_DISCONNECT_DBUS_TIMEOUT_MAX: Duration = Duration::from_secs(3);
+pub const BT_DISCONNECT_DBUS_TIMEOUT_MAX: Duration = Duration::from_millis(3_500);
 
-/// Clamps the D-Bus `Device1.Disconnect()` reply timeout to `[2,500 ms, 3,000 ms]` so
+/// Clamps the D-Bus `Device1.Disconnect()` reply timeout to `[3,000 ms, 3,500 ms]` so
 /// `LMP_DETACH` never hits a premature D-Bus reply timeout while remaining tightly bounded.
 pub fn disconnect_dbus_timeout(timeout: Duration) -> Duration {
     timeout
@@ -2629,18 +2629,18 @@ mod tests {
 
     #[test]
     fn post_wifi_disconnect_wait_and_device_removed_dbus_error_classification() {
-        assert_eq!(POST_WIFI_DISCONNECT_WAIT, Duration::from_millis(2_500));
+        assert_eq!(POST_WIFI_DISCONNECT_WAIT, Duration::from_millis(3_000));
         assert_eq!(
             disconnect_dbus_timeout(Duration::from_millis(400)),
-            Duration::from_millis(2_500)
+            Duration::from_millis(3_000)
         );
         assert_eq!(
-            disconnect_dbus_timeout(Duration::from_millis(2_750)),
-            Duration::from_millis(2_750)
+            disconnect_dbus_timeout(Duration::from_millis(3_250)),
+            Duration::from_millis(3_250)
         );
         assert_eq!(
             disconnect_dbus_timeout(Duration::from_secs(10)),
-            Duration::from_secs(3)
+            Duration::from_millis(3_500)
         );
         assert!(is_already_disconnected_dbus_err(
             "Method \"Disconnect\" with signature \"\" on interface \"org.bluez.Device1\" doesn't exist"

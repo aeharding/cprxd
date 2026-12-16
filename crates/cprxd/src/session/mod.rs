@@ -6,6 +6,7 @@ mod coex;
 mod continuity;
 mod hid_sink;
 mod info_cache;
+mod location;
 mod phone_time;
 mod rtsp_callbacks;
 #[cfg(test)]
@@ -18,6 +19,7 @@ pub use rtsp_callbacks::DaemonRtspCallbacks;
 use self::bt_map::{BtControllerMap, map_path_for_homekit};
 use self::coex::BtCoexController;
 use self::hid_sink::{HID_WARN_LOG_INTERVAL, HidLogLimits};
+use self::location::{LocationForwarder, format_nmea_kinds};
 use self::phone_time::PhoneTimeTracker;
 use crate::config::EnvConfig;
 use crate::ipc::{ContinuityCommand, ContinuityEvent, PhoneTimeSample, TimeObservationSource};
@@ -44,6 +46,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 type InfoCacheEntry = ((bool, String, String, String, u32), Vec<u8>);
+#[cfg(test)]
+type LocationTxHook = Arc<dyn Fn(&[u8]) -> Result<(), &'static str> + Send + Sync>;
 
 pub const DEFAULT_PAIRING_MODE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Authorization window after a fresh Bluetooth iAP2 `AclConnected` / `WifiCredentialsSent`
@@ -305,6 +309,9 @@ pub struct SharedRuntimeState {
     pub info_cache: Mutex<Option<InfoCacheEntry>>,
     pub location_active: AtomicBool,
     pub location_mask: Mutex<LocationMask>,
+    location_fwd: Mutex<LocationForwarder>,
+    #[cfg(test)]
+    pub(super) location_tx_hook: Mutex<Option<LocationTxHook>>,
     pub pll: Arc<VideoFramePll>,
     pub hid_wake: Option<Arc<WakeNotifier>>,
     pub hid_session_reset: AtomicBool,
@@ -375,6 +382,9 @@ impl SharedRuntimeState {
             info_cache: Mutex::new(None),
             location_active: AtomicBool::new(false),
             location_mask: Mutex::new(LocationMask::default()),
+            location_fwd: Mutex::new(LocationForwarder::default()),
+            #[cfg(test)]
+            location_tx_hook: Mutex::new(None),
             pll: Arc::new(VideoFramePll::new()),
             hid_wake,
             hid_session_reset: AtomicBool::new(false),
@@ -1057,6 +1067,114 @@ impl SharedRuntimeState {
         self.initial_control_events_inner(self.session_ctl.is_active())
     }
 
+    pub fn reset_location_forwarder(&self) {
+        if let Ok(mut g) = self.location_fwd.lock() {
+            g.reset_session();
+        }
+    }
+
+    fn dispatch_location_csm(&self, csm_bytes: &[u8]) -> Result<(), &'static str> {
+        #[cfg(test)]
+        if let Ok(g) = self.location_tx_hook.lock()
+            && let Some(ref hook) = *g
+        {
+            return hook(csm_bytes);
+        }
+        self.session_ctl.send_wifi_iap2_csm(csm_bytes)
+    }
+
+    fn forward_nmea_batch(&self, source: &str, batch: cprx_iap2::nmea::NmeaBatchResult) {
+        let now = Instant::now();
+        if batch.rejected > 0 {
+            let log_suppressed = self
+                .location_fwd
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take_parse_err_log(now));
+            if let Some(suppressed) = log_suppressed {
+                cprx_err!(
+                    "LOCATION_TX_ERR: source={source} reason=invalid_nmea rejected={} suppressed={suppressed}",
+                    batch.rejected
+                );
+            }
+        }
+        if batch.forward.is_empty() {
+            return;
+        }
+        let due = match self.location_fwd.lock() {
+            Ok(g) => g.select_due(now, batch.forward),
+            Err(_) => return,
+        };
+        if due.is_empty() {
+            return;
+        }
+        let wire_sentences: Vec<String> = due.iter().map(|n| n.wire.clone()).collect();
+        let csm =
+            cprx_iap2::control::Iap2ControlSession::encode_location_information(&wire_sentences);
+        match self.dispatch_location_csm(&csm) {
+            Ok(()) => {
+                let first = self
+                    .location_fwd
+                    .lock()
+                    .map(|mut g| g.mark_sent(now, &due))
+                    .unwrap_or(false);
+                if first {
+                    let kinds = format_nmea_kinds(&due);
+                    cprx_life!(
+                        "LOCATION_TX_ACTIVE",
+                        "source={source} sentences={} kinds={kinds}",
+                        due.len()
+                    );
+                }
+            }
+            Err(reason) => {
+                let log_suppressed = self
+                    .location_fwd
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.take_tx_err_log(now));
+                if let Some(suppressed) = log_suppressed {
+                    cprx_err!(
+                        "LOCATION_TX_ERR: source={source} reason={reason} suppressed={suppressed}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Validates, `$GN -> $GP`-normalizes, mask-filters, rate-limits (`<= 2 Hz` per kind), and
+    /// forwards NMEA-0183 sentences from `ContinuityCommand::SendLocation` onto Wi-Fi iAP2
+    /// `LocationInformation` (`0xFFFB`). Fails closed silently when `!location_active`.
+    pub fn forward_nmea_sentences(&self, source: &str, sentences: &[String]) {
+        if !self.location_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mask = self.location_mask.lock().map(|g| *g).unwrap_or_default();
+        let batch = cprx_iap2::nmea::parse_and_filter_nmea_batch(
+            sentences.iter().map(String::as_str),
+            mask,
+        );
+        self.forward_nmea_batch(source, batch);
+    }
+
+    /// Validates, `$GN -> $GP`-normalizes, mask-filters, rate-limits (`<= 2 Hz` per kind), and
+    /// forwards a raw `/run/cprxd/gps.sock` NMEA-0183 datagram onto Wi-Fi iAP2
+    /// `LocationInformation` (`0xFFFB`). Fails closed silently when `!location_active`.
+    pub fn handle_gps_datagram(&self, raw: &[u8]) {
+        if !self.location_active.load(Ordering::Acquire) {
+            return;
+        }
+        let mask = self.location_mask.lock().map(|g| *g).unwrap_or_default();
+        let batch = cprx_iap2::nmea::parse_nmea_datagram(raw, mask).unwrap_or(
+            cprx_iap2::nmea::NmeaBatchResult {
+                forward: Vec::new(),
+                ignored_valid: 0,
+                rejected: 1,
+            },
+        );
+        self.forward_nmea_batch("gps_sock", batch);
+    }
+
     fn initial_control_events_inner(&self, session_active: bool) -> Vec<ContinuityEvent> {
         let mut evs = vec![ContinuityEvent::RadioPriority {
             wifi_priority: self.bt_coex.is_wifi_priority(),
@@ -1068,6 +1186,18 @@ impl SharedRuntimeState {
                 device_name,
                 wireless: true,
             });
+            if self.location_active.load(Ordering::Acquire) {
+                let mask = self.location_mask.lock().map(|g| *g).unwrap_or_default();
+                evs.push(ContinuityEvent::LocationControl {
+                    active: true,
+                    mask: crate::ipc::NmeaSentenceMask {
+                        gpgga: mask.gpgga,
+                        gprmc: mask.gprmc,
+                        gpvtg: false,
+                        gphdt: mask.gphdt,
+                    },
+                });
+            }
             if let Ok(pt) = self.phone_time.lock() {
                 evs.extend(pt.replay_events());
             }
@@ -1135,17 +1265,23 @@ impl SharedRuntimeState {
     /// Dumps the bounded 64 KiB flight recorder ring + counters to stderr, and when `emit_ipc` is
     /// true also publishes a bounded `ContinuityEvent::DiagDump` on `control.sock`.
     pub fn dump_diag(&self, emit_ipc: bool) {
-        let live_trims = self
+        let (live_trims, live_xruns) = self
             .audio_mixer()
-            .map(|m| m.trim_count().min(u64::from(u32::MAX)) as u32)
-            .unwrap_or(0);
-        log::dump_flight_recorder_to_stderr(live_trims);
+            .map(|m| {
+                (
+                    m.trim_count().min(u64::from(u32::MAX)) as u32,
+                    m.xrun_count(),
+                )
+            })
+            .unwrap_or((0, 0));
+        log::dump_flight_recorder_to_stderr(live_trims, live_xruns);
         if emit_ipc {
-            let snap = log::snapshot_diag(live_trims);
+            let snap = log::snapshot_diag(live_trims, live_xruns);
             self.continuity_out.push(ContinuityEvent::DiagDump {
                 uptime_ms: snap.uptime_ms,
                 errors: snap.errors,
                 audio_trims: snap.audio_trims,
+                alsa_xruns: snap.alsa_xruns,
                 coex_watchdogs: snap.coex_watchdogs,
                 sessions_connected: snap.sessions_connected,
                 ring_bytes: snap.ring_bytes,
@@ -1435,7 +1571,7 @@ impl SharedRuntimeState {
     /// 1) Immediately pauses BT paging 8 s + boosts mDNS discovery + arms `post_creds_rfcomm`.
     /// 2) Waits directly for `cprx-iap2-bt` to close RFCOMM (`BtStatusEvent::RfcommClosed`, bounded
     ///    by `POST_WIFI_CREDS_CLOSE_WAIT_CAP = 550 ms`), eliminating blind sleep coupling.
-    /// 3) Synchronously disconnects BT ACL and waits up to `POST_WIFI_DISCONNECT_WAIT` (`2,500 ms`,
+    /// 3) Synchronously disconnects BT ACL and waits up to `POST_WIFI_DISCONNECT_WAIT` (`3,000 ms`,
     ///    returning immediately once `Device1.Connected=false`) while `bt_coex_state=1` is still
     ///    active so `LMP_DETACH` finishes cleanly over the air. Holds `PostCredsDetachGuard`
     ///    across RFCOMM close + `LMP_DETACH` so early `mdns_ctrl_found` / `rtsp_accept` /

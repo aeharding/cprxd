@@ -382,28 +382,49 @@ impl ActiveSessionControl {
     }
 
     /// Sends an iAP2 Control Session payload (e.g. `LocationInformation 0xFFFB`) over Wi-Fi `iAPSendMessage`.
-    pub fn send_wifi_iap2_csm(&self, csm_bytes: &[u8]) -> bool {
-        let Ok(guard) = self.inner.lock() else {
-            return false;
+    ///
+    /// Checks both Reverse Event queue headroom (`can_queue_iap2()`) AND `Iap2Link` unacked window
+    /// headroom (`unacked_count() < max_outstanding`) strictly BEFORE advancing `link.tx_seq`,
+    /// guaranteeing zero link-sequence gaps under backpressure.
+    pub fn send_wifi_iap2_csm(&self, csm_bytes: &[u8]) -> Result<(), &'static str> {
+        let (tx, wifi_iap2_link) = {
+            let Ok(guard) = self.inner.lock() else {
+                return Err("session_lock_poisoned");
+            };
+            let Some(ref active) = *guard else {
+                return Err("no_active_session");
+            };
+            if active.stop.is_stopped() {
+                return Err("session_stopping");
+            }
+            let Some(ref tx) = active.event_tx else {
+                return Err("no_event_tx");
+            };
+            (tx.clone(), Arc::clone(&active.wifi_iap2_link))
         };
-        let Some(ref active) = *guard else {
-            return false;
-        };
-        let Some(ref tx) = active.event_tx else {
-            return false;
-        };
-        let Ok(mut link_g) = active.wifi_iap2_link.lock() else {
-            return false;
-        };
-        let Some(ref mut link) = *link_g else {
-            return false;
-        };
-        if link.phase() != cprx_iap2::link::LinkPhase::Open {
-            return false;
+        if !tx.can_queue_iap2() {
+            return Err("event_iap2_queue_full_or_closed");
         }
-        let framed = link.send_control_payload(csm_bytes);
-        tx.send_iap2_message(&framed);
-        true
+        let framed = {
+            let Ok(mut link_g) = wifi_iap2_link.lock() else {
+                return Err("iap2_link_lock_poisoned");
+            };
+            let Some(ref mut link) = *link_g else {
+                return Err("iap2_not_started");
+            };
+            if link.phase() != cprx_iap2::link::LinkPhase::Open {
+                return Err("iap2_not_open");
+            }
+            if !link.can_send_more() {
+                return Err("iap2_window_full");
+            }
+            link.send_control_payload(csm_bytes)
+        };
+        if tx.send_iap2_message(&framed) {
+            Ok(())
+        } else {
+            Err("event_queue_closed")
+        }
     }
 
     /// Installs a newly verified session. Returns `true` if a prior active session was replaced.
@@ -1698,5 +1719,75 @@ mod tests {
                 "type",
             ]
         );
+    }
+
+    #[test]
+    fn send_wifi_iap2_csm_enforces_unacked_window_without_tx_seq_gaps() {
+        use cprx_iap2::control::Iap2ControlSession;
+        use cprx_iap2::link::{CTRL_ACK, CTRL_SYN, LinkPacket, LinkSyncPayload, ParsedLinkItem};
+
+        let mut link = Iap2Link::new(0x10);
+        let _ = link.start_detect();
+        let _ = link.on_item(ParsedLinkItem::Detect);
+        // Negotiate max_outstanding = 2 via peer SYN|ACK
+        let peer_lsp = LinkSyncPayload {
+            max_outstanding: 2,
+            ..LinkSyncPayload::default()
+        };
+        let peer_syn_ack = LinkPacket {
+            control: CTRL_SYN | CTRL_ACK,
+            seq: 0x40,
+            ack: 0x10,
+            session_id: 0,
+            payload: peer_lsp.encode(),
+        };
+        let _ = link.on_item(ParsedLinkItem::Packet(peer_syn_ack));
+        assert_eq!(link.max_outstanding(), 2);
+        assert!(link.can_send_more());
+
+        let link_arc = Arc::new(Mutex::new(Some(link)));
+        let ctl = ActiveSessionControl::new();
+        let stop = Arc::new(SessionStopSignal::new());
+        let liveness = Arc::new(SessionLiveness::new(Instant::now()));
+        let tx = ReverseEventSender::new();
+        ctl.install(stop, liveness, Arc::clone(&link_arc));
+        ctl.set_event_tx(tx);
+
+        let csm =
+            Iap2ControlSession::encode_location_information(&["$GPHDT,180.5,T*39\r\n".to_string()]);
+        // Window = 2 -> first 2 packets succeed (seq 0x11, 0x12)
+        assert_eq!(ctl.send_wifi_iap2_csm(&csm), Ok(()));
+        assert_eq!(ctl.send_wifi_iap2_csm(&csm), Ok(()));
+        assert_eq!(
+            link_arc.lock().unwrap().as_ref().unwrap().unacked_count(),
+            2
+        );
+
+        // 3rd packet MUST fail closed with iap2_window_full WITHOUT advancing tx_seq!
+        assert_eq!(ctl.send_wifi_iap2_csm(&csm), Err("iap2_window_full"));
+        assert_eq!(
+            link_arc.lock().unwrap().as_ref().unwrap().unacked_count(),
+            2
+        );
+
+        // Peer cumulative ACK for 0x12 drains window -> next packet succeeds cleanly!
+        let ack_pkt = LinkPacket {
+            control: CTRL_ACK,
+            seq: 0x40,
+            ack: 0x12,
+            session_id: 0,
+            payload: Vec::new(),
+        };
+        let _ = link_arc
+            .lock()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .on_item(ParsedLinkItem::Packet(ack_pkt));
+        assert_eq!(
+            link_arc.lock().unwrap().as_ref().unwrap().unacked_count(),
+            0
+        );
+        assert_eq!(ctl.send_wifi_iap2_csm(&csm), Ok(()));
     }
 }

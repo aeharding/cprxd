@@ -245,6 +245,7 @@ fn main() -> ExitCode {
                --run-dir <dir>                Runtime socket directory (default /run/cprxd, mode 0750)\n\
                --control-sock <path>          Unix SOCK_STREAM control socket (default <run-dir>/control.sock)\n\
                --hid-sock <path>              Unix SOCK_DGRAM HID socket (default <run-dir>/hid.sock)\n\
+               --gps-sock <path>              Unix SOCK_DGRAM NMEA GPS socket (default <run-dir>/gps.sock)\n\
                --vpu-sock <path>              H.264 Annex-B video sink socket (e.g. /run/mzd/vpu-stream.sock)\n\
                --bt-coex-path <auto|none|p>   Wi-Fi/BT coex mode (default auto; use 'none' when host owns sysfs)\n\
                --width <px>                   Display width in pixels (320..=3840, default 800)\n\
@@ -670,7 +671,7 @@ fn main() -> ExitCode {
                             log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
                             // Pause BT paging 8 s, boost mDNS, wait directly for RFCOMM close
                             // (bounded at 550 ms), then synchronously disconnect BT ACL & wait up
-                            // to 2,500 ms for LMP_DETACH completion BEFORE setting bt_coex_state=0
+                            // to 3,000 ms for LMP_DETACH completion BEFORE setting bt_coex_state=0
                             // (with 8 s auto-restore watchdog)!
                             state_bt.schedule_post_creds_handoff(Some(peer_mac.clone()));
                         }

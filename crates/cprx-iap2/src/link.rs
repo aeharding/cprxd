@@ -313,6 +313,17 @@ impl Iap2Link {
         self.unacked.len()
     }
 
+    /// Negotiated maximum number of unacknowledged outbound link packets.
+    pub fn max_outstanding(&self) -> u8 {
+        self.max_outstanding
+    }
+
+    /// Returns `true` when the link is `Open` and has window headroom for another outbound packet
+    /// without risking unacked-buffer eviction or `tx_seq` gaps.
+    pub fn can_send_more(&self) -> bool {
+        self.phase == LinkPhase::Open && self.unacked.len() < usize::from(self.max_outstanding)
+    }
+
     /// Returns the initial 6-byte detection sequence to send immediately upon connection.
     pub fn start_detect(&mut self) -> Vec<u8> {
         self.phase = LinkPhase::Detecting;

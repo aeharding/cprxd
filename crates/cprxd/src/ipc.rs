@@ -9,8 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::io::AsRawFd;
-use std::os::unix::net::{UnixListener, UnixStream};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -358,7 +358,8 @@ pub enum ContinuityCommand {
         icons: Vec<OemIconDescriptor>,
     },
     SendLocation {
-        fix: GnssFix,
+        #[serde(default)]
+        fix: Option<GnssFix>,
         nmea_sentences: Vec<String>,
     },
     SetNavGain {
@@ -439,6 +440,8 @@ pub enum ContinuityEvent {
         uptime_ms: u64,
         errors: u32,
         audio_trims: u32,
+        #[serde(default, skip_serializing_if = "is_zero_u32")]
+        alsa_xruns: u32,
         coex_watchdogs: u32,
         sessions_connected: u32,
         ring_bytes: u32,
@@ -461,6 +464,10 @@ pub enum ContinuityEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         uncertainty_ms: Option<u32>,
     },
+}
+
+fn is_zero_u32(v: &u32) -> bool {
+    *v == 0
 }
 
 impl ContinuityEvent {
@@ -586,6 +593,14 @@ impl ContinuityEnvelope {
                         }
                     }
                 }
+                ContinuityCommand::SendLocation { nmea_sentences, .. }
+                    if nmea_sentences.len() > cprx_iap2::nmea::MAX_SENTENCES_PER_BATCH =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "too many nmea_sentences in send_location",
+                    ));
+                }
                 ContinuityCommand::SetNavGain { gain_db }
                     if !gain_db.is_finite()
                         || !(MIN_NAV_GAIN_DB..=MAX_NAV_GAIN_DB).contains(gain_db) =>
@@ -689,6 +704,36 @@ pub fn bind_unix_stream_safe(path: &Path) -> io::Result<UnixListener> {
     fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
     listener.set_nonblocking(true)?;
     Ok(listener)
+}
+
+/// Binds a Unix `SOCK_DGRAM` socket at `path` (`0660`), refusing to unlink symlinks or
+/// non-socket files (symlink-safe unlink, mirroring `bind_unix_stream_safe`).
+pub fn bind_unix_dgram_safe(path: &Path) -> io::Result<UnixDatagram> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_run_dir(parent)?;
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_socket() {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "refusing to unlink non-socket datagram path: {}",
+                        path.display()
+                    ),
+                ));
+            }
+            fs::remove_file(path)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let sock = UnixDatagram::bind(path)?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
+    sock.set_nonblocking(true)?;
+    Ok(sock)
 }
 
 struct ControlPeer {
@@ -881,6 +926,54 @@ impl ControlServer {
 }
 
 impl Drop for ControlServer {
+    fn drop(&mut self) {
+        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_socket()) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Head-unit-agnostic Unix `SOCK_DGRAM` ingress socket bound by `cprxd` at `/run/cprxd/gps.sock`
+/// (`0660`, symlink-safe unlink) for raw NMEA-0183 datagrams. Polled directly inside `cprx-control`
+/// with zero extra threads and zero idle CPU wakeups.
+pub struct GpsDgramServer {
+    path: PathBuf,
+    sock: UnixDatagram,
+}
+
+impl GpsDgramServer {
+    pub fn bind(path: &Path) -> io::Result<Self> {
+        let sock = bind_unix_dgram_safe(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            sock,
+        })
+    }
+
+    pub fn raw_fd(&self) -> RawFd {
+        self.sock.as_raw_fd()
+    }
+
+    /// Drains up to `max_batch` pending NMEA datagrams without blocking.
+    /// Reads into a `MAX_GPS_DATAGRAM_BYTES + 1` buffer so any oversized (`> 1,024 B`) datagram
+    /// preserves its oversized length and fails closed cleanly instead of being silently truncated.
+    pub fn drain_datagrams(&self, max_batch: usize) -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; cprx_iap2::nmea::MAX_GPS_DATAGRAM_BYTES + 1];
+        while out.len() < max_batch {
+            match self.sock.recv(&mut buf) {
+                Ok(0) => continue,
+                Ok(n) => out.push(buf[..n].to_vec()),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        out
+    }
+}
+
+impl Drop for GpsDgramServer {
     fn drop(&mut self) {
         if fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_socket()) {
             let _ = fs::remove_file(&self.path);
@@ -1253,6 +1346,7 @@ mod tests {
                     uptime_ms: 1300,
                     errors: 0,
                     audio_trims: 1,
+                    alsa_xruns: 0,
                     coex_watchdogs: 0,
                     sessions_connected: 1,
                     ring_bytes: 128,
@@ -1370,5 +1464,123 @@ mod tests {
             count += 1;
         }
         assert!(count >= 10);
+    }
+
+    #[test]
+    fn send_location_accepts_optional_fix_and_bounds_batch_size() {
+        let with_fix = r#"{"v":1,"ts_ms":1,"cmd":{"type":"send_location","fix":{"timestamp_utc_ms":1700000000000,"latitude_deg":37.3349,"longitude_deg":-122.0090,"altitude_m":20.0,"geoid_separation_m":-32.0,"speed_kph":48.0,"heading_deg":90.0,"satellites":9,"hdop":0.9,"fix_quality":"GpsFix"},"nmea_sentences":["$GPGGA,120000.00,3720.0940,N,12200.5400,W,1,09,0.9,20.0,M,-32.0,M,,*64\r\n"]}}"#;
+        let parsed_with = ContinuityEnvelope::from_ndjson_line(with_fix).unwrap();
+        assert!(matches!(
+            parsed_with.body,
+            ContinuityMessage::Command(ContinuityCommand::SendLocation {
+                fix: Some(_),
+                ref nmea_sentences
+            }) if nmea_sentences.len() == 1
+        ));
+
+        let without_fix = r#"{"v":1,"ts_ms":2,"cmd":{"type":"send_location","nmea_sentences":["$GNGGA,120000.00,3720.0940,N,12200.5400,W,1,09,0.9,20.0,M,-32.0,M,,*7A\r\n"]}}"#;
+        let parsed_without = ContinuityEnvelope::from_ndjson_line(without_fix).unwrap();
+        assert!(matches!(
+            parsed_without.body,
+            ContinuityMessage::Command(ContinuityCommand::SendLocation {
+                fix: None,
+                ref nmea_sentences
+            }) if nmea_sentences.len() == 1
+        ));
+
+        let too_many: Vec<String> = (0..17).map(|_| "$GPHDT,180.5,T*39".into()).collect();
+        let over_json = format!(
+            r#"{{"v":1,"ts_ms":3,"cmd":{{"type":"send_location","nmea_sentences":{}}}}}"#,
+            serde_json::to_string(&too_many).unwrap()
+        );
+        assert!(ContinuityEnvelope::from_ndjson_line(&over_json).is_err());
+    }
+
+    #[test]
+    fn diag_dump_omits_zero_alsa_xruns_and_emits_nonzero() {
+        let zero = ContinuityEnvelope::event(
+            10,
+            ContinuityEvent::DiagDump {
+                uptime_ms: 10,
+                errors: 0,
+                audio_trims: 0,
+                alsa_xruns: 0,
+                coex_watchdogs: 0,
+                sessions_connected: 1,
+                ring_bytes: 0,
+                truncated: false,
+                lines: Vec::new(),
+            },
+        )
+        .to_ndjson_line()
+        .unwrap();
+        assert!(!zero.contains("alsa_xruns"));
+
+        let nonzero = ContinuityEnvelope::event(
+            11,
+            ContinuityEvent::DiagDump {
+                uptime_ms: 11,
+                errors: 1,
+                audio_trims: 2,
+                alsa_xruns: 7,
+                coex_watchdogs: 0,
+                sessions_connected: 1,
+                ring_bytes: 0,
+                truncated: false,
+                lines: Vec::new(),
+            },
+        )
+        .to_ndjson_line()
+        .unwrap();
+        assert!(nonzero.contains(r#""alsa_xruns":7"#));
+    }
+
+    #[test]
+    fn gps_dgram_server_symlink_safe_bind_recv_oversized_and_drop_cleanup() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("cprxd-gps-dgram-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Refuse to unlink regular file or symlink
+        let reg = dir.join("regular.sock");
+        fs::write(&reg, b"keep-me").unwrap();
+        assert!(GpsDgramServer::bind(&reg).is_err());
+        assert_eq!(fs::read(&reg).unwrap(), b"keep-me");
+
+        let link = dir.join("link.sock");
+        symlink(&reg, &link).unwrap();
+        assert!(GpsDgramServer::bind(&link).is_err());
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        // Bind real gps.sock (`0660`), receive normal + oversized (>1024 B) datagrams
+        let gps_path = dir.join("gps.sock");
+        let srv = GpsDgramServer::bind(&gps_path).unwrap();
+        let mode = fs::metadata(&gps_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o660);
+
+        let tx = UnixDatagram::unbound().unwrap();
+        tx.send_to(b"$GPHDT,180.5,T*39\r\n", &gps_path).unwrap();
+        let oversized = vec![b'A'; cprx_iap2::nmea::MAX_GPS_DATAGRAM_BYTES + 128];
+        tx.send_to(&oversized, &gps_path).unwrap();
+
+        let drained = srv.drain_datagrams(8);
+        assert_eq!(drained.len(), 2);
+        assert_eq!(drained[0], b"$GPHDT,180.5,T*39\r\n");
+        assert_eq!(
+            drained[1].len(),
+            cprx_iap2::nmea::MAX_GPS_DATAGRAM_BYTES + 1,
+            "oversized datagram must remain > MAX_GPS_DATAGRAM_BYTES so parser rejects fail-closed"
+        );
+
+        drop(srv);
+        assert!(!gps_path.exists(), "Drop must clean up bound gps.sock");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -111,6 +111,7 @@ pub struct DiagSnapshot {
     pub uptime_ms: u64,
     pub errors: u32,
     pub audio_trims: u32,
+    pub alsa_xruns: u32,
     pub coex_watchdogs: u32,
     pub sessions_connected: u32,
     pub ring_bytes: u32,
@@ -119,7 +120,7 @@ pub struct DiagSnapshot {
 }
 
 /// Captures a bounded flight-recorder snapshot suitable for `ContinuityEvent::DiagDump`.
-pub fn snapshot_diag(live_audio_trims: u32) -> DiagSnapshot {
+pub fn snapshot_diag(live_audio_trims: u32, live_alsa_xruns: u32) -> DiagSnapshot {
     let (ring_bytes, lines, truncated) = match flight_ring().lock() {
         Ok(g) => {
             let (tail, trunc) = g.tail_bounded(DIAG_EVENT_MAX_PAYLOAD_BYTES);
@@ -135,6 +136,7 @@ pub fn snapshot_diag(live_audio_trims: u32) -> DiagSnapshot {
         uptime_ms: mono_ms(),
         errors: ERR_COUNT.load(Ordering::Relaxed),
         audio_trims: live_audio_trims,
+        alsa_xruns: live_alsa_xruns,
         coex_watchdogs: COEX_WATCHDOG_COUNT.load(Ordering::Relaxed),
         sessions_connected: SESSIONS_CONNECTED_COUNT.load(Ordering::Relaxed),
         ring_bytes,
@@ -145,7 +147,7 @@ pub fn snapshot_diag(live_audio_trims: u32) -> DiagSnapshot {
 
 /// Dumps the full bounded ~64 KiB flight recorder ring + counters to stderr (never holds
 /// the ring mutex while performing I/O).
-pub fn dump_flight_recorder_to_stderr(live_audio_trims: u32) {
+pub fn dump_flight_recorder_to_stderr(live_audio_trims: u32, live_alsa_xruns: u32) {
     let (ring_bytes, lines) = match flight_ring().lock() {
         Ok(g) => (g.total_bytes(), g.all_lines()),
         Err(p) => {
@@ -156,13 +158,14 @@ pub fn dump_flight_recorder_to_stderr(live_audio_trims: u32) {
     let uptime_ms = mono_ms();
     let errors = ERR_COUNT.load(Ordering::Relaxed);
     let trims = live_audio_trims;
+    let xruns = live_alsa_xruns;
     let watchdogs = COEX_WATCHDOG_COUNT.load(Ordering::Relaxed);
     let sessions = SESSIONS_CONNECTED_COUNT.load(Ordering::Relaxed);
 
     let mut err = std::io::stderr().lock();
     let _ = writeln!(
         err,
-        "=== CPRXD FLIGHT RECORDER DUMP uptime_ms={uptime_ms} ring_bytes={ring_bytes} lines={} errors={errors} audio_trims={trims} coex_watchdogs={watchdogs} sessions={sessions} ===",
+        "=== CPRXD FLIGHT RECORDER DUMP uptime_ms={uptime_ms} ring_bytes={ring_bytes} lines={} errors={errors} audio_trims={trims} alsa_xruns={xruns} coex_watchdogs={watchdogs} sessions={sessions} ===",
         lines.len()
     );
     for line in &lines {

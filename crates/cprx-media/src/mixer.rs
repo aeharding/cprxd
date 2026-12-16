@@ -2,17 +2,20 @@
 //! Shared 48 kHz Stereo Real-Time Audio Mixer, `AltAudioState` Classifier, Media Ducking,
 //! `SetNavGain`, and 20 ms Smooth Bose L/R Navigation Channel Split (`docs/WIRE_SPEC.md` §§11.2–11.3).
 
-use crate::alsa::StereoPlaybackSink;
+use crate::alsa::{AlsaStreamInfo, StereoPlaybackSink};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const MIXER_RATE_HZ: u32 = 48_000;
 pub const PERIOD_FRAMES: usize = 480; // 10 ms @ 48 kHz
 pub const MAX_RING_FRAMES: usize = 19_200; // 400 ms headroom -> 0 trims under Wi-Fi jitter
-pub const PREFILL_FRAMES: usize = 960; // 20 ms initial jitter prefill before draining
+/// 50 ms initial jitter prefill for `Media` music streams before draining (absorbs wireless AP
+/// jitter without ALSA underruns; `AltPrompt` and `Voice` bypass prefill at 0 ms instant attack).
+pub const PREFILL_FRAMES: usize = 2_400; // 50 ms @ 48 kHz
+pub const XRUN_LOG_INTERVAL: Duration = Duration::from_secs(5);
 pub const ALT_STALL_WATCHDOG_MS: u64 = 2_500;
 pub const ALT_AUTO_UNDUCK_GRACE_MS: u64 = 500;
 pub const DUCK_WATCHDOG_MS: u64 = 25_000;
@@ -125,6 +128,10 @@ impl LaneRing {
 
     fn is_empty(&self) -> bool {
         self.samples.len() < 2
+    }
+
+    fn is_drainable(&self) -> bool {
+        self.samples.len() >= 2 && (self.primed || self.samples.len() >= PREFILL_FRAMES * 2)
     }
 }
 
@@ -371,8 +378,12 @@ impl MixerCore {
         !self.media.is_empty() || !self.alt.is_empty() || !self.voice.is_empty()
     }
 
+    pub fn has_drainable_audio(&self) -> bool {
+        self.media.is_drainable() || self.alt.is_drainable() || self.voice.is_drainable()
+    }
+
     pub fn should_close_idle(&self, now_ms: u64) -> bool {
-        if self.has_pending_audio() {
+        if self.has_drainable_audio() {
             return false;
         }
         match self.last_audio_ms {
@@ -581,6 +592,10 @@ pub trait MixerCallbacks: Send + Sync + 'static {
     fn on_alt_audio_state(&self, active: bool);
     fn on_nav_split_state(&self, active: bool);
     fn on_audio_error(&self, msg: &str);
+    /// Fired once each time the lazy ALSA playback sink transitions from closed to open.
+    fn on_alsa_opened(&self, _info: AlsaStreamInfo) {}
+    /// Rate-limited (`5 s`) callback fired whenever ALSA playback recovers from XRUN (`EPIPE`/`ESTRPIPE`).
+    fn on_alsa_xrun(&self, _delta: u32, _total: u32, _suppressed: u32) {}
 }
 
 /// Thread-safe handle to the shared 48 kHz stereo ALSA mixer engine.
@@ -590,6 +605,7 @@ pub struct AudioMixerHandle {
     wake: Arc<Condvar>,
     cb: Arc<dyn MixerCallbacks>,
     flush_pending: Arc<AtomicBool>,
+    alsa_xruns: Arc<AtomicU32>,
 }
 
 impl AudioMixerHandle {
@@ -602,11 +618,13 @@ impl AudioMixerHandle {
         let core = Arc::new(Mutex::new(MixerCore::new(bose_nav_split)));
         let wake = Arc::new(Condvar::new());
         let flush_pending = Arc::new(AtomicBool::new(false));
+        let alsa_xruns = Arc::new(AtomicU32::new(0));
 
         let core_t = Arc::clone(&core);
         let wake_t = Arc::clone(&wake);
         let cb_t = Arc::clone(&cb);
         let flush_t = Arc::clone(&flush_pending);
+        let xruns_t = Arc::clone(&alsa_xruns);
 
         if let Err(e) = thread::Builder::new()
             .name("cprx-alsa-mix".into())
@@ -619,6 +637,29 @@ impl AudioMixerHandle {
 
                 let mut period_buf = [0i16; PERIOD_FRAMES * 2];
                 let mut open_err_logged = false;
+                let mut was_open = sink.is_open();
+                let mut last_xrun_log: Option<Instant> = None;
+                let mut suppressed_xruns = 0u32;
+
+                let mut drain_xruns = |sink_ref: &mut S| {
+                    let delta = sink_ref.take_xrun_count();
+                    if delta == 0 {
+                        return;
+                    }
+                    let total = xruns_t
+                        .fetch_add(delta, Ordering::Relaxed)
+                        .saturating_add(delta);
+                    let now_i = Instant::now();
+                    if last_xrun_log
+                        .is_none_or(|t| now_i.saturating_duration_since(t) >= XRUN_LOG_INTERVAL)
+                    {
+                        let suppressed = std::mem::take(&mut suppressed_xruns);
+                        last_xrun_log = Some(now_i);
+                        cb_t.on_alsa_xrun(delta, total, suppressed);
+                    } else {
+                        suppressed_xruns = suppressed_xruns.saturating_add(delta);
+                    }
+                };
 
                 while !stop.load(Ordering::Acquire) {
                     let now = mono_ms();
@@ -643,6 +684,8 @@ impl AudioMixerHandle {
                     if had_audio || sink.is_open() {
                         if should_close {
                             sink.close();
+                            drain_xruns(&mut sink);
+                            was_open = false;
                             open_err_logged = false;
                             park_idle = true;
                         } else if let Err(e) = sink.write_frames(&period_buf) {
@@ -651,7 +694,9 @@ impl AudioMixerHandle {
                                 open_err_logged = true;
                             }
                             sink.close();
-                            let backoff_start = std::time::Instant::now();
+                            drain_xruns(&mut sink);
+                            was_open = false;
+                            let backoff_start = Instant::now();
                             let backoff_dur = Duration::from_millis(25);
                             if let Ok(mut guard) = core_t.lock() {
                                 while !stop.load(Ordering::Acquire) {
@@ -667,6 +712,15 @@ impl AudioMixerHandle {
                             }
                         } else {
                             open_err_logged = false;
+                            let is_open_now = sink.is_open();
+                            if !was_open
+                                && is_open_now
+                                && let Some(info) = sink.stream_info()
+                            {
+                                cb_t.on_alsa_opened(info);
+                            }
+                            was_open = is_open_now;
+                            drain_xruns(&mut sink);
                         }
                     } else {
                         park_idle = true;
@@ -676,7 +730,7 @@ impl AudioMixerHandle {
                         && let Ok(guard) = core_t.lock()
                         && !stop.load(Ordering::Acquire)
                         && !flush_t.load(Ordering::Acquire)
-                        && !guard.has_pending_audio()
+                        && !guard.has_drainable_audio()
                     {
                         let wait_dur = guard
                             .next_idle_wait(mono_ms())
@@ -685,6 +739,7 @@ impl AudioMixerHandle {
                     }
                 }
                 sink.close();
+                drain_xruns(&mut sink);
             })
         {
             cb.on_audio_error(&format!("spawn cprx-alsa-mix thread failed: {e}"));
@@ -695,6 +750,7 @@ impl AudioMixerHandle {
             wake,
             cb,
             flush_pending,
+            alsa_xruns,
         }
     }
 
@@ -785,6 +841,11 @@ impl AudioMixerHandle {
 
     pub fn trim_count(&self) -> u64 {
         self.core.lock().map(|c| c.total_trim_count()).unwrap_or(0)
+    }
+
+    /// Monotonic count of ALSA playback XRUN (`EPIPE`/`ESTRPIPE`) recoveries across daemon uptime.
+    pub fn xrun_count(&self) -> u32 {
+        self.alsa_xruns.load(Ordering::Relaxed)
     }
 }
 
@@ -884,11 +945,14 @@ mod tests {
         // Now open live AltPrompt with spoken nav = 8000 (mono) alongside stereo media
         // (L=10000, R=2000 -> ducked 0.5: L=5000, R=1000 -> mono=3000)
         m.on_stream_opened(MixerLane::AltPrompt, 200);
-        let mut media2 = Vec::with_capacity(PERIOD_FRAMES * 8);
-        let mut alt_pcm = Vec::with_capacity(PERIOD_FRAMES * 8);
-        for _ in 0..(PERIOD_FRAMES * 4) {
+        let media2_frames = PREFILL_FRAMES + PERIOD_FRAMES * 4;
+        let mut media2 = Vec::with_capacity(media2_frames * 2);
+        for _ in 0..media2_frames {
             media2.push(10_000);
             media2.push(2_000);
+        }
+        let mut alt_pcm = Vec::with_capacity(PERIOD_FRAMES * 8);
+        for _ in 0..(PERIOD_FRAMES * 4) {
             alt_pcm.push(8_000);
             alt_pcm.push(8_000);
         }
@@ -1096,6 +1160,166 @@ mod tests {
             t0.elapsed() < Duration::from_millis(100),
             "mixer took too long to wake: {:?}",
             t0.elapsed()
+        );
+
+        stop.store(true, Ordering::Release);
+        mixer.signal_wake();
+    }
+
+    #[test]
+    fn media_prefill_requires_50ms_while_alt_and_voice_attack_immediately() {
+        assert_eq!(PREFILL_FRAMES, 2_400);
+        let mut out = [0i16; PERIOD_FRAMES * 2];
+
+        // Media stays unprimed below 2,400 frames (50 ms @ 48 kHz) and does not spin as drainable.
+        let mut m = MixerCore::new(false);
+        let below = vec![3_000i16; (PREFILL_FRAMES - 1) * 2];
+        m.push_pcm(MixerLane::Media, &below, 100);
+        assert!(m.has_pending_audio());
+        assert!(!m.has_drainable_audio());
+        let (had_before, _) = m.mix_period(&mut out, 110);
+        assert!(!had_before);
+        assert_eq!(out[0], 0);
+
+        // 1 additional stereo frame reaches 2,400 frames -> primes and drains cleanly (FIFO).
+        m.push_pcm(MixerLane::Media, &[3_000, -3_000], 120);
+        assert!(m.has_drainable_audio());
+        let (had_after, _) = m.mix_period(&mut out, 130);
+        assert!(had_after);
+        assert_eq!((out[0], out[1]), (3_000, 3_000));
+
+        // AltPrompt bypasses Media prefill -> 0 ms instant attack on even 1 stereo frame!
+        let mut m_alt = MixerCore::new(false);
+        m_alt.on_stream_opened(MixerLane::AltPrompt, 100);
+        m_alt.push_pcm(MixerLane::AltPrompt, &[4_200, 4_200], 100);
+        assert!(m_alt.has_drainable_audio());
+        let (had_alt, _) = m_alt.mix_period(&mut out, 110);
+        assert!(had_alt);
+        assert_eq!((out[0], out[1]), (4_200, 4_200));
+
+        // Voice (Siri / phone call) also bypasses Media prefill -> 0 ms instant attack!
+        let mut m_voice = MixerCore::new(false);
+        m_voice.on_stream_opened(MixerLane::Voice, 100);
+        m_voice.push_pcm(MixerLane::Voice, &[-2_500, -2_500], 100);
+        assert!(m_voice.has_drainable_audio());
+        let (had_voice, _) = m_voice.mix_period(&mut out, 110);
+        assert!(had_voice);
+        assert_eq!((out[0], out[1]), (-2_500, -2_500));
+    }
+
+    #[test]
+    fn mixer_handle_logs_alsa_open_once_per_open_and_tracks_rate_limited_xruns() {
+        struct XrunMockSink {
+            open: bool,
+            writes: Arc<AtomicU32>,
+            pending_xruns: u32,
+        }
+        impl StereoPlaybackSink for XrunMockSink {
+            fn ensure_open(&mut self) -> std::io::Result<()> {
+                self.open = true;
+                Ok(())
+            }
+            fn is_open(&self) -> bool {
+                self.open
+            }
+            fn write_frames(&mut self, buf: &[i16]) -> std::io::Result<usize> {
+                self.open = true;
+                let n = self.writes.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == 1 {
+                    self.pending_xruns += 2;
+                } else if n == 2 {
+                    self.pending_xruns += 3;
+                }
+                Ok(buf.len() / 2)
+            }
+            fn delay_frames(&self) -> Option<isize> {
+                Some(0)
+            }
+            fn drop_and_prepare(&mut self) {}
+            fn close(&mut self) {
+                self.open = false;
+            }
+            fn stream_info(&self) -> Option<AlsaStreamInfo> {
+                self.open.then(|| AlsaStreamInfo {
+                    device: "hw:0,0".into(),
+                    rate_hz: 48_000,
+                    channels: 2,
+                    period_frames: 480,
+                    buffer_frames: 1_920,
+                })
+            }
+            fn take_xrun_count(&mut self) -> u32 {
+                std::mem::take(&mut self.pending_xruns)
+            }
+        }
+
+        struct RecordingCb {
+            opened: Mutex<Vec<AlsaStreamInfo>>,
+            xrun_logs: Mutex<Vec<(u32, u32, u32)>>,
+        }
+        impl MixerCallbacks for RecordingCb {
+            fn on_alt_audio_state(&self, _active: bool) {}
+            fn on_nav_split_state(&self, _active: bool) {}
+            fn on_audio_error(&self, _msg: &str) {}
+            fn on_alsa_opened(&self, info: AlsaStreamInfo) {
+                self.opened.lock().unwrap().push(info);
+            }
+            fn on_alsa_xrun(&self, delta: u32, total: u32, suppressed: u32) {
+                self.xrun_logs
+                    .lock()
+                    .unwrap()
+                    .push((delta, total, suppressed));
+            }
+        }
+
+        let writes = Arc::new(AtomicU32::new(0));
+        let cb = Arc::new(RecordingCb {
+            opened: Mutex::new(Vec::new()),
+            xrun_logs: Mutex::new(Vec::new()),
+        });
+        let stop = Arc::new(AtomicBool::new(false));
+        let mixer = AudioMixerHandle::spawn(
+            false,
+            XrunMockSink {
+                open: false,
+                writes: Arc::clone(&writes),
+                pending_xruns: 0,
+            },
+            Arc::clone(&cb) as Arc<dyn MixerCallbacks>,
+            Arc::clone(&stop),
+        );
+
+        let pcm = vec![1_500i16; PERIOD_FRAMES * 6];
+        mixer.push_pcm(MixerLane::AltPrompt, &pcm);
+
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while (writes.load(Ordering::Acquire) < 3 || mixer.xrun_count() < 5)
+            && Instant::now() < deadline
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        assert!(writes.load(Ordering::Acquire) >= 3);
+        assert_eq!(
+            mixer.xrun_count(),
+            5,
+            "all XRUN recoveries across writes must be counted"
+        );
+        let opened = cb.opened.lock().unwrap();
+        assert_eq!(
+            opened.len(),
+            1,
+            "ALSA_PLAYBACK_OPEN must fire exactly once per open"
+        );
+        assert_eq!(opened[0].device, "hw:0,0");
+        assert_eq!(opened[0].rate_hz, 48_000);
+        assert_eq!(opened[0].period_frames, 480);
+        assert_eq!(opened[0].buffer_frames, 1_920);
+        let xlogs = cb.xrun_logs.lock().unwrap();
+        assert_eq!(
+            xlogs.as_slice(),
+            &[(2, 2, 0)],
+            "second XRUN burst within 5 s must be counted in xrun_count() but rate-limited in logs"
         );
 
         stop.store(true, Ordering::Release);

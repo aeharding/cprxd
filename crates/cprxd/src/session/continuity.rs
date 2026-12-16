@@ -5,14 +5,13 @@ use super::bt_map::{BtControllerMap, map_path_for_homekit};
 use super::hid_sink::dispatch_continuity_hid;
 use super::{DEFAULT_PAIRING_MODE_TIMEOUT, SharedRuntimeState};
 use crate::ipc::{
-    ContinuityCommand, ContinuityEvent, ControlServer, Entity, ModeTransferType,
+    ContinuityCommand, ContinuityEvent, ControlServer, Entity, GpsDgramServer, ModeTransferType,
     ResourceConstraint, SpeechMode,
 };
 use crate::log;
 use crate::{cprx_err, cprx_info, cprx_life};
 use cprx_hid::wake::WakeNotifier;
 use cprx_iap2::bt_cache::{clear_bt_last, format_mac, parse_mac};
-use cprx_iap2::control::Iap2ControlSession;
 use cprx_rtsp::events::EventPriority;
 use cprx_rtsp::server::build_change_modes_plist;
 use std::collections::VecDeque;
@@ -163,22 +162,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             state.apply_oem_icons_from_ipc(label, icons);
         }
         ContinuityCommand::SendLocation { nmea_sentences, .. } => {
-            if !state.location_active.load(Ordering::Relaxed) {
-                return;
-            }
-            let mask = state.location_mask.lock().map(|g| *g).unwrap_or_default();
-            let filtered: Vec<String> = nmea_sentences
-                .into_iter()
-                .filter(|s| {
-                    (mask.gpgga && s.starts_with("$GPGGA"))
-                        || (mask.gprmc && s.starts_with("$GPRMC"))
-                        || (mask.gphdt && s.starts_with("$GPHDT"))
-                })
-                .collect();
-            if !filtered.is_empty() {
-                let csm = Iap2ControlSession::encode_location_information(&filtered);
-                let _ = state.session_ctl.send_wifi_iap2_csm(&csm);
-            }
+            state.forward_nmea_sentences("ipc", &nmea_sentences);
         }
         ContinuityCommand::SetNavGain { gain_db } => {
             if let Ok(mut g) = state.nav_gain_db.lock() {
@@ -519,14 +503,35 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                 }
             };
 
+            let gps_server = match GpsDgramServer::bind(&state.cfg.gps_sock) {
+                Ok(g) => {
+                    cprx_life!("GPS_LISTENING", "unix={}", state.cfg.gps_sock.display());
+                    Some(g)
+                }
+                Err(e) => {
+                    cprx_err!(
+                        "GPS datagram bind failed on {}: {e}",
+                        state.cfg.gps_sock.display()
+                    );
+                    None
+                }
+            };
+
             let wake = state.continuity_out.wake_notifier();
-            let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(10);
+            let mut pfds: Vec<libc::pollfd> = Vec::with_capacity(12);
 
             while !stop.load(Ordering::Acquire) {
                 // Drain wake fd strictly BEFORE checking inbound sockets & outbound queue so any
                 // concurrent outbox push or shutdown leaves wake fd readable (zero lost wakeups).
                 if let Some(ref w) = wake {
                     w.drain();
+                }
+
+                // 0. Drain raw NMEA-0183 datagrams from /run/cprxd/gps.sock (non-blocking, bounded).
+                if let Some(ref gps) = gps_server {
+                    for raw in gps.drain_datagrams(32) {
+                        state.handle_gps_datagram(&raw);
+                    }
                 }
 
                 // 1. Poll inbound commands first: immediately reaps disconnected peers (freeing
@@ -573,6 +578,13 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                 }
                 if let Some(ref srv) = server {
                     srv.collect_poll_fds(&mut pfds);
+                }
+                if let Some(ref gps) = gps_server {
+                    pfds.push(libc::pollfd {
+                        fd: gps.raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    });
                 }
 
                 if pfds.is_empty() {

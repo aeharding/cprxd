@@ -30,6 +30,16 @@ pub fn parse_alsa_card_dev(spec: &str) -> (u32, u32) {
     (0, 0)
 }
 
+/// Resolved Linux ALSA PCM stream parameters emitted once per playback open (`ALSA_PLAYBACK_OPEN`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AlsaStreamInfo {
+    pub device: String,
+    pub rate_hz: u32,
+    pub channels: u16,
+    pub period_frames: usize,
+    pub buffer_frames: usize,
+}
+
 /// Abstract 48 kHz S16_LE stereo audio output sink (real Linux ALSA or deterministic test mock).
 pub trait StereoPlaybackSink: Send {
     fn ensure_open(&mut self) -> io::Result<()>;
@@ -38,6 +48,15 @@ pub trait StereoPlaybackSink: Send {
     fn delay_frames(&self) -> Option<isize>;
     fn drop_and_prepare(&mut self);
     fn close(&mut self);
+    /// Returns resolved stream parameters when currently open (for `ALSA_PLAYBACK_OPEN`).
+    fn stream_info(&self) -> Option<AlsaStreamInfo> {
+        None
+    }
+    /// Returns and resets the number of ALSA XRUN (`EPIPE`/`ESTRPIPE`) recoveries since the
+    /// previous call.
+    fn take_xrun_count(&mut self) -> u32 {
+        0
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -217,6 +236,7 @@ pub mod linux {
         pub channels: u16,
         pub period_frames: usize,
         pub buffer_frames: usize,
+        xrun_recoveries: u32,
     }
 
     impl KernelAlsaPcm {
@@ -372,7 +392,12 @@ pub mod linux {
                 channels: actual_ch,
                 period_frames: actual_period,
                 buffer_frames: actual_buf,
+                xrun_recoveries: 0,
             })
+        }
+
+        pub fn take_xrun_recoveries(&mut self) -> u32 {
+            std::mem::take(&mut self.xrun_recoveries)
         }
 
         pub fn prepare(&self) -> io::Result<()> {
@@ -447,6 +472,7 @@ pub mod linux {
                 match err.raw_os_error() {
                     Some(libc::EINTR) => continue,
                     Some(libc::EPIPE) | Some(libc::ESTRPIPE) => {
+                        self.xrun_recoveries = self.xrun_recoveries.saturating_add(1);
                         xrun_retries += 1;
                         if xrun_retries > MAX_XRUN_RETRIES {
                             return Err(err);
@@ -506,6 +532,7 @@ pub mod linux {
                 match err.raw_os_error() {
                     Some(libc::EINTR) => continue,
                     Some(libc::EPIPE) | Some(libc::ESTRPIPE) => {
+                        self.xrun_recoveries = self.xrun_recoveries.saturating_add(1);
                         xrun_retries += 1;
                         if xrun_retries > MAX_XRUN_RETRIES {
                             return Err(err);
@@ -525,6 +552,7 @@ pub mod linux {
         card: u32,
         dev: u32,
         pcm: Option<KernelAlsaPcm>,
+        pending_xruns: u32,
     }
 
     impl LazyAlsaPlayback {
@@ -534,6 +562,7 @@ pub mod linux {
                 card,
                 dev,
                 pcm: None,
+                pending_xruns: 0,
             }
         }
     }
@@ -572,9 +601,28 @@ pub mod linux {
         }
 
         fn close(&mut self) {
-            if let Some(p) = self.pcm.take() {
+            if let Some(mut p) = self.pcm.take() {
+                self.pending_xruns = self.pending_xruns.saturating_add(p.take_xrun_recoveries());
                 p.drop_stream();
             }
+        }
+
+        fn stream_info(&self) -> Option<AlsaStreamInfo> {
+            self.pcm.as_ref().map(|p| AlsaStreamInfo {
+                device: format!("hw:{},{}", self.card, self.dev),
+                rate_hz: p.rate,
+                channels: p.channels,
+                period_frames: p.period_frames,
+                buffer_frames: p.buffer_frames,
+            })
+        }
+
+        fn take_xrun_count(&mut self) -> u32 {
+            let live = self
+                .pcm
+                .as_mut()
+                .map_or(0, KernelAlsaPcm::take_xrun_recoveries);
+            std::mem::take(&mut self.pending_xruns).saturating_add(live)
         }
     }
 

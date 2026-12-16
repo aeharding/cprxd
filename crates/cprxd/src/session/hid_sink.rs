@@ -10,6 +10,7 @@ use cprx_hid::descriptors::{
 };
 use cprx_hid::hid_bridge::HidOutputSink;
 use cprx_hid::wake::WakeNotifier;
+use cprx_media::alsa::AlsaStreamInfo;
 use cprx_media::mixer::MixerCallbacks;
 use cprx_rtsp::events::ReverseEventSender;
 use std::sync::Arc;
@@ -110,6 +111,22 @@ impl MixerCallbacks for DaemonMixerCallbacks {
 
     fn on_audio_error(&self, msg: &str) {
         cprx_err!("{msg}");
+    }
+
+    fn on_alsa_opened(&self, info: AlsaStreamInfo) {
+        cprx_life!(
+            "ALSA_PLAYBACK_OPEN",
+            "dev={} rate={} ch={} period={} buf={}",
+            info.device,
+            info.rate_hz,
+            info.channels,
+            info.period_frames,
+            info.buffer_frames
+        );
+    }
+
+    fn on_alsa_xrun(&self, delta: u32, total: u32, suppressed: u32) {
+        cprx_err!("ALSA_PLAYBACK_XRUN: recovered={delta} total={total} suppressed={suppressed}");
     }
 }
 

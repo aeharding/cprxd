@@ -319,8 +319,8 @@ Control Session Parameter TLV (repeated until MessageLength):
 | `0x5703` | `AccessoryWiFiConfigurationInformation` | Acc → iOS | Wi-Fi AP credentials (see §5.3.3) |
 | `0x4E03` | `StartBluetoothConnectionUpdates` | Acc → iOS | Subscribe to BT transport availability / CarPlay handoff status |
 | `0x4E04` | `BluetoothConnectionUpdate` | iOS → Acc | BT transport status update |
-| `0xFFFA` | `StartLocationInformation` | iOS → Acc | iPhone subscribes to NMEA sentences (Param `0x0001`=GGA, `0x0002`=RMC, `0x0003`=GSV, `0x0007`=HDT; optional min-interval ms `32769..32775`) |
-| `0xFFFB` | `LocationInformation` | Acc → iOS | Param `0x0000`: UTF-8 NUL-terminated NMEA 0183 sentence (`$GPGGA...*XX\r\n`, `$GPRMC...*XX\r\n`, `$GPHDT...*XX\r\n`) |
+| `0xFFFA` | `StartLocationInformation` | iOS → Acc | iPhone subscribes to NMEA sentences: Param `0x0000`=ComponentID, bare flags `0x0001`=GGA / `0x0002`=RMC / `0x0003`=GSV / `0x0007`=HDT, and min-interval filter params `0x8001` (`32769`)=GGA / `0x8002` (`32770`)=RMC / `0x8007` (`32775`)=HDT (if only ComponentID or empty params arrive, default to all advertised kinds: GGA+RMC+HDT) |
+| `0xFFFB` | `LocationInformation` | Acc → iOS | Param `0x0000`: UTF-8 NUL-terminated NMEA 0183 sentence (`$GPGGA...*XX\r\n`, `$GPRMC...*XX\r\n`, `$GPHDT...*XX\r\n`; multi-GNSS `$GN` talkers normalized to `$GP` with recomputed XOR checksum) |
 | `0xFFFC` | `StopLocationInformation` | iOS → Acc | Stop emitting `LocationInformation` |
 | `0x5200` | `StartRouteGuidanceUpdates` | Acc → iOS | Subscribe to turn-by-turn guidance updates (sent over Wi-Fi iAP2 after `0x1D02`) |
 | `0x5201` | `RouteGuidanceUpdate` | iOS → Acc | Active route state, current road, destination, ETA, distance to maneuver |
@@ -1015,7 +1015,7 @@ Therefore, the receiver MUST compute `is_spoken_nav_prompt` as follows:
 
 ### 11.3 Shared 48 kHz Stereo ALSA Mixer & Bose L/R Navigation Channel Split
 
-All active downlink CarPlay streams (`MainHighAudio`, `MainAudio`, `AltAudio`) resample to **48,000 Hz, 16-bit signed LE (`S16_LE`), 2-channel stereo** and mix inside a single real-time ALSA playback thread writing to `hw:0,0` (10 ms periods, ~40 ms ring buffer, `SCHED_FIFO` or nice `-15`, opening `hw:0,0` lazily when audio is live and releasing cleanly on silence/disconnect if shared).
+All active downlink CarPlay streams (`MainHighAudio`, `MainAudio`, `AltAudio`) resample to **48,000 Hz, 16-bit signed LE (`S16_LE`), 2-channel stereo** and mix inside a single real-time ALSA playback thread writing to `hw:0,0` (10 ms periods, ~40 ms ring buffer, `SCHED_FIFO` or nice `-15`, opening `hw:0,0` lazily when audio is live and releasing cleanly on silence/disconnect if shared). `Media` streams prefill **`50 ms` (`2,400` frames)** before draining to absorb wireless 2.4 GHz AP jitter without ALSA underruns, while `AltPrompt` (navigation/alerts) and `Voice` (Siri/telephony) bypass prefill for **`0 ms`** instant attack. Resolved ALSA parameters are logged once per open (`ALSA_PLAYBACK_OPEN`), and `EPIPE`/`ESTRPIPE` XRUN recoveries are counted atomically (`alsa_xruns`) with rate-limited `ALSA_PLAYBACK_XRUN` error reporting.
 
 **Media Ducking & Software Nav Gain:**
 - Apply smooth linear gain ramp (over `duckAudio.durationMs`, clamped `10..2000 ms`) to `media` streams on `duckAudio`/`unduckAudio`.

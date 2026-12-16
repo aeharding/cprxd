@@ -6,5 +6,6 @@ pub mod bluez;
 pub mod bt_cache;
 pub mod control;
 pub mod link;
+pub mod nmea;
 pub mod rfcomm_runner;
 pub mod vendor_ie;

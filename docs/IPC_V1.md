@@ -4,11 +4,12 @@
 **Protocol Version:** `CONTINUITY_API_VERSION = 1`  
 **Golden Fixtures:** [`fixtures/ipc_v1_commands.ndjson`](../fixtures/ipc_v1_commands.ndjson), [`fixtures/ipc_v1_events.ndjson`](../fixtures/ipc_v1_events.ndjson), [`fixtures/ipc_v1_invalid.ndjson`](../fixtures/ipc_v1_invalid.ndjson), [`fixtures/ios_wire_15_18_26.json`](../fixtures/ios_wire_15_18_26.json)
 
-`cprxd` is a standalone, head-unit-agnostic Wireless CarPlay receiver sidecar daemon for Linux. It exposes three clean local IPC channels so any host compositor, automotive shell, or desktop player can integrate Wireless CarPlay without coupling to Mazda- or vendor-specific protocols:
+`cprxd` is a standalone, head-unit-agnostic Wireless CarPlay receiver sidecar daemon for Linux. It exposes four clean local IPC channels so any host compositor, automotive shell, or desktop player can integrate Wireless CarPlay without coupling to Mazda- or vendor-specific protocols:
 
 1. **Video Stream Client (`--vpu-sock`)** — Binary `[u32_le len][H.264 Annex-B]` frames written to a host-owned Unix `SOCK_STREAM` video decoder socket (e.g., `/run/mzd/vpu-stream.sock` or `/run/cprxd/vpu-stream.sock`).
 2. **Control & Metadata Server (`/run/cprxd/control.sock`)** — `cprxd`-bound Unix `SOCK_STREAM` (`0660`) speaking versioned `v=1` UTF-8 NDJSON (`<= 16 KiB/line`).
 3. **Low-Latency HID Bridge (`/run/cprxd/hid.sock`)** — `cprxd`-bound Unix `SOCK_DGRAM` (`0660`) receiving compact ASCII touch/knob/mode datagrams (`<= 128 B/datagram`).
+4. **Raw Vehicle GNSS NMEA Ingress (`/run/cprxd/gps.sock`)** — `cprxd`-bound Unix `SOCK_DGRAM` (`0660`) receiving raw ASCII NMEA-0183 datagrams (`<= 1,024 B/datagram`) for CarPlay `LocationInformation` (`0xFFFB`).
 
 ---
 
@@ -30,9 +31,9 @@
 
 1. **Runtime directory & symlink-safe socket binding:**
    - Default runtime directory: **`/run/cprxd`** (configurable via `--run-dir` or `CPRX_RUN_DIR`, mode **`0750`**). `cprxd` fails closed if `run_dir` is a symlink or non-directory.
-   - `cprxd` **binds and owns** both `/run/cprxd/control.sock` (`AF_UNIX`, `SOCK_STREAM`, mode **`0660`**) and `/run/cprxd/hid.sock` (`AF_UNIX`, `SOCK_DGRAM`, mode **`0660`**).
+   - `cprxd` **binds and owns** `/run/cprxd/control.sock` (`AF_UNIX`, `SOCK_STREAM`, mode **`0660`**), `/run/cprxd/hid.sock` (`AF_UNIX`, `SOCK_DGRAM`, mode **`0660`**), and `/run/cprxd/gps.sock` (`AF_UNIX`, `SOCK_DGRAM`, mode **`0660`**).
    - **Symlink-safe unlink:** Before removing an existing path prior to `bind()`, `cprxd` calls `lstat()` (`symlink_metadata`) and verifies `S_ISSOCK`. Regular files, directories, FIFOs, and symlinks are **never** unlinked.
-   - **Unix sockets only:** `cprxd` speaks strictly over local `AF_UNIX` sockets (`/run/cprxd/control.sock` and `/run/cprxd/hid.sock`) — zero loopback UDP IPC sockets.
+   - **Unix sockets only:** `cprxd` speaks strictly over local `AF_UNIX` sockets (`/run/cprxd/{control,hid,gps}.sock`) — zero loopback UDP IPC sockets.
 2. **Hardware boundary & radio coexistence delegation:**
    - `cprxd` owns AirPlay TCP/UDP listeners on `--iface`, MFi 2.0C I2C (`--mfi-bus`), BlueZ iAP2 RFCOMM profile on `--hci`, and CarPlay ALSA playback/capture (`--alsa-dev`) only while a CarPlay audio stream is live (lazy open/close).
    - Display presentation, touch/knob hardware capture, and platform power/camera switching remain owned by the host compositor/supervisor.
@@ -41,7 +42,7 @@
    - Emits `TimeObservation { source, valid: false, observed_mono_ms }` for every previously active phone-time source, `SessionState { connected: false, wireless: true }`, `AltAudioState { active: false }` (if active), and `RadioPriority { wifi_priority: false }` (if prioritized).
    - Immediately closes its `--vpu-sock` connection (sending EOF to the video decoder).
    - Silences and releases ALSA rings, resets the touch resampler, PLL, and knob coalescer, and stays ready for the next phone without exiting.
-4. **Crash-restart idempotency:** Host clients detect EOF on `control.sock` and `vpu-stream.sock`, clear CarPlay overlays/audio/radio priority/phone time, and reconnect to `/run/cprxd/control.sock` once `cprxd` restarts. On accept, `cprxd` immediately sends `Hello` followed by current `RadioPriority`, plus `SessionState` and any active `TimeObservation` snapshots if a session is live.
+4. **Crash-restart idempotency:** Host clients detect EOF on `control.sock` and `vpu-stream.sock`, clear CarPlay overlays/audio/radio priority/phone time, and reconnect to `/run/cprxd/control.sock` once `cprxd` restarts. On accept, `cprxd` immediately sends `Hello` followed by current `RadioPriority`, plus `SessionState`, active `LocationControl`, and any active `TimeObservation` snapshots if a session is live.
 5. **Clean shutdown (`SIGTERM` / `SIGINT`):** Tears down any active session, restores balanced radio coex (`RadioPriority { wifi_priority: false }` / `bt_coex_state=1`), removes its bound Unix sockets cleanly, and exits with status `0`.
 
 ---
@@ -109,8 +110,8 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
    `"action"` (`"kind"`, `camelCase`): `acHomePulse` (`>= 100 ms` hold), `acBack { pressed }`, `siriVoicePulse`, `playPausePulse`, `nextTrackPulse`, `prevTrackPulse`, `callAnswerPulse`, `callHangupPulse`.
 6. **`set_oem_icons`** — `{"v":1,"ts_ms":1013,"cmd":{"type":"set_oem_icons","label":"Car","icons":[...]}}`  
    Fail-closed validation: `label <= 64 B` (no control chars), `<= 8` icons, each path `<= 256 B`, no `..`, regular file (`O_NOFOLLOW`), `<= 512 KiB`, valid PNG signature/IHDR/CRC-32, square `120`/`180`/`256` px.
-7. **`send_location`** — `{"v":1,"ts_ms":1014,"cmd":{"type":"send_location","fix":{...},"nmea_sentences":[...]}}`  
-   Forwards matching NMEA 0183 sentences (`$GPGGA`, `$GPRMC`, `$GPHDT`) over Wi-Fi iAP2 `LocationInformation` (`0xFFFB`) when active. Never synthesizes mock GNSS unless `CPRX_BENCH_GPS=1`.
+7. **`send_location`** — `{"v":1,"ts_ms":1014,"cmd":{"type":"send_location","fix":{...},"nmea_sentences":[...]}}` (`fix` optional for NMEA-only feeders; `<= 16` sentences/batch)  
+   Validates NMEA-0183 `*HH` XOR checksums, normalizes multi-GNSS `$GN` talkers to `$GP` (recomputing checksums), enforces `\r\n` framing, filters against iOS's active `LocationMask` (`$GPGGA`, `$GPRMC`, `$GPHDT`; cleanly ignores `$GPVTG`), rate-limits per sentence kind to `<= 2 Hz`, and forwards over Wi-Fi iAP2 `LocationInformation` (`0xFFFB`) only while iOS location is active. Never synthesizes mock GNSS unless `CPRX_BENCH_GPS=1`.
 8. **`set_nav_gain`** — `{"v":1,"ts_ms":1015,"cmd":{"type":"set_nav_gain","gain_db":-3.0}}`  
    Finite gain strictly within `-24.0..=+12.0` dB applied smoothly to spoken navigation (`AltPrompt`) PCM.
 9. **`disconnect_session`** — `{"v":1,"ts_ms":1016,"cmd":{"type":"disconnect_session","clear_bt_last":true,"bt_mac":"02:00:00:00:00:01"}}`  
@@ -143,9 +144,9 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 11. **`alt_audio_state`** — `{ "active": bool }` (spoken navigation / alert classifier edge).
 12. **`radio_priority`** — `{"v":1,"ts_ms":1200,"event":{"type":"radio_priority","wifi_priority":true}}`  
     Emitted on every logical Wi-Fi/BT radio priority transition — **including when `--bt-coex-path=none`** — preserving sub-9 s cold-boot Wi-Fi handoff when an external supervisor owns sysfs:
-    - `wifi_priority: true`: after BT iAP2 `WifiCredentialsSent` RFCOMM close + synchronous BT ACL `LMP_DETACH` (`<= 2,500 ms`), on `mdns_ctrl_found` / `rtsp_accept` / `pair_verify_ok` (deferred while a `post_wifi_creds` detach is in flight), `session_live`, or `set_pairing_mode(false)` while live.
+    - `wifi_priority: true`: after BT iAP2 `WifiCredentialsSent` RFCOMM close + synchronous BT ACL `LMP_DETACH` (`<= 3,000 ms`), on `mdns_ctrl_found` / `rtsp_accept` / `pair_verify_ok` (deferred while a `post_wifi_creds` detach is in flight), `session_live`, or `set_pairing_mode(false)` while live.
     - `wifi_priority: false`: `8 s` connect watchdog expiry, `set_pairing_mode(true)` / BlueZ `Adapter1.Discoverable`, `disconnect_session`, `forget_device`, `clear_pairings`, `session_ended`, or daemon `shutdown`.
-13. **`diag_dump`** — `{"v":1,"ts_ms":1300,"event":{"type":"diag_dump","uptime_ms":...,"errors":0,"audio_trims":0,"coex_watchdogs":0,"sessions_connected":1,"ring_bytes":...,"truncated":false,"lines":[...]}}`  
+13. **`diag_dump`** — `{"v":1,"ts_ms":1300,"event":{"type":"diag_dump","uptime_ms":...,"errors":0,"audio_trims":0,"coex_watchdogs":0,"sessions_connected":1,"ring_bytes":...,"truncated":false,"lines":[...]}}` (optional `"alsa_xruns":N` emitted when `> 0`)  
     Bounded tail snapshot of the 64 KiB flight recorder (`<= 10 KiB` raw payload so NDJSON stays safely under the `16 KiB` line cap).
 14. **`time_observation`** — Normalized phone wall-clock observation following the signals-not-decisions boundary (`cprxd` **never** calls `clock_settime()` or arbitrates across time sources; all `cprxd` internal timers remain strictly `CLOCK_MONOTONIC`):
     - Valid observation (e.g. UTC + TZ + DST): `{"v":1,"ts_ms":1400,"event":{"type":"time_observation","source":"iap2_device_time","valid":true,"observed_mono_ms":1395,"utc_ms":1765315200000,"utc_offset_min":-360,"dst_offset_min":0,"uncertainty_ms":1000}}`
@@ -177,6 +178,14 @@ Single-line ASCII datagrams (`<= 128` bytes, reject control characters other tha
 | `K` | `K <sel:0\|1> <back:0\|1> <home:0\|1> <dx:i8> <dy:i8> <wheel:i8>` | Rotary/D-pad knob input routed through the Rotary Knob Coalescer (§6.1). Neutral release is `K 0 0 0 0 0 0`. |
 
 *(Mode changes and keyframe requests belong strictly on `control.sock` via `change_modes` / `request_keyframe` — non-HID datagrams are dropped fail-closed.)*
+
+### 4.1 Channel 4 — Raw NMEA-0183 Vehicle GNSS Ingress (`/run/cprxd/gps.sock`)
+
+`cprxd` binds a Unix `SOCK_DGRAM` socket at `--gps-sock` / `CPRX_GPS_SOCK` (default `/run/cprxd/gps.sock`, mode `0660`, symlink-safe unlink) polled directly inside the existing event-driven `cprx-control` `poll(2)` loop (`0` extra threads, `0` idle CPU wakeups).
+
+- **Framing & Bounds:** One or more newline-delimited (`\r\n` or `\n`) ASCII NMEA-0183 sentences per datagram, max **`1,024` bytes/datagram** and **`128` bytes/sentence** (`<= 16` sentences/datagram). Oversized datagrams, invalid UTF-8, control characters, or bad `*HH` XOR checksums are rejected fail-closed.
+- **Normalization & Mask Filtering:** Accepts `$GPGGA`, `$GPRMC`, `$GPHDT`, `$GPVTG` and multi-GNSS `$GNGGA`, `$GNRMC`, `$GNHDT`, `$GNVTG`; rewrites `$GN` → `$GP` with recomputed XOR checksum and `\r\n` terminator; cleanly ignores `$GPVTG` without rejecting valid datagrams; forwards only kinds enabled by iOS's active `StartLocationInformation` (`0xFFFA`) mask; silently drops all datagrams when CarPlay location is inactive.
+- **Pacing & iAP2 Link Safety:** Per-kind (`GGA`/`RMC`/`HDT`) `<= 2 Hz` (`500 ms`) coalescing/rate-limiter plus iAP2 Link `unacked < max_outstanding` and Reverse Event queue headroom checks so GPS updates never overflow the iAP2 window or create `tx_seq` gaps.
 
 ---
 
@@ -223,6 +232,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 | `--run-dir <dir>` | `CPRX_RUN_DIR` | `/run/cprxd` | Runtime socket directory (`0750`) |
 | `--control-sock <path>` | `CPRX_CONTROL_SOCK` | `<run-dir>/control.sock` | Control NDJSON Unix `SOCK_STREAM` (`0660`) |
 | `--hid-sock <path>` | `CPRX_HID_SOCK` | `<run-dir>/hid.sock` | HID ASCII Unix `SOCK_DGRAM` (`0660`) |
+| `--gps-sock <path>` | `CPRX_GPS_SOCK` | `<run-dir>/gps.sock` | Raw NMEA-0183 vehicle GNSS Unix `SOCK_DGRAM` (`0660`) |
 | `--vpu-sock <path>` | `CPRX_VPU_SOCK` | `<run-dir>/vpu-stream.sock` | Host H.264 Annex-B video sink socket |
 | `--bt-coex-path <mode>` | `CPRX_BT_COEX_PATH` | `auto` | `auto` (probe `wl12xx`), `none` (`RadioPriority` IPC only), or explicit sysfs path |
 | `--width <px>` | `CPRX_WIDTH` | `800` | Advertised CarPlay & HID touch width (`320..=3840`) |
@@ -263,11 +273,11 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 
 ### 8.1 Always-On `LIFE` Lines & Column-0 `BOOT_STAGE` Markers
 
-Even in quiet mode (`CPRX_VERBOSE=0`), `cprxd` emits monotonic `[<secs:5>.<ms:03>s LIFE  cprxd]` lifecycle transitions (`DAEMON_START`, `CONTROL_LISTENING`, `HID_LISTENING`, `HID_FIRST_TOUCH`, `HID_FIRST_KNOB`, `HID_PARSE_ERR`, `HID_DROP_NO_SESSION`, `OEM_ICONS_READY`, `OEM_ICONS_EMPTY`, `OEM_ICON_ERR`, `SESSION_CONNECTED`, `SESSION_LIVENESS`, `SESSION_DISCONNECTED`, `BT_WAITING_HCI`, `BT_HCI_READY`, `BT_IAP2_CONNECTED`, `BT_RFCOMM_CLOSED`, `BT_COEX`, `BT_ACL_DISCONNECT`, `BT_CONTROLLER_MAP`, `DISABLE_BLUETOOTH`, `SCREEN_SETUP`, `SCREEN_FIRST_IDR`, `SCREEN_CADENCE`, `SCREEN_CLOSED`, `CARPLAY_OPEN_AUDIO`, `CARPLAY_CLOSE_AUDIO`, `AUDIO_RX_ERR`, `CARPLAY_AUDIO_DUCK`, `CARPLAY_AUDIO_UNDUCK`, `CARPLAY_ALT_AUDIO_STATE`, `CARPLAY_AUDIO_NAV_SPLIT`, `SET_PAIRING_MODE`, `PAIRING_MODE_SUPPRESS`, `RECONNECT_SUPPRESS`, `FORGET_DEVICE`, `CLEAR_PAIRINGS`, `DISCONNECT_SESSION`, `CONNECT_SESSION`) and column-0 `BOOT_STAGE stage=<name> ts_us=<mono_us> [detail=<token>]` markers to `stderr`. Secrets (`CPRX_PASS`, Ed25519 seeds) are **never** logged.
+Even in quiet mode (`CPRX_VERBOSE=0`), `cprxd` emits monotonic `[<secs:5>.<ms:03>s LIFE  cprxd]` lifecycle transitions (`DAEMON_START`, `CONTROL_LISTENING`, `HID_LISTENING`, `GPS_LISTENING`, `HID_FIRST_TOUCH`, `HID_FIRST_KNOB`, `HID_PARSE_ERR`, `HID_DROP_NO_SESSION`, `OEM_ICONS_READY`, `OEM_ICONS_EMPTY`, `OEM_ICON_ERR`, `SESSION_CONNECTED`, `SESSION_LIVENESS`, `SESSION_DISCONNECTED`, `WIFI_IAP2_IDENTIFIED`, `LOCATION_CONTROL`, `LOCATION_TX_ACTIVE`, `BT_WAITING_HCI`, `BT_HCI_READY`, `BT_IAP2_CONNECTED`, `BT_RFCOMM_CLOSED`, `BT_COEX`, `BT_ACL_DISCONNECT`, `BT_CONTROLLER_MAP`, `DISABLE_BLUETOOTH`, `SCREEN_SETUP`, `SCREEN_FIRST_IDR`, `SCREEN_CADENCE`, `SCREEN_CLOSED`, `ALSA_PLAYBACK_OPEN`, `CARPLAY_OPEN_AUDIO`, `CARPLAY_CLOSE_AUDIO`, `AUDIO_RX_ERR`, `CARPLAY_AUDIO_DUCK`, `CARPLAY_AUDIO_UNDUCK`, `CARPLAY_ALT_AUDIO_STATE`, `CARPLAY_AUDIO_NAV_SPLIT`, `SET_PAIRING_MODE`, `PAIRING_MODE_SUPPRESS`, `RECONNECT_SUPPRESS`, `FORGET_DEVICE`, `CLEAR_PAIRINGS`, `DISCONNECT_SESSION`, `CONNECT_SESSION`) and column-0 `BOOT_STAGE stage=<name> ts_us=<mono_us> [detail=<token>]` markers to `stderr` (plus `ERROR` lines for `ALSA_PLAYBACK_XRUN`, `WIFI_IAP2_ERROR`, and rate-limited `LOCATION_TX_ERR`). Secrets (`CPRX_PASS`, Ed25519 seeds) are **never** logged.
 
 ### 8.2 Bounded ~64 KiB In-Memory Ring Flight Recorder (`SIGUSR1` / `DumpDiag`)
 
-Every `LIFE`, `ERROR`, and `BOOT_STAGE` line is recorded into a bounded **`65,536` B (`64 KiB`)** in-memory FIFO ring alongside lock-free 32-bit atomic counters (`errors`, `audio_trims`, `coex_watchdogs`, `sessions_connected`).
+Every `LIFE`, `ERROR`, and `BOOT_STAGE` line is recorded into a bounded **`65,536` B (`64 KiB`)** in-memory FIFO ring alongside lock-free 32-bit atomic counters (`errors`, `audio_trims`, `alsa_xruns`, `coex_watchdogs`, `sessions_connected`).
 
 - **`kill -USR1 $(pidof cprxd)`** (async-signal-safe `AtomicBool` latch polled in the main loop): dumps the complete 64 KiB flight recorder ring + counters to `stderr` (`=== CPRXD FLIGHT RECORDER DUMP ... ===`).
 - **`DumpDiag` control command** (`{"v":1,"ts_ms":...,"cmd":{"type":"dump_diag"}}` on `/run/cprxd/control.sock`): dumps the full 64 KiB ring to `stderr` AND emits a bounded `diag_dump` event (`<= 16 KiB`) on `/run/cprxd/control.sock`.

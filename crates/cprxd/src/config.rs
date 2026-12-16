@@ -2,10 +2,10 @@
 //! Complete CLI and `CPRX_*` environment runtime configuration (`docs/IPC_V1.md` §7).
 //!
 //! Priority order (highest first):
-//! 1. CLI flags (`--run-dir`, `--control-sock`, `--hid-sock`, `--vpu-sock`, `--bt-coex-path`,
+//! 1. CLI flags (`--run-dir`, `--control-sock`, `--hid-sock`, `--gps-sock`, `--vpu-sock`, `--bt-coex-path`,
 //!    `--width`, `--height`, `--bose-split`, ...)
 //! 2. `CPRX_*` environment variables
-//! 3. Head-unit-agnostic Linux defaults (`/run/cprxd/{control,hid}.sock`, `800x480`)
+//! 3. Head-unit-agnostic Linux defaults (`/run/cprxd/{control,hid,gps}.sock`, `800x480`)
 //!
 //! Redacts Wi-Fi passphrase in `Debug` and fails closed on `CPRX_BENCH_GPS`
 //! (only exact `"1"` enables bench mock GNSS).
@@ -91,6 +91,7 @@ pub struct EnvConfig {
     pub run_dir: PathBuf,
     pub control_sock: PathBuf,
     pub hid_sock: PathBuf,
+    pub gps_sock: PathBuf,
     pub vpu_stream_sock: PathBuf,
     pub bt_coex_mode: BtCoexMode,
     pub display_width: u16,
@@ -146,6 +147,7 @@ impl fmt::Debug for EnvConfig {
             .field("run_dir", &self.run_dir)
             .field("control_sock", &self.control_sock)
             .field("hid_sock", &self.hid_sock)
+            .field("gps_sock", &self.gps_sock)
             .field("vpu_stream_sock", &self.vpu_stream_sock)
             .field("bt_coex_mode", &self.bt_coex_mode)
             .field("display_width", &self.display_width)
@@ -254,6 +256,10 @@ impl EnvConfig {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| run_dir.join("hid.sock"));
+        let gps_sock = env_var("CPRX_GPS_SOCK")
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| run_dir.join("gps.sock"));
         let vpu_stream_sock = env_var("CPRX_VPU_SOCK")
             .map(PathBuf::from)
             .unwrap_or_else(|| run_dir.join("vpu-stream.sock"));
@@ -312,6 +318,7 @@ impl EnvConfig {
             run_dir,
             control_sock,
             hid_sock,
+            gps_sock,
             vpu_stream_sock,
             bt_coex_mode,
             display_width,
@@ -393,6 +400,8 @@ impl EnvConfig {
         let mut control_sock_overridden = env_var("CPRX_CONTROL_SOCK").is_some();
         let mut hid_sock_overridden =
             env_var("CPRX_HID_SOCK").is_some_and(|s| !s.trim().is_empty());
+        let mut gps_sock_overridden =
+            env_var("CPRX_GPS_SOCK").is_some_and(|s| !s.trim().is_empty());
         let mut vpu_sock_overridden = env_var("CPRX_VPU_SOCK").is_some();
         let mut dims_overridden = false;
         let explicit_soft_home = env_var("CPRX_SOFT_HOME_XY").is_some();
@@ -436,6 +445,11 @@ impl EnvConfig {
                     let v = next_val(&mut i, inline_val, "--hid-sock")?;
                     self.hid_sock = PathBuf::from(v);
                     hid_sock_overridden = true;
+                }
+                "--gps-sock" => {
+                    let v = next_val(&mut i, inline_val, "--gps-sock")?;
+                    self.gps_sock = PathBuf::from(v);
+                    gps_sock_overridden = true;
                 }
                 "--vpu-sock" => {
                     let v = next_val(&mut i, inline_val, "--vpu-sock")?;
@@ -537,6 +551,9 @@ impl EnvConfig {
             if !hid_sock_overridden {
                 self.hid_sock = self.run_dir.join("hid.sock");
             }
+            if !gps_sock_overridden {
+                self.gps_sock = self.run_dir.join("gps.sock");
+            }
             if !vpu_sock_overridden {
                 self.vpu_stream_sock = self.run_dir.join("vpu-stream.sock");
             }
@@ -607,6 +624,7 @@ mod tests {
         assert_eq!(cfg.run_dir, PathBuf::from("/run/cprxd"));
         assert_eq!(cfg.control_sock, PathBuf::from("/run/cprxd/control.sock"));
         assert_eq!(cfg.hid_sock, PathBuf::from("/run/cprxd/hid.sock"));
+        assert_eq!(cfg.gps_sock, PathBuf::from("/run/cprxd/gps.sock"));
         assert!(!cfg.bose_nav_split);
         assert!(!cfg.advertise_aac_lc);
         assert_eq!(cfg.bt_coex_mode, BtCoexMode::Auto);
@@ -636,6 +654,7 @@ mod tests {
             PathBuf::from("/tmp/test-cprxd/control.sock")
         );
         assert_eq!(cfg.hid_sock, PathBuf::from("/tmp/test-cprxd/hid.sock"));
+        assert_eq!(cfg.gps_sock, PathBuf::from("/tmp/test-cprxd/gps.sock"));
         assert_eq!(
             cfg.vpu_stream_sock,
             PathBuf::from("/run/mzd/vpu-stream.sock")
@@ -655,6 +674,9 @@ mod tests {
         cfg.apply_cli_args(&["--advertise-aac-lc=0".into()])
             .unwrap();
         assert!(!cfg.advertise_aac_lc);
+        cfg.apply_cli_args(&["--gps-sock=/tmp/custom-gps.sock".into()])
+            .unwrap();
+        assert_eq!(cfg.gps_sock, PathBuf::from("/tmp/custom-gps.sock"));
 
         // Explicit sysfs path and fail-closed unknown/legacy/out-of-range checks
         assert_eq!(
