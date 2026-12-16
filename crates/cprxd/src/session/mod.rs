@@ -53,10 +53,30 @@ pub const DEFAULT_PAIRING_MODE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Authorization window after a fresh Bluetooth iAP2 `AclConnected` / `WifiCredentialsSent`
 /// during which `POST /pair-setup` (creating a new HAP pairing) is permitted over Wi-Fi.
 /// Prevents forgotten phones lingering on the AP from silently re-pairing without Bluetooth!
-pub const BT_HANDOFF_AUTH_WINDOW: Duration = Duration::from_secs(90);
+pub const BT_HANDOFF_AUTH_WINDOW: Duration = Duration::from_secs(120);
 /// Affinity window for an explicit `ConnectSession { bt_mac: Some(mac) }` or post-creds handoff
-/// preventing a different phone lingering on Wi-Fi from hijacking the connect attempt.
-pub const CONNECT_TARGET_WINDOW: Duration = Duration::from_secs(30);
+/// preventing a different phone lingering on Wi-Fi from hijacking the connect attempt (covers
+/// human dwell time on iOS's first-time `"Use CarPlay?"` consent sheet).
+pub const CONNECT_TARGET_WINDOW: Duration = Duration::from_secs(120);
+/// Post-`WifiCredentialsSent` outbound BT paging pause for a phone that is NOT yet HAP-paired
+/// (prevents `cprxd` from re-paging and tearing down BT ACL while iOS shows `"Use CarPlay?"`).
+pub const POST_CREDS_PAUSE_UNPAIRED: Duration = Duration::from_secs(45);
+/// Post-`WifiCredentialsSent` outbound BT paging pause for an already-HAP-paired phone.
+pub const POST_CREDS_PAUSE_PAIRED: Duration = Duration::from_secs(20);
+/// Number of 200 ms ticks (`10 s`) before `cprx-coex-handoff` calmly restores `bt_coex_state=1`
+/// if Wi-Fi CarPlay has not started yet (without waking or re-triggering BT paging).
+const POST_CREDS_CONNECT_WATCHDOG_TICKS: u32 = 50;
+
+/// Selects the post-`WifiCredentialsSent` BT paging pause duration:
+/// `45 s` for first-time unpaired phones (protecting iOS's `"Use CarPlay?"` modal),
+/// `20 s` for already-HAP-paired reconnects.
+pub const fn post_creds_paging_pause_duration(is_hap_paired: bool) -> Duration {
+    if is_hap_paired {
+        POST_CREDS_PAUSE_PAIRED
+    } else {
+        POST_CREDS_PAUSE_UNPAIRED
+    }
+}
 
 #[derive(Clone, Debug)]
 struct SuppressedPeer {
@@ -517,7 +537,13 @@ impl SharedRuntimeState {
             return;
         }
         if let Ok(mut g) = self.last_bt_peer_mac.lock() {
-            *g = Some((norm, Instant::now()));
+            *g = Some((norm.clone(), Instant::now()));
+        }
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Ok(g) = self.bt_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.refresh_connect_target(&norm);
         }
     }
 
@@ -583,6 +609,16 @@ impl SharedRuntimeState {
 
     pub fn active_session_peer(&self) -> Option<(String, IpAddr)> {
         self.active_session_peer.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns `(peer_ip, bt_mac)` for the active verified CarPlay session peer (head-unit-agnostic
+    /// metadata surfaced in `SESSION_CONNECTED` and `ContinuityEvent::SessionState` so hosts can
+    /// inspect active peer identity or clean up idle displaced Wi-Fi stations).
+    pub fn active_session_peer_meta(&self) -> (Option<String>, Option<String>) {
+        match self.active_session_peer() {
+            Some((cid, ip)) => (Some(ip.to_string()), self.lookup_mac_for_controller(&cid)),
+            None => (None, None),
+        }
     }
 
     pub fn clear_active_session_peer(&self) {
@@ -1001,6 +1037,17 @@ impl SharedRuntimeState {
         let _ = dur;
     }
 
+    pub fn pause_bt_paging_post_creds(&self, peer_mac: Option<&str>, dur: Duration) {
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Ok(g) = self.bt_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.pause_paging_for_post_creds(peer_mac, dur);
+        }
+        #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+        let _ = (peer_mac, dur);
+    }
+
     pub fn clear_bt_paging_pause(&self) {
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if let Ok(g) = self.bt_ctl.lock()
@@ -1230,10 +1277,13 @@ impl SharedRuntimeState {
         }];
         if session_active {
             let device_name = self.live_device_name.lock().ok().and_then(|g| g.clone());
+            let (peer_ip, bt_mac) = self.active_session_peer_meta();
             evs.push(ContinuityEvent::SessionState {
                 connected: true,
                 device_name,
                 wireless: true,
+                peer_ip,
+                bt_mac,
             });
             if self.location_active.load(Ordering::Acquire) {
                 let mask = self.location_mask.lock().map(|g| *g).unwrap_or_default();
@@ -1709,6 +1759,8 @@ impl SharedRuntimeState {
             );
             return;
         }
+        let is_hap_paired = mapped_cid.is_some();
+        let pause_dur = post_creds_paging_pause_duration(is_hap_paired);
         self.clear_mdns_autoconnect_suppression();
         self.disconnect_cmd_active.store(false, Ordering::SeqCst);
         self.bt_coex.clear_bt_pairing_for_handoff();
@@ -1716,9 +1768,9 @@ impl SharedRuntimeState {
         if let Ok(g) = self.bt_ctl.lock()
             && let Some(ref ctl) = *g
         {
-            ctl.clear_explicit_pairing_mode();
+            ctl.clear_explicit_pairing_mode_for_handoff(norm_mac.as_deref());
         }
-        self.pause_bt_paging(Duration::from_secs(8));
+        self.pause_bt_paging_post_creds(norm_mac.as_deref(), pause_dur);
         #[cfg(target_os = "linux")]
         self.boost_mdns_discovery();
         let my_gen = self.bt_coex.allocate_handoff_gen();
@@ -1756,7 +1808,7 @@ impl SharedRuntimeState {
                 if !st.apply_post_creds_coex_off(my_gen) {
                     return;
                 }
-                for _ in 0..40 {
+                for _ in 0..POST_CREDS_CONNECT_WATCHDOG_TICKS {
                     thread::sleep(Duration::from_millis(200));
                     if st.stop.load(Ordering::SeqCst)
                         || st.bt_coex.current_gen() != my_gen

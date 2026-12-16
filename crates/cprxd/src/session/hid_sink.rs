@@ -53,7 +53,7 @@ impl HidOutputSink for HidBridgeSink {
             .state
             .session_ctl
             .event_sender()
-            .is_some_and(|tx| tx.send_hid_report(HID_KNOB_UUID, report));
+            .is_some_and(|tx| tx.send_knob_hid_report(HID_KNOB_UUID, report));
         if sent {
             if !self.state.hid_first_knob.swap(true, Ordering::AcqRel) {
                 cprx_life!(
@@ -75,8 +75,12 @@ impl HidOutputSink for HidBridgeSink {
         self.state
             .session_ctl
             .event_sender()
-            .map(|tx| tx.hid_ack_count())
+            .map(|tx| tx.knob_ack_count())
             .unwrap_or(0)
+    }
+
+    fn knob_stop_and_wait(&self) -> bool {
+        self.state.cfg.ev_stop_wait
     }
 
     fn take_session_reset(&self) -> bool {

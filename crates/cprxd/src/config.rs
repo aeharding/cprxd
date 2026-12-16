@@ -382,7 +382,10 @@ impl EnvConfig {
             mfi_bus: env_var("CPRX_MFI_BUS").unwrap_or_else(|| "/dev/i2c-2".into()),
             oem_return_take_screen: parse_bool_env("CPRX_OEM_RETURN_TAKE_SCREEN", false),
             ev_ac_vo: parse_bool_env("CPRX_EV_AC_VO", true),
-            ev_stop_wait: parse_bool_env("CPRX_EV_STOP_WAIT", true),
+            // Default false = bounded pipelined POST /command (6 in-flight, strict TCP FIFO order)
+            // so rapid Commander rotary detents stream at hardware rate; set CPRX_EV_STOP_WAIT=1
+            // for strict 1-in-flight stop-and-wait fallback.
+            ev_stop_wait: parse_bool_env("CPRX_EV_STOP_WAIT", false),
             touch_resample: parse_bool_env("CPRX_TOUCH_RESAMPLE", true),
             touch_rs_latency_us: env_var("CPRX_TOUCH_RS_LATENCY_US")
                 .and_then(|s| s.parse::<u64>().ok())
@@ -801,6 +804,8 @@ mod tests {
             Some(PathBuf::from("/tmp/custom-mfi.bin"))
         );
         // Verify mfi_sap_bit26 remains default true (iOS 15.8.8 requires Bit 26!)
+        // and ev_stop_wait defaults to false (bounded pipelined POST /command).
         assert!(cfg2.mfi_sap_bit26);
+        assert!(!cfg2.ev_stop_wait);
     }
 }

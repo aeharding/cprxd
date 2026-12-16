@@ -533,11 +533,20 @@ pub fn format_cadence_summary(
     let max_t = dts[n - 1] / 100;
     let avg_bytes = active_bytes / (n as u64);
     // Clamp sub-frame burst durations (>= 1 frame @ 60 fps = 16,667 us) so tiny 2-frame TCP clumps
-    // never report artificially inflated burst drain rates.
+    // never report artificially inflated burst drain rates or effective FPS.
     let denom_us = active_us.max(16_667);
+    let eff_fps_t = (n as u64).saturating_mul(10_000_000) / denom_us;
+    let st25_t = u64::from(gt25).min(n as u64).saturating_mul(1_000) / (n as u64);
+    let st50_t = u64::from(gt50).min(n as u64).saturating_mul(1_000) / (n as u64);
     let kbps = active_bytes.saturating_mul(8_000) / denom_us;
     let mut line = format!(
-        "frames={n} dt_p50_ms={p50_i}.{p50_f} dt_p95_ms={p95_i}.{p95_f} dt_p99_ms={p99_i}.{p99_f} dt_max_ms={}.{} gt25={gt25} gt35={gt35} gt50={gt50} kbps={kbps} avg_bytes={avg_bytes} max_bytes={max_bytes}",
+        "frames={n} effective_fps={}.{} stutter25_pct={}.{} stutter50_pct={}.{} dt_p50_ms={p50_i}.{p50_f} dt_p95_ms={p95_i}.{p95_f} dt_p99_ms={p99_i}.{p99_f} dt_max_ms={}.{} gt25={gt25} gt35={gt35} gt50={gt50} kbps={kbps} avg_bytes={avg_bytes} max_bytes={max_bytes}",
+        eff_fps_t / 10,
+        eff_fps_t % 10,
+        st25_t / 10,
+        st25_t % 10,
+        st50_t / 10,
+        st50_t % 10,
         max_t / 10,
         max_t % 10
     );
@@ -816,15 +825,12 @@ where
                         if prev_frame_us > 0 {
                             let dt_us = now_us.saturating_sub(prev_frame_us);
                             // Track active-motion inter-frame cadence & bitrate (ignore idle gaps > 250 ms)
-                            if dt_us <= 250_000 {
-                                if cadence_dts.len() < 2048 {
-                                    cadence_dts.push(dt_us as u32);
-                                    win_active_us = win_active_us.saturating_add(dt_us);
-                                    win_active_bytes =
-                                        win_active_bytes.saturating_add(ct_len as u64);
-                                    win_max_bytes =
-                                        win_max_bytes.max(ct_len.min(u32::MAX as usize) as u32);
-                                }
+                            if dt_us <= 250_000 && cadence_dts.len() < 2048 {
+                                cadence_dts.push(dt_us as u32);
+                                win_active_us = win_active_us.saturating_add(dt_us);
+                                win_active_bytes = win_active_bytes.saturating_add(ct_len as u64);
+                                win_max_bytes =
+                                    win_max_bytes.max(ct_len.min(u32::MAX as usize) as u32);
                                 if dt_us > 25_000 {
                                     gt25 += 1;
                                 }
@@ -1039,6 +1045,9 @@ mod tests {
             }),
         );
         assert!(line.contains("frames=60 "), "got: {line}");
+        assert!(line.contains("effective_fps=60.0 "), "got: {line}");
+        assert!(line.contains("stutter25_pct=0.0 "), "got: {line}");
+        assert!(line.contains("stutter50_pct=0.0 "), "got: {line}");
         assert!(line.contains("dt_p50_ms=16.6 "), "got: {line}");
         assert!(line.contains("kbps=9600 "), "got: {line}");
         assert!(line.contains("avg_bytes=20000 "), "got: {line}");
@@ -1047,6 +1056,27 @@ mod tests {
             line.ends_with("rtt_ms=12.3 rttvar_ms=3.4 rcv_space=65536 retrans=2"),
             "got: {line}"
         );
+
+        // Stuttery session with median 16.5 ms MUST expose honest lower effective_fps & stutter %!
+        // 85 frames @ 16.5 ms (1,402.5 ms) + 10 @ 40 ms (400 ms) + 5 @ 150 ms (750 ms) = 2,552.5 ms
+        // -> effective_fps = 100 / 2.5525 = 39.1 fps, stutter25_pct = 15.0%, stutter50_pct = 5.0%!
+        let mut stutter = Vec::with_capacity(100);
+        stutter.resize(85, 16_500);
+        stutter.extend(std::iter::repeat_n(40_000, 10));
+        stutter.extend(std::iter::repeat_n(150_000, 5));
+        let active_us: u64 = stutter.iter().map(|&d| u64::from(d)).sum();
+        let line_stut =
+            format_cadence_summary(&mut stutter, 15, 15, 5, active_us, 1_000_000, 25_000, None);
+        assert!(
+            line_stut.contains("effective_fps=39.1 "),
+            "got: {line_stut}"
+        );
+        assert!(
+            line_stut.contains("stutter25_pct=15.0 "),
+            "got: {line_stut}"
+        );
+        assert!(line_stut.contains("stutter50_pct=5.0 "), "got: {line_stut}");
+        assert!(line_stut.contains("dt_p50_ms=16.5 "), "got: {line_stut}");
 
         // Tiny sub-frame burst duration (500 us) is clamped to 16,667 us so kbps does not explode
         let mut tiny = vec![500u32];

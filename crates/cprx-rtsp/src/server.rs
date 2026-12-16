@@ -219,6 +219,12 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     }
     fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig>;
     fn ev_ac_vo(&self) -> bool;
+    /// When `true` (`CPRX_EV_STOP_WAIT=1`), caps Reverse Event `POST /command` to strict
+    /// 1-in-flight stop-and-wait; when `false` (default), pipelines up to 6 in-flight commands
+    /// in strict FIFO wire order so rapid Commander rotary spins stream without RTT stalls.
+    fn ev_stop_wait(&self) -> bool {
+        false
+    }
     fn oem_return_take_screen(&self) -> bool;
     /// Optional pollable wakeup notifier signaled immediately whenever an outbound HID command
     /// receives `200 OK` on the Reverse Event TCP channel.
@@ -1276,6 +1282,7 @@ fn handle_setup(
     let event_port = match spawn_reverse_event_channel(
         secret,
         cb.ev_ac_vo(),
+        cb.ev_stop_wait(),
         Arc::clone(sess_stop),
         Arc::clone(liveness),
         cb.hid_ack_wake(),

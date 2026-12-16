@@ -128,12 +128,12 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 13. **`dump_diag`** — `{"v":1,"ts_ms":1022,"cmd":{"type":"dump_diag"}}`  
     Dumps the full bounded ~64 KiB flight recorder ring + counters to `stderr` AND emits a bounded `diag_dump` event (`<= 16 KiB` serialized) on `control.sock`.
 14. **`connect_session`** — `{"v":1,"ts_ms":1023,"cmd":{"type":"connect_session","bt_mac":"02:00:00:00:00:01"}}` (`bt_mac` optional, `1..=32` chars, no control chars)  
-    Explicitly clears user-disconnect and pairing-mode suppression, optionally prioritizes `bt_mac` for immediate Bluetooth paging, and boosts mDNS discovery if idle so CarPlay reconnects on demand.
+    Explicitly clears user-disconnect and pairing-mode suppression, pins outbound Bluetooth paging strictly to `bt_mac` when supplied (never round-robining onto displaced bonded peers, with a `120 s` inbound/Wi-Fi target affinity window refreshed on `AclConnected` / `WifiCredentialsSent`), and boosts mDNS discovery if idle so CarPlay reconnects on demand.
 
 ### 3.4 Events (`cprxd → client`) — Complete 14-Variant Schema
 
 1. **`hello`** — Emitted immediately on every accepted client connection (`rx_version`, `capabilities`: `["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]`).
-2. **`session_state`** — `{ "connected": bool, "device_name"?: string, "wireless": bool }`.
+2. **`session_state`** — `{ "connected": bool, "device_name"?: string, "wireless": bool, "peer_ip"?: string, "bt_mac"?: string }` (`peer_ip` and `bt_mac` are additive optional fields populated when `connected: true` and omitted when disconnected/unknown).
 3. **`modes_changed`** — `{ "snapshot": ModeStateSnapshot }`. On OEM Return Icon tap in hot-screen mode (`CPRX_OEM_RETURN_TAKE_SCREEN=0`), overrides only `screen_owner` to `"accessory"` while preserving active `phone_call`, `turn_by_turn`, `speech`, and `main_audio`.
 4. **`route_guidance`** — `{ "guidance": CarPlayRouteGuidance }` (from Wi-Fi iAP2 `0x5200..0x5203`).
 5. **`call_state`** — `{ "call": CarPlayCallState }` (from Wi-Fi iAP2 `0x4154..0x4156`).
@@ -145,8 +145,8 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 11. **`alt_audio_state`** — `{ "active": bool }` (spoken navigation / alert classifier edge).
 12. **`radio_priority`** — `{"v":1,"ts_ms":1200,"event":{"type":"radio_priority","wifi_priority":true}}`  
     Emitted on every logical Wi-Fi/BT radio priority transition — **including when `--bt-coex-path=none`** — preserving sub-9 s cold-boot Wi-Fi handoff when an external supervisor owns sysfs:
-    - `wifi_priority: true`: after BT iAP2 `WifiCredentialsSent` RFCOMM close + synchronous BT ACL `LMP_DETACH` (`<= 3,000 ms`), on `mdns_ctrl_found` / `rtsp_accept` / `pair_verify_ok` (deferred while a `post_wifi_creds` detach is in flight), `session_live`, or `set_pairing_mode(false)` while live.
-    - `wifi_priority: false`: `8 s` connect watchdog expiry, `set_pairing_mode(true)` / BlueZ `Adapter1.Discoverable`, `disconnect_session`, `forget_device`, `clear_pairings`, `session_ended`, or daemon `shutdown`.
+    - `wifi_priority: true`: after BT iAP2 `WifiCredentialsSent` RFCOMM close + synchronous BT ACL `LMP_DETACH` (`<= 3,000 ms`, while pausing outbound BT paging `45 s` for first-time unpaired phones / `20 s` for already-HAP-paired phones without clearing on same-MAC `Device1.Connected`), on `mdns_ctrl_found` / `rtsp_accept` / `pair_verify_ok` (deferred while a `post_wifi_creds` detach is in flight), `session_live`, or `set_pairing_mode(false)` while live.
+    - `wifi_priority: false`: `10 s` post-creds connect watchdog expiry (calm coex restore without waking BT paging), `set_pairing_mode(true)` / BlueZ `Adapter1.Discoverable`, `disconnect_session`, `forget_device`, `clear_pairings`, `session_ended`, or daemon `shutdown`.
 13. **`diag_dump`** — `{"v":1,"ts_ms":1300,"event":{"type":"diag_dump","uptime_ms":...,"errors":0,"audio_trims":0,"coex_watchdogs":0,"sessions_connected":1,"ring_bytes":...,"truncated":false,"lines":[...]}}` (optional `"alsa_xruns":N` emitted when `> 0`)  
     Bounded tail snapshot of the 64 KiB flight recorder (`<= 10 KiB` raw payload so NDJSON stays safely under the `16 KiB` line cap).
 14. **`time_observation`** — Normalized phone wall-clock observation following the signals-not-decisions boundary (`cprxd` **never** calls `clock_settime()` or arbitrates across time sources; all `cprxd` internal timers remain strictly `CLOCK_MONOTONIC`):
@@ -205,15 +205,17 @@ Automotive digitizers commonly sample at **50 Hz (`20 ms`)** while CarPlay rende
 
 ## 6. Commander Knob Coalescer & Socket QoS Rules
 
-### 6.1 Rotary Knob Coalescer
+### 6.1 Rotary Knob Dispatch & Coalescer
 
-Accumulates rapid rotary spins into saturating `i8` `pending_wheel` under 1-in-flight Reverse Event stop-and-wait. Whenever a button (`sel`, `back`, `home`) or D-pad (`dx`, `dy`) edge changes while `pending_wheel != 0`, the accumulated wheel report is flushed **first** (with the previous button state), guaranteeing spin-then-click always selects the target item.
+- **Neutral no-op suppression:** `K` datagrams with no button/D-pad change and `wheel == 0` are dropped immediately so redundant neutral frames never consume Reverse Event RTT.
+- **Pipelined discrete dispatch (`CPRX_EV_STOP_WAIT=0`, default):** Expands non-zero `wheel` into discrete `±1` detent reports (capped at `32` steps/datagram) carrying the previous button state strictly before any button/D-pad edge, streaming over the bounded Reverse Event pipeline (`max_inflight = 6`, strict FIFO TCP byte order) so fast Commander spins match hardware detent speed without multi-click `+N` clamping or RTT stalls.
+- **Stop-and-wait fallback (`CPRX_EV_STOP_WAIT=1`):** Accumulates rapid rotary spins into saturating `i8` `pending_wheel` under 1-in-flight Reverse Event stop-and-wait gated on a dedicated `knob_ack_count` (isolated from touch ACKs), flushing `pending_wheel` with the previous button state before any button/D-pad edge.
 
 ### 6.2 Network Socket QoS
 
 | Socket | WMM Access Category | `IP_TOS` / `IPV6_TCLASS` | Buffer & TCP Tuning |
 |---|---|---|---|
-| **Reverse Events TCP** (`hidSendReport` / commands) | **`AC_VO`** (`CPRX_EV_AC_VO=1`) | `0xC0` (DSCP CS6) | `TCP_NODELAY=1`, per-chunk `TCP_QUICKACK`, strict stop-and-wait (`CPRX_EV_STOP_WAIT=1`) |
+| **Reverse Events TCP** (`hidSendReport` / commands) | **`AC_VO`** (`CPRX_EV_AC_VO=1`) | `0xC0` (DSCP CS6) | `TCP_NODELAY=1`, per-chunk `TCP_QUICKACK`, `nice -10` on Linux, bounded pipelining (`max_inflight=6` default; `CPRX_EV_STOP_WAIT=1` for 1-in-flight fallback) |
 | **RTCP TimeSync / KeepAlive UDP** (`timingPort` / `keepAlivePort`) | **`AC_VO`** | `0xC0` (DSCP CS6) | Dual-stack UDP, never starved behind video bursts |
 | **Screen Video TCP** (H.264 RX) | **`AC_VI`** | `0x80` (DSCP CS4) | `SO_RCVBUF` unlocked (Linux TCP DRS unless `CPRX_SCREEN_RCVBUF > 0`), once-per-frame `TCP_QUICKACK` |
 | **Uplink Mic Audio UDP** (Siri / Call TX) | **`AC_BE`** | `0x00` | Cloned `dataPort` UDP fd, `SO_SNDBUF = 32768`, drop frames `> 160 ms` old |
@@ -260,7 +262,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 ### 7.2 Additional Tuning Variables (`CPRX_*`)
 
 - **Input & Modes:** `CPRX_PRIMARY_INPUT` (`knob`|`touch`|`touchpad`, default `knob`), `CPRX_DISPLAY_FEATURES` (decimal or `0x` hex `displays[0].features` bitmask, default `10` = `0x0A` `KNOBS | HIGHFI_TOUCH`), `CPRX_KNOB_MODE` (`full`|`apple_dial`, default `full`), `CPRX_AC_HOME_MODE` (`soft_home`|`consumer`|`menu`|`request_ui`|`knob`, default `soft_home`), `CPRX_SOFT_HOME_XY`, `CPRX_HID_MT` (`1`), `CPRX_MAX_FPS` (`60`), `CPRX_RIGHT_HAND_DRIVE` (`0`), `CPRX_OEM_RETURN_TAKE_SCREEN` (`0`).
-- **Touch Resampler & Socket QoS:** `CPRX_TOUCH_RESAMPLE` (`1`), `CPRX_TOUCH_RS_LATENCY_US` (`10000`), `CPRX_TOUCH_RS_MAX_PRED_US` (`8000`), `CPRX_TOUCH_RS_PHASE_US` (`0`), `CPRX_TOUCH_COALESCE` (`1`), `CPRX_EV_AC_VO` (`1`), `CPRX_EV_STOP_WAIT` (`1`), `CPRX_SCREEN_RCVBUF` (`0` = unlocked DRS), `CPRX_MIC_TX_SNDBUF` (`32768`).
+- **Touch Resampler & Socket QoS:** `CPRX_TOUCH_RESAMPLE` (`1`), `CPRX_TOUCH_RS_LATENCY_US` (`10000`), `CPRX_TOUCH_RS_MAX_PRED_US` (`8000`), `CPRX_TOUCH_RS_PHASE_US` (`0`), `CPRX_TOUCH_COALESCE` (`1`), `CPRX_EV_AC_VO` (`1`), `CPRX_EV_STOP_WAIT` (`0` = bounded 6-in-flight pipeline; `1` = strict 1-in-flight stop-and-wait fallback), `CPRX_SCREEN_RCVBUF` (`0` = unlocked DRS), `CPRX_MIC_TX_SNDBUF` (`32768`).
 - **Wi-Fi / Bluetooth & AirPlay Features:** `CPRX_CHANNEL` (`6`), `CPRX_BSSID`, `CPRX_BT_MAC`, `CPRX_WIFI_IAP2` (`1`), `CPRX_IAP2_ROUTE_GUIDANCE` (`1`), `CPRX_IAP2_CALL_STATE` (`1`), `CPRX_BT_DISABLE_ON_IAP2` (`1`), `CPRX_BT_MANAGE_AGENT` (`0`), `CPRX_BT_MANAGE_DISCOVERABLE` (`0`), `CPRX_MFI_SAP_BIT26` (`1` = default bit 26 `AUDIO_AES_128_MFI_SAP_V1` set; `"0"`/`"false"` clears bit 26 in mDNS TXT & `GET /info` `features` for A/B testing).
 - **Fail-Closed Bench Opt-Ins:** `CPRX_BENCH_GPS` (exact `"1"` only) and `CPRX_BENCH_KEYS` (exact `"1"` only).
 

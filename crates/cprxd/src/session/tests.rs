@@ -2562,3 +2562,117 @@ fn set_oem_icons_rewarms_arc_info_cache_for_plte_and_forget_cleans_rfcomm_channe
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wave14_post_creds_pause_durations_120s_target_affinity_and_session_state_peer_meta() {
+    use cprx_rtsp::events::ReverseEventSender;
+    use cprx_rtsp::server::RtspCallbacks;
+
+    assert_eq!(CONNECT_TARGET_WINDOW, Duration::from_secs(120));
+    assert_eq!(BT_HANDOFF_AUTH_WINDOW, Duration::from_secs(120));
+    assert_eq!(
+        post_creds_paging_pause_duration(false),
+        Duration::from_secs(45)
+    );
+    assert_eq!(
+        post_creds_paging_pause_duration(true),
+        Duration::from_secs(20)
+    );
+
+    let dir = std::env::temp_dir().join(format!("cprx-w14-session-meta-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.run_dir = dir.clone();
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    cfg.wifi_iap2 = false;
+
+    let store = Arc::new(Mutex::new(
+        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
+    ));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::new(AtomicBool::new(false)),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        store,
+        ActiveSessionControl::new(),
+    );
+
+    let phone_a = "02:AA:BB:CC:DD:01";
+    let phone_b = "02:AA:BB:CC:DD:02";
+    let cid_a = "00000000-0000-0000-0000-02aabbccdd01";
+    let cid_b = "00000000-0000-0000-0000-02aabbccdd02";
+    let ip_a: IpAddr = "192.168.100.101".parse().unwrap();
+    let ip_b: IpAddr = "192.168.100.102".parse().unwrap();
+
+    // Displace Phone A and target Phone B (unpaired) -> Phone A stays suppressed across handoff.
+    st.record_peer_disconnected(Some(phone_a.into()), Some(cid_a.into()), Some(ip_a));
+    st.begin_targeted_connect(phone_b, None);
+    st.record_bt_peer_mac(phone_b);
+    assert_eq!(st.active_connect_target_bt_mac().as_deref(), Some(phone_b));
+    assert!(st.is_pair_setup_allowed());
+    assert!(st.is_peer_ip_suppressed(ip_a));
+    assert!(!st.should_allow_verified_controller(cid_a, ip_a));
+
+    // When Phone B authenticates and goes live, SessionState IPC carries peer_ip + bt_mac
+    // (both live event and initial replay for newly connected control.sock clients!).
+    let cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+    cb.on_pair_verify_ok(cid_b);
+    cb.on_verified_session_peer(cid_b, ip_b);
+    let _ = st.continuity_out.drain_all();
+    cb.on_session_live(Some("Phone B".into()), ReverseEventSender::new());
+
+    let live_evs = st.continuity_out.drain_all();
+    assert!(
+        live_evs.iter().any(|e| matches!(
+            e,
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some(name),
+                wireless: true,
+                peer_ip: Some(ip),
+                bt_mac: Some(mac),
+            } if name == "Phone B" && ip == "192.168.100.102" && mac == phone_b
+        )),
+        "expected SessionState with peer_ip & bt_mac, got: {live_evs:?}"
+    );
+    let replay = st.initial_control_events_inner(true);
+    assert!(
+        replay.iter().any(|e| matches!(
+            e,
+            ContinuityEvent::SessionState {
+                connected: true,
+                peer_ip: Some(ip),
+                bt_mac: Some(mac),
+                ..
+            } if ip == "192.168.100.102" && mac == phone_b
+        )),
+        "expected replay SessionState with peer_ip & bt_mac, got: {replay:?}"
+    );
+
+    // Teardown clears peer_ip & bt_mac cleanly.
+    cb.on_session_ended("teardown");
+    let end_evs = st.continuity_out.drain_all();
+    assert!(
+        end_evs.iter().any(|e| matches!(
+            e,
+            ContinuityEvent::SessionState {
+                connected: false,
+                device_name: None,
+                wireless: true,
+                peer_ip: None,
+                bt_mac: None,
+            }
+        )),
+        "expected clean disconnected SessionState, got: {end_evs:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

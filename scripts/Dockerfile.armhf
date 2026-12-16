@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Reproducible ARMv7-A (Cortex-A9 + NEON, hard-float, GLIBC <= 2.34) cross-build image for cprxd.
-# Pinned multi-arch OCI digest supports both linux/amd64 (GitHub Actions) and linux/arm64 hosts.
-FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
+# Pinned multi-arch OCI digest (via mirror.gcr.io to avoid Docker Hub anonymous 429 rate limits)
+# supports both linux/amd64 (GitHub Actions) and linux/arm64 hosts.
+FROM mirror.gcr.io/library/rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc
 
 RUN dpkg --add-architecture armhf \
     && apt-get update \

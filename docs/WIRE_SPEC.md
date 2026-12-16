@@ -765,10 +765,11 @@ and expect `200 OK` with binary plist `{ "status": 0 }` (or `{ "status": 0, "par
 
 The Reverse Event Channel (iPhone connects to `eventPort`, upgraded to HAP ChaCha20-Poly1305 with `Events-Salt` keys) carries all Accessory → iPhone commands (`hidSendReport`, `changeModes`, `setNightMode`, `requestUI`, `forceKeyFrame`, `iAPSendMessage`).
 
-1. **Strict Stop-and-Wait HTTP/RTSP Serialization (`CPRX_EV_STOP_WAIT=1`, default `true`):**
-   - iOS `AirPlayReceiver` / `CarPlay` strictly expects **at most 1 in-flight request** on the Reverse Event TCP connection (pipelining multiple `POST /command` frames before receiving `200 OK` triggers iOS `EPIPE`/session drop under load).
-   - Queue outbound requests in priority order (HID touch/knob edges highest, then control commands, then iAP2 location updates); send the next request immediately upon reading `200 OK`.
-   - Enforce a per-request response timeout (e.g. `5000 ms`) so a stalled peer tears down cleanly rather than deadlocking the event loop.
+1. **Bounded Pipelined vs. Stop-and-Wait HTTP/RTSP Serialization (`CPRX_EV_STOP_WAIT=0` default, `1` fallback):**
+   - Because HAP TCP write (`server_write_key`, `write_counter`) and read (`server_read_key`, `read_counter`) directions are cryptographically independent, `cprxd` supports full-duplex **bounded pipelining** (`max_inflight = 6`, strict single-writer FIFO `CSeq` TCP byte order, `CPRX_EV_STOP_WAIT=0` default) so rapid Commander rotary detents stream at hardware rate (`50–100 Hz`) without 35–135 ms per-detent RTT stalls.
+   - Setting `CPRX_EV_STOP_WAIT=1` restores strict **1-in-flight stop-and-wait** serialization (waiting for each `200 OK` before sending the next `POST /command`, with knob ACKs isolated from touch ACKs) if a specific iOS version ever objects to pipelined requests under load.
+   - Outbound requests always preserve 3-tier priority ordering (`HID > Control > iAP2`) and in-place same-tip touch drag coalescing when backpressured at `max_inflight`.
+   - Enforce a per-request response timeout (`10 s` while `>= 1` request is in flight) so a stalled peer tears down cleanly rather than deadlocking the event loop, while idle periods (`0` in-flight) never trigger false read timeouts.
 2. **WMM Access Category `AC_VO` (`CPRX_EV_AC_VO=1`, default `true`):**
    - Set `IP_TOS = 0xC0` (DSCP CS6) on IPv4 sockets and `IPV6_TCLASS = 0xC0` on IPv6 sockets **ONLY** on the Reverse Event TCP socket!
    - Proven on real 2.4 GHz hardware to cut touch event RTT p95 by 15% and eliminate concurrent duplex-mic stalls while keeping Screen at `AC_VI` (`0x80`) and Mic UDP at `AC_BE` (`0x00`).

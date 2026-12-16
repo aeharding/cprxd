@@ -121,8 +121,15 @@ pub trait HidOutputSink: Send + 'static {
     /// Queues a 4-byte rotary knob HID report onto an active session channel.
     /// Returns `true` iff queued onto an open session channel (`false` if dropped).
     fn send_knob_report(&self, report: &[u8; 4]) -> bool;
-    /// Returns monotonic count of acknowledged outbound HID commands (for knob stop-and-wait drain).
+    /// Returns monotonic count of acknowledged outbound rotary **knob** HID commands
+    /// (strictly isolated from touch ACKs for stop-and-wait fallback mode).
     fn hid_ack_counter(&self) -> u32;
+    /// Returns `true` for strict 1-in-flight stop-and-wait knob pacing (`CPRX_EV_STOP_WAIT=1`),
+    /// or `false` when Reverse Event `POST /command` is pipelined and discrete `±1` detents
+    /// should be dispatched directly without blocking on `200 OK`.
+    fn knob_stop_and_wait(&self) -> bool {
+        true
+    }
     /// Returns true if the session was reset since last check (resets resampler & knob state).
     fn take_session_reset(&self) -> bool;
     /// Called when an incoming HID datagram fails UTF-8 or grammar/bounds validation.
@@ -218,9 +225,13 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
         .spawn(move || {
             #[cfg(target_os = "linux")]
             unsafe {
+                // Match `cprx-screen` / `cprx-events` priority so touch & Commander rotary HID
+                // datagrams are never preempted by background tasks on dual-core CPUs.
+                libc::setpriority(libc::PRIO_PROCESS, 0, -10);
                 // Tighten Linux timer slack to 50 us for crisp 60 Hz touch resampler pacing
                 libc::prctl(libc::PR_SET_TIMERSLACK, 50_000, 0, 0, 0);
             }
+            let knob_stop_and_wait = sink.knob_stop_and_wait();
             let mut resampler = TouchResampler::new(rs_cfg);
             let mut knob = KnobCoalescer::new();
             let mut last_ack = sink.hid_ack_counter();
@@ -242,15 +253,17 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
                     last_ack = sink.hid_ack_counter();
                 }
 
-                // Drain knob coalescer immediately when an ACK arrived
-                let cur_ack = sink.hid_ack_counter();
-                if cur_ack != last_ack {
-                    last_ack = cur_ack;
-                    let g = knob.session_gen();
-                    if let Some(rep) = knob.on_ack(g)
-                        && !sink.send_knob_report(&rep)
-                    {
-                        knob.on_send_failed();
+                // Drain knob coalescer immediately when a knob ACK arrived (stop-and-wait mode)
+                if knob_stop_and_wait {
+                    let cur_ack = sink.hid_ack_counter();
+                    if cur_ack != last_ack {
+                        last_ack = cur_ack;
+                        let g = knob.session_gen();
+                        if let Some(rep) = knob.on_ack(g)
+                            && !sink.send_knob_report(&rep)
+                        {
+                            knob.on_send_failed();
+                        }
                     }
                 }
 
@@ -329,12 +342,21 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
                             }
                         }
                         HidDatagram::Knob { buttons, wheel } => {
-                            if let Some(rep) = knob.feed(buttons, wheel) {
-                                // Snapshot ACK counter before queueing so a prior touch ACK cannot
-                                // prematurely complete this newly dispatched knob report.
-                                last_ack = sink.hid_ack_counter();
-                                if !sink.send_knob_report(&rep) {
-                                    knob.on_send_failed();
+                            if knob_stop_and_wait {
+                                if let Some(rep) = knob.feed(buttons, wheel) {
+                                    // Snapshot knob ACK counter before queueing so a stale ACK
+                                    // cannot prematurely complete this newly dispatched report.
+                                    last_ack = sink.hid_ack_counter();
+                                    if !sink.send_knob_report(&rep) {
+                                        knob.on_send_failed();
+                                    }
+                                }
+                            } else {
+                                for rep in knob.feed_pipelined(buttons, wheel) {
+                                    if !sink.send_knob_report(&rep) {
+                                        knob.on_send_failed();
+                                        break;
+                                    }
                                 }
                             }
                         }
@@ -487,18 +509,27 @@ mod tests {
     struct MockHidSink {
         state: Arc<MockHidState>,
         wake: Option<Arc<WakeNotifier>>,
+        stop_and_wait: bool,
     }
 
     impl MockHidSink {
         fn new(accept: bool) -> (Self, Arc<MockHidState>) {
-            Self::new_inner(accept, None)
+            Self::new_inner(accept, None, true)
         }
 
         fn new_with_wake(accept: bool, wake: Arc<WakeNotifier>) -> (Self, Arc<MockHidState>) {
-            Self::new_inner(accept, Some(wake))
+            Self::new_inner(accept, Some(wake), true)
         }
 
-        fn new_inner(accept: bool, wake: Option<Arc<WakeNotifier>>) -> (Self, Arc<MockHidState>) {
+        fn new_pipelined(accept: bool, wake: Arc<WakeNotifier>) -> (Self, Arc<MockHidState>) {
+            Self::new_inner(accept, Some(wake), false)
+        }
+
+        fn new_inner(
+            accept: bool,
+            wake: Option<Arc<WakeNotifier>>,
+            stop_and_wait: bool,
+        ) -> (Self, Arc<MockHidState>) {
             let state = Arc::new(MockHidState {
                 accept_sends: AtomicBool::new(accept),
                 acks: std::sync::atomic::AtomicU32::new(0),
@@ -511,6 +542,7 @@ mod tests {
                 Self {
                     state: Arc::clone(&state),
                     wake,
+                    stop_and_wait,
                 },
                 state,
             )
@@ -536,6 +568,10 @@ mod tests {
 
         fn hid_ack_counter(&self) -> u32 {
             self.state.acks.load(Ordering::Acquire)
+        }
+
+        fn knob_stop_and_wait(&self) -> bool {
+            self.stop_and_wait
         }
 
         fn take_session_reset(&self) -> bool {
@@ -868,6 +904,83 @@ mod tests {
             "final Move before Up must advance beyond FirstMove (140), got {}",
             last_move.1
         );
+
+        stop.store(true, Ordering::SeqCst);
+        wake.signal();
+        thread::sleep(std::time::Duration::from_millis(25));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pipelined_knob_mode_streams_discrete_detents_without_ack_wait_and_drops_noop() {
+        let dir = std::env::temp_dir().join(format!(
+            "cprx-hid-pipe-{}-{}",
+            std::process::id(),
+            mono_us()
+        ));
+        let sock_path = dir.join("hid.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let wake = Arc::new(WakeNotifier::new().expect("create WakeNotifier"));
+        let (sink, st) = MockHidSink::new_pipelined(true, Arc::clone(&wake));
+
+        spawn_hid_bridge(
+            &sock_path,
+            TouchResamplerConfig::default(),
+            0,
+            Arc::new(VideoFramePll::new()),
+            sink,
+            Arc::clone(&stop),
+        )
+        .unwrap();
+
+        let client = UnixDatagram::unbound().unwrap();
+        // Neutral no-op -> dropped; wheel=+3 -> 3 discrete +1 ticks; Select down -> [1,0,0,0];
+        // Select release -> [0,0,0,0]; trailing neutral no-op -> dropped. ZERO ACKs bumped!
+        for msg in [
+            "K 0 0 0 0 0 0",
+            "K 0 0 0 0 0 3",
+            "K 1 0 0 0 0 0",
+            "K 0 0 0 0 0 0",
+            "K 0 0 0 0 0 0",
+        ] {
+            client.send_to(msg.as_bytes(), &sock_path).unwrap();
+        }
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        loop {
+            if st.knob_attempts.lock().unwrap().len() >= 5 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for pipelined discrete knob reports"
+            );
+            thread::sleep(std::time::Duration::from_millis(5));
+        }
+        // Small settle window to confirm trailing no-op did NOT emit a 6th report.
+        thread::sleep(std::time::Duration::from_millis(20));
+
+        let sent: Vec<[u8; 4]> = st
+            .knob_attempts
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|(r, ok)| {
+                assert!(*ok);
+                *r
+            })
+            .collect();
+        assert_eq!(
+            sent,
+            vec![
+                [0, 0, 0, 1],
+                [0, 0, 0, 1],
+                [0, 0, 0, 1],
+                [1, 0, 0, 0],
+                [0, 0, 0, 0],
+            ]
+        );
+        assert_eq!(st.acks.load(Ordering::Acquire), 0);
 
         stop.store(true, Ordering::SeqCst);
         wake.signal();

@@ -18,12 +18,20 @@ impl KnobButtons {
     }
 }
 
-/// Stop-and-wait Commander Knob HID coalescer.
+/// Maximum discrete `±1` wheel reports emitted from a single pipelined `K` datagram so a
+/// malformed extreme delta (e.g. `±127`) cannot flood the Reverse Event HID queue.
+pub const MAX_PIPELINED_WHEEL_STEPS: usize = 32;
+
+/// Stop-and-wait / Pipelined Commander Knob HID helper.
 ///
-/// Guarantees that rapid rotary spins accumulate via saturating `i8` addition while a previous
-/// report is in flight, AND flushes any accumulated `pending_wheel` with the *previous* button
-/// state BEFORE sending a new button/D-pad edge so "spin 3 clicks + click Select" NEVER drops
-/// or reorders the detents behind the click!
+/// - Drops no-op `K` datagrams (`!buttons_changed && wheel == 0`) so neutral/duplicate reports
+///   never waste a Reverse Event TCP RTT.
+/// - In pipelined mode ([`Self::feed_pipelined`], default `ev_stop_wait = false`), emits discrete
+///   `±1` wheel ticks with the *previous* button state strictly before any button/D-pad edge so
+///   fast spins stream at full hardware detent rate without multi-click `+N` clamping or RTT stalls.
+/// - In stop-and-wait fallback mode ([`Self::feed`] + [`Self::on_ack`], `CPRX_EV_STOP_WAIT=1`),
+///   accumulates rapid spins via saturating `i8` addition while a previous report is in flight and
+///   flushes `pending_wheel` with the previous button state before any button/D-pad edge.
 #[derive(Debug, Clone)]
 pub struct KnobCoalescer {
     inflight: bool,
@@ -80,9 +88,41 @@ impl KnobCoalescer {
         self.pending_buttons = None;
     }
 
-    /// Feeds one `K` report; returns an immediate 4-byte HID report if not currently in flight.
+    /// Feeds one `K` report in **pipelined** mode (`ev_stop_wait = false`):
+    /// - Drops neutral/duplicate no-op datagrams (`!buttons_changed && wheel == 0`).
+    /// - Expands non-zero `wheel` into discrete `±1` detent reports (capped at
+    ///   [`MAX_PIPELINED_WHEEL_STEPS`]) carrying the *previous* button state FIRST so rapid
+    ///   rotary spins never suffer multi-click `+N` clamping or RTT stalls, and "spin + Select"
+    ///   strictly preserves wheel-before-button TCP byte order!
+    /// - Emits any button/D-pad change strictly AFTER the wheel ticks.
+    pub fn feed_pipelined(&mut self, buttons: KnobButtons, wheel: i8) -> Vec<[u8; 4]> {
+        let buttons_changed = buttons != self.active_buttons;
+        if !buttons_changed && wheel == 0 {
+            return Vec::new();
+        }
+        let steps = usize::from(wheel.unsigned_abs()).min(MAX_PIPELINED_WHEEL_STEPS);
+        let mut out = Vec::with_capacity(steps + usize::from(buttons_changed));
+        if steps > 0 {
+            let step: i8 = if wheel > 0 { 1 } else { -1 };
+            let rep = self.active_buttons.encode_with_wheel(step);
+            for _ in 0..steps {
+                out.push(rep);
+            }
+        }
+        if buttons_changed {
+            self.active_buttons = buttons;
+            out.push(buttons.encode_with_wheel(0));
+        }
+        out
+    }
+
+    /// Feeds one `K` report in **stop-and-wait** mode (`CPRX_EV_STOP_WAIT=1`); returns an immediate
+    /// 4-byte HID report if not currently in flight, or `None` for no-op / queued reports.
     pub fn feed(&mut self, buttons: KnobButtons, wheel: i8) -> Option<[u8; 4]> {
         let buttons_changed = buttons != self.active_buttons;
+        if !buttons_changed && wheel == 0 {
+            return None;
+        }
 
         if !self.inflight {
             if wheel != 0 && buttons_changed {
@@ -194,5 +234,52 @@ mod tests {
         // Next report dispatches immediately without waiting for any ACK!
         assert_eq!(kc.feed(neutral, 2), Some([0, 0, 0, 2]));
         assert!(kc.is_inflight());
+    }
+
+    #[test]
+    fn neutral_noop_is_dropped_and_pipelined_emits_discrete_unit_detents_before_buttons() {
+        let mut kc = KnobCoalescer::new();
+        let neutral = KnobButtons::default();
+        let select_down = KnobButtons {
+            select: true,
+            ..Default::default()
+        };
+
+        // 1) Stop-and-wait mode: neutral no-op MUST be dropped without arming `inflight`!
+        assert_eq!(kc.feed(neutral, 0), None);
+        assert!(!kc.is_inflight());
+
+        // 2) Pipelined mode: neutral/duplicate no-ops emit nothing.
+        assert!(kc.feed_pipelined(neutral, 0).is_empty());
+
+        // 3) Multi-click delta expands into discrete +1 ticks (zero multi-click +N clamping).
+        assert_eq!(
+            kc.feed_pipelined(neutral, 4),
+            vec![[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]
+        );
+
+        // 4) Spin + Select edge preserves strict wheel-before-button order with previous buttons.
+        assert_eq!(
+            kc.feed_pipelined(select_down, -3),
+            vec![
+                [0, 0, 0, 0xFF],
+                [0, 0, 0, 0xFF],
+                [0, 0, 0, 0xFF],
+                [1, 0, 0, 0],
+            ]
+        );
+        // Duplicate Select hold with wheel=0 is a no-op; releasing Select emits neutral once.
+        assert!(kc.feed_pipelined(select_down, 0).is_empty());
+        assert_eq!(kc.feed_pipelined(neutral, 0), vec![[0, 0, 0, 0]]);
+        assert!(kc.feed_pipelined(neutral, 0).is_empty());
+
+        // 5) Extreme deltas (including i8::MIN = -128) are cleanly capped at MAX_PIPELINED_WHEEL_STEPS.
+        let max_cw = kc.feed_pipelined(neutral, i8::MAX);
+        assert_eq!(max_cw.len(), MAX_PIPELINED_WHEEL_STEPS);
+        assert!(max_cw.iter().all(|&r| r == [0, 0, 0, 1]));
+
+        let max_ccw = kc.feed_pipelined(neutral, i8::MIN);
+        assert_eq!(max_ccw.len(), MAX_PIPELINED_WHEEL_STEPS);
+        assert!(max_ccw.iter().all(|&r| r == [0, 0, 0, 0xFF]));
     }
 }

@@ -402,6 +402,12 @@ pub enum ContinuityEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         device_name: Option<String>,
         wireless: bool,
+        /// Normalized peer IP address of the active CarPlay Wi-Fi session (omitted when disconnected).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        peer_ip: Option<String>,
+        /// Mapped Bluetooth peer MAC of the active CarPlay session if known (omitted when unknown/disconnected).
+        #[serde(skip_serializing_if = "Option::is_none")]
+        bt_mac: Option<String>,
     },
     ModesChanged {
         snapshot: ModeStateSnapshot,
@@ -1238,6 +1244,8 @@ mod tests {
                     connected: true,
                     device_name: Some("Test Phone".into()),
                     wireless: true,
+                    peer_ip: None,
+                    bt_mac: None,
                 },
             ),
             (
@@ -1246,6 +1254,8 @@ mod tests {
                     connected: false,
                     device_name: None,
                     wireless: true,
+                    peer_ip: None,
+                    bt_mac: None,
                 },
             ),
             (

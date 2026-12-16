@@ -25,8 +25,8 @@ pub fn disconnect_dbus_timeout(timeout: Duration) -> Duration {
 }
 /// Bounded target-pinning window for an explicit `ConnectSession { bt_mac: Some(mac) }` so
 /// outbound BT paging and inbound `Device1` / `Profile1.NewConnection` signals never fall back
-/// to a displaced phone during a multi-phone hot-swap.
-pub const BT_CONNECT_TARGET_WINDOW: Duration = Duration::from_secs(30);
+/// to a displaced phone during a multi-phone hot-swap or first-time `"Use CarPlay?"` consent dwell.
+pub const BT_CONNECT_TARGET_WINDOW: Duration = Duration::from_secs(120);
 pub const BT_DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Settle window after `Device1.Connected=true` before firing an outbound `ConnectProfile` page,
 /// letting SSP/SDP and iPhone's inbound RFCOMM ch 19 connection win without RFCOMM glare.
@@ -450,6 +450,99 @@ impl AdapterPairingTracker {
     }
 }
 
+/// Tracks temporary outbound BT paging pauses (e.g. post-`WifiCredentialsSent` handoff wait
+/// so `cprxd` never re-pages the same phone and dismisses iOS's `"Use CarPlay?"` consent modal).
+#[derive(Debug, Default, Clone)]
+pub struct PagingPauseState {
+    until: Option<Instant>,
+    /// Peer MAC that triggered a post-`WifiCredentialsSent` pause (if any).
+    /// While this pause is active, `Device1.Connected` / `ServicesResolved` signals from this
+    /// *same* MAC MUST NOT wipe the pause or reset the pager.
+    handoff_mac: Option<String>,
+}
+
+impl PagingPauseState {
+    /// Arms or monotonically extends a generic paging pause (never shortens a longer active pause
+    /// and preserves any active post-creds `handoff_mac` while that pause remains active).
+    pub fn pause_generic(&mut self, now: Instant, dur: Duration) {
+        let next_until = now + dur;
+        if self.is_paused(now) {
+            if let Some(prev) = self.until
+                && next_until > prev
+            {
+                self.until = Some(next_until);
+            }
+        } else {
+            self.until = Some(next_until);
+            self.handoff_mac = None;
+        }
+    }
+
+    /// Arms a post-`WifiCredentialsSent` handoff pause bound to `peer_mac` (45 s for first-time
+    /// unpaired phones so the user can read and tap `"Use CarPlay?"`, 20 s for already-paired
+    /// reconnects). Extends monotonically if the same peer re-enters handoff.
+    pub fn pause_for_post_creds(&mut self, peer_mac: Option<&str>, now: Instant, dur: Duration) {
+        let norm = peer_mac
+            .map(|m| m.to_ascii_uppercase())
+            .filter(|m| parse_mac(m).is_some());
+        let next_until = now + dur;
+        let same_peer = norm.is_some() && self.handoff_mac == norm;
+        if same_peer && let Some(prev) = self.until {
+            self.until = Some(prev.max(next_until));
+        } else {
+            self.until = Some(next_until);
+            self.handoff_mac = norm;
+        }
+    }
+
+    pub fn is_paused(&self, now: Instant) -> bool {
+        self.until.is_some_and(|u| now < u)
+    }
+
+    pub fn handoff_mac(&self, now: Instant) -> Option<&str> {
+        if self.is_paused(now) {
+            self.handoff_mac.as_deref()
+        } else {
+            None
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.until = None;
+        self.handoff_mac = None;
+    }
+
+    /// Evaluates an allowed `Device1.Connected=true` / `ServicesResolved=true` signal:
+    /// - When a post-creds handoff pause is active for `handoff_mac` and the signal comes from
+    ///   that *same* peer (or an unparseable path), preserves the pause and returns `false` so
+    ///   `cprxd` does not re-page the phone while `"Use CarPlay?"` is still on screen!
+    /// - Otherwise clears any expired/generic pause (or pauses belonging to a different peer) and
+    ///   returns `true` to wake the pager normally.
+    pub fn should_wake_on_device_connected(
+        &mut self,
+        peer_mac: Option<&str>,
+        now: Instant,
+    ) -> bool {
+        if !self.is_paused(now) {
+            self.until = None;
+            self.handoff_mac = None;
+            return true;
+        }
+        if let Some(ref hm) = self.handoff_mac {
+            let same_or_unknown = match peer_mac {
+                Some(m) => m.eq_ignore_ascii_case(hm),
+                None => true,
+            };
+            if same_or_unknown {
+                return false;
+            }
+        }
+        self.until = None;
+        self.handoff_mac = None;
+        true
+    }
+}
+
 /// Tracks post-disconnect Bluetooth paging and per-peer `Device1` / `Profile1.NewConnection`
 /// suppression, cleanly separating two distinct intents:
 /// 1. **Bounded pairing-mode hold** (`SetPairingMode { active: true }`): suppresses outbound
@@ -459,19 +552,27 @@ impl AdapterPairingTracker {
 ///    or `ClearPairings`): suppresses outbound background paging and unsolicited reconnects of
 ///    the disconnected peer indefinitely (never expiring after 25 s) until the user explicitly
 ///    re-initiates (`ConnectSession`), a *different* peer connects/pairs, or daemon restart.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub struct DisconnectHoldState {
     pairing_hold_until: Option<std::time::Instant>,
     user_disconnected: bool,
     suppressed_mac: Option<String>,
-    /// Displaced phone carried across `clear_pairing()` (`SetPairingMode { active: false }`) so
-    /// an early pairing-mode exit right after bare SSP `Bonded=true` cannot immediately page or
-    /// re-accept the displaced phone before the newly paired phone completes SDP/iAP2.
+    /// Displaced phone carried across premature `SetPairingMode(false)` or `ConnectSession(PhoneB)`:
+    /// stays suppressed against background paging and unsolicited inbound reconnects until a phone
+    /// actually reaches live Wi-Fi CarPlay (`clear()`), or an explicit `ConnectSession` targets it
+    /// (or `ConnectSession { bt_mac: None }` clears all suppression). Never cleared by bare
+    /// `Device1.Connected`!
     displaced_after_pairing_exit: Option<String>,
-    /// Bounded (`30 s`) explicit connect target set by `ConnectSession { bt_mac: Some(mac) }`.
-    /// While active, outbound paging is strictly pinned to this MAC and non-target inbound
-    /// `Device1` / `Profile1.NewConnection` signals are rejected outside a pairing window.
+    /// Bounded (`120 s`, refreshed on `AclConnected` / `WifiCredentialsSent`) explicit connect
+    /// target set by `ConnectSession { bt_mac: Some(mac) }`. While active, rejects non-target
+    /// inbound `Device1` / `Profile1.NewConnection` signals outside a pairing window.
     connect_target: Option<(String, std::time::Instant)>,
+    /// Persistent outbound paging pin for an explicit `ConnectSession { bt_mac: Some(mac) }`:
+    /// guarantees `filter_paging_candidates()` NEVER round-robins onto another bonded phone even
+    /// if the user pauses past `BT_CONNECT_TARGET_WINDOW` before tapping `"Use CarPlay?"`.
+    /// Cleared only on live Wi-Fi CarPlay, `ConnectSession(None)`, new `ConnectSession(other)`,
+    /// `DisconnectSession`, `SetPairingMode(true)`, or `ClearPairings`.
+    pinned_paging_target: Option<String>,
 }
 
 impl DisconnectHoldState {
@@ -484,6 +585,7 @@ impl DisconnectHoldState {
         dur: std::time::Duration,
     ) {
         self.connect_target = None;
+        self.pinned_paging_target = None;
         self.displaced_after_pairing_exit = None;
         let was_active = self.is_paging_suppressed(now);
         let next_mac = mac
@@ -518,6 +620,7 @@ impl DisconnectHoldState {
         preserve_existing_mac: bool,
     ) {
         self.connect_target = None;
+        self.pinned_paging_target = None;
         self.displaced_after_pairing_exit = None;
         let valid_mac = mac
             .map(|m| m.to_ascii_uppercase())
@@ -550,18 +653,45 @@ impl DisconnectHoldState {
         let up = mac.to_ascii_uppercase();
         if parse_mac(&up).is_none() {
             self.connect_target = None;
+            self.pinned_paging_target = None;
             return;
         }
         if self.suppressed_mac.as_deref() == Some(up.as_str()) {
             self.suppressed_mac = None;
         } else if let Some(other_sup) = self.suppressed_mac.take() {
-            // Preserve the other displaced phone's suppression even after the 30 s target pin expires.
+            // Preserve the other displaced phone's suppression until Wi-Fi CarPlay goes live.
             self.displaced_after_pairing_exit = Some(other_sup);
         }
         if self.displaced_after_pairing_exit.as_deref() == Some(up.as_str()) {
             self.displaced_after_pairing_exit = None;
         }
-        self.connect_target = Some((up, now + dur));
+        self.connect_target = Some((up.clone(), now + dur));
+        self.pinned_paging_target = Some(up);
+    }
+
+    /// Refreshes the bounded `connect_target` deadline when `peer_mac` matches the currently
+    /// targeted/pinned phone (e.g. on `AclConnected` or `WifiCredentialsSent`).
+    pub fn refresh_connect_target(
+        &mut self,
+        peer_mac: &str,
+        now: std::time::Instant,
+        dur: std::time::Duration,
+    ) {
+        let up = peer_mac.to_ascii_uppercase();
+        if parse_mac(&up).is_none() {
+            return;
+        }
+        let matches_target = self.pinned_paging_target.as_deref() == Some(up.as_str())
+            || self.connect_target.as_ref().is_some_and(|(m, _)| m == &up);
+        if matches_target {
+            let next_until = now + dur;
+            let deadline = match self.connect_target.as_ref() {
+                Some((m, prev)) if m == &up && *prev > next_until => *prev,
+                _ => next_until,
+            };
+            self.connect_target = Some((up.clone(), deadline));
+            self.pinned_paging_target = Some(up);
+        }
     }
 
     pub fn active_connect_target(&self, now: std::time::Instant) -> Option<&str> {
@@ -569,6 +699,10 @@ impl DisconnectHoldState {
             .as_ref()
             .filter(|(_, until)| now < *until)
             .map(|(m, _)| m.as_str())
+    }
+
+    pub fn pinned_paging_target(&self) -> Option<&str> {
+        self.pinned_paging_target.as_deref()
     }
 
     /// Clears only the bounded pairing-mode hold (`SetPairingMode { active: false }`), keeping
@@ -585,24 +719,57 @@ impl DisconnectHoldState {
     }
 
     /// Clears pairing and global disconnect holds once a peer finishes BT iAP2 `WifiCredentialsSent`,
-    /// while preserving any active `connect_target` pin until Wi-Fi CarPlay goes live.
-    pub fn clear_for_handoff(&mut self) {
+    /// preserving any displaced phone's suppression until Wi-Fi CarPlay actually goes live and
+    /// refreshing/pinning `connect_target` for `peer_mac` across the `"Use CarPlay?"` consent wait.
+    pub fn clear_for_handoff(
+        &mut self,
+        peer_mac: Option<&str>,
+        now: std::time::Instant,
+        target_dur: std::time::Duration,
+    ) {
         self.pairing_hold_until = None;
         self.user_disconnected = false;
-        if self.connect_target.is_none() {
+        let valid_peer = peer_mac
+            .map(|m| m.to_ascii_uppercase())
+            .filter(|m| parse_mac(m).is_some());
+        if let Some(up) = valid_peer {
+            if self.suppressed_mac.as_deref() == Some(up.as_str()) {
+                self.suppressed_mac = None;
+            } else if let Some(other_sup) = self.suppressed_mac.take() {
+                self.displaced_after_pairing_exit = Some(other_sup);
+            }
+            if self.displaced_after_pairing_exit.as_deref() == Some(up.as_str()) {
+                self.displaced_after_pairing_exit = None;
+            }
+            let should_pin = self.pinned_paging_target.as_deref() == Some(up.as_str())
+                || self.connect_target.as_ref().is_some_and(|(m, _)| m == &up)
+                || self.displaced_after_pairing_exit.is_some();
+            if should_pin {
+                let next_until = now + target_dur;
+                let deadline = match self.connect_target.as_ref() {
+                    Some((m, prev)) if m == &up && *prev > next_until => *prev,
+                    _ => next_until,
+                };
+                self.connect_target = Some((up.clone(), deadline));
+                self.pinned_paging_target = Some(up);
+            } else if self.active_connect_target(now).is_none() {
+                self.connect_target = None;
+                self.pinned_paging_target = None;
+            }
+        } else if self.connect_target.is_none() && self.pinned_paging_target.is_none() {
             self.suppressed_mac = None;
-            self.displaced_after_pairing_exit = None;
         }
     }
 
     /// Clears all pairing, target-pinning, and user-disconnect suppression (used on generic
-    /// `ConnectSession { bt_mac: None }`, live Wi-Fi CarPlay start, or distinct peer connect).
+    /// `ConnectSession { bt_mac: None }`, live Wi-Fi CarPlay start, or `ClearPairings`).
     pub fn clear(&mut self) {
         self.pairing_hold_until = None;
         self.user_disconnected = false;
         self.suppressed_mac = None;
         self.displaced_after_pairing_exit = None;
         self.connect_target = None;
+        self.pinned_paging_target = None;
     }
 
     pub fn is_pairing_hold_active(&self, now: std::time::Instant) -> bool {
@@ -628,15 +795,18 @@ impl DisconnectHoldState {
     }
 
     /// Filters outbound paging candidates according to active target-pinning and suppression:
-    /// - When a bounded `connect_target` is active, returns strictly `[target_mac]` (never
-    ///   round-robins onto another bonded phone!).
+    /// - When an explicit targeted `ConnectSession { bt_mac: Some(target) }` is active or pinned,
+    ///   returns strictly `[target_mac]` (NEVER round-robins onto another bonded phone!).
     /// - Otherwise removes any active `suppressed_mac` / `displaced_after_pairing_exit`.
     pub fn filter_paging_candidates(
         &self,
         mut candidates: Vec<String>,
         now: std::time::Instant,
     ) -> Vec<String> {
-        if let Some(target) = self.active_connect_target(now) {
+        if let Some(target) = self
+            .active_connect_target(now)
+            .or(self.pinned_paging_target.as_deref())
+        {
             return vec![target.to_string()];
         }
         if let Some(sup) = self.active_suppressed_mac(now) {
@@ -659,13 +829,13 @@ impl DisconnectHoldState {
     /// outbound paging triggers:
     /// - While a bounded `connect_target` is active outside a pairing window, rejects any
     ///   non-target peer MAC so a displaced phone cannot hijack a targeted 2-phone switch.
-    /// - Rejects a `displaced_after_pairing_exit` peer outside a pairing window until a
-    ///   different peer connects or `ConnectSession` clears it.
+    /// - Rejects a `displaced_after_pairing_exit` peer outside a pairing window and NEVER clears
+    ///   `displaced_after_pairing_exit` on bare `Device1.Connected` (only live Wi-Fi CarPlay or
+    ///   an explicit `ConnectSession` clears it!).
     /// - Returns `false` if suppression is active and `peer_mac` matches `suppressed_mac`, OR
     ///   if `user_disconnected` is active with no specific MAC outside a pairing window.
-    /// - Returns `true` and clears suppression if no hold is active, if `peer_mac` is a
-    ///   *different* peer (e.g. newly paired Phone B), or if `suppressed_mac` is `None` during an
-    ///   active pairing window.
+    /// - Returns `true` if no hold blocks `peer_mac` (carrying any displaced other peer into
+    ///   `displaced_after_pairing_exit` rather than wiping its suppression before CarPlay is live).
     pub fn on_device_connected(
         &mut self,
         peer_mac: &str,
@@ -683,11 +853,11 @@ impl DisconnectHoldState {
             return up == target;
         }
         if !self.is_paging_suppressed(now) {
-            if !in_pairing_window && let Some(ref displaced) = self.displaced_after_pairing_exit {
-                if displaced == &up {
-                    return false;
-                }
-                self.displaced_after_pairing_exit = None;
+            if !in_pairing_window
+                && let Some(ref displaced) = self.displaced_after_pairing_exit
+                && displaced == &up
+            {
+                return false;
             }
             self.pairing_hold_until = None;
             self.user_disconnected = false;
@@ -697,8 +867,13 @@ impl DisconnectHoldState {
         match self.suppressed_mac.as_deref() {
             Some(sup) if sup == up => false,
             Some(_) => {
-                // Different (newly paired or distinct) phone -> immediately release hold!
-                self.clear();
+                // Different (newly paired or distinct) phone -> allow it while keeping the
+                // displaced peer suppressed until Wi-Fi CarPlay actually goes live!
+                if let Some(other_sup) = self.suppressed_mac.take() {
+                    self.displaced_after_pairing_exit = Some(other_sup);
+                }
+                self.pairing_hold_until = None;
+                self.user_disconnected = false;
                 true
             }
             None => {
@@ -715,11 +890,13 @@ impl DisconnectHoldState {
 
     /// Evaluates an **inbound** `Profile1.NewConnection` (iPhone explicitly opened RFCOMM ch 19):
     /// - During an active pairing window (`in_pairing_window || is_pairing_hold_active`), **ALWAYS**
-    ///   accepts and clears the hold — even if `peer_mac == suppressed_mac` (fixes same-phone
-    ///   re-pairing `"Connection Unsuccessful"`!).
+    ///   accepts — clearing the hold for same-phone re-pairing (`peer_mac == suppressed_mac`, fixing
+    ///   `"Connection Unsuccessful"`), and preserving any *other* displaced phone in
+    ///   `displaced_after_pairing_exit` when a different phone connects.
     /// - Outside a pairing window: rejects any non-target peer while a bounded `connect_target`
-    ///   is active, rejects a `displaced_after_pairing_exit` peer, and rejects `suppressed_mac`
-    ///   while `user_disconnected` is active. Never rejects on a blank `suppressed_mac == None`!
+    ///   is active, rejects a `displaced_after_pairing_exit` peer (without clearing it on another
+    ///   peer's bare RFCOMM connect), and rejects `suppressed_mac` while `user_disconnected` is
+    ///   active. Never rejects on a blank `suppressed_mac == None`!
     pub fn on_inbound_profile_connection(
         &mut self,
         peer_mac: &str,
@@ -732,20 +909,29 @@ impl DisconnectHoldState {
         if self.active_connect_target(now).is_none() {
             self.connect_target = None;
         }
+        let up = peer_mac.to_ascii_uppercase();
         if in_pairing_window || self.is_pairing_hold_active(now) {
-            self.clear();
+            if let Some(other_sup) = self.suppressed_mac.take()
+                && other_sup != up
+            {
+                self.displaced_after_pairing_exit = Some(other_sup);
+                self.pairing_hold_until = None;
+                self.user_disconnected = false;
+                self.connect_target = None;
+                self.pinned_paging_target = None;
+            } else {
+                self.clear();
+            }
             return true;
         }
-        let up = peer_mac.to_ascii_uppercase();
         if let Some(target) = self.active_connect_target(now) {
             return up == target;
         }
         if !self.is_paging_suppressed(now) {
-            if let Some(ref displaced) = self.displaced_after_pairing_exit {
-                if displaced == &up {
-                    return false;
-                }
-                self.displaced_after_pairing_exit = None;
+            if let Some(ref displaced) = self.displaced_after_pairing_exit
+                && displaced == &up
+            {
+                return false;
             }
             self.pairing_hold_until = None;
             self.user_disconnected = false;
@@ -754,7 +940,15 @@ impl DisconnectHoldState {
         }
         match self.suppressed_mac.as_deref() {
             Some(sup) if sup == up => false,
-            _ => {
+            Some(_) => {
+                if let Some(other_sup) = self.suppressed_mac.take() {
+                    self.displaced_after_pairing_exit = Some(other_sup);
+                }
+                self.pairing_hold_until = None;
+                self.user_disconnected = false;
+                true
+            }
+            None => {
                 self.clear();
                 true
             }
@@ -948,7 +1142,7 @@ pub mod dbus_impl {
         wifi_carplay_active: Arc<AtomicBool>,
         bluez_online: Arc<AtomicBool>,
         explicit_pairing_until: Arc<Mutex<Option<Instant>>>,
-        pause_paging_until: Arc<Mutex<Option<Instant>>>,
+        pause_paging: Arc<Mutex<super::PagingPauseState>>,
         last_connected_mac: Arc<Mutex<Option<String>>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
         disconnect_req: DisconnectReqSlot,
@@ -964,6 +1158,9 @@ pub mod dbus_impl {
             if active {
                 if let Ok(mut p) = self.explicit_pairing_until.lock() {
                     *p = None;
+                }
+                if let Ok(mut p) = self.pause_paging.lock() {
+                    p.clear();
                 }
                 if let Ok(mut h) = self.disconnect_hold.lock() {
                     h.clear();
@@ -1012,8 +1209,8 @@ pub mod dbus_impl {
                     h.is_user_disconnected()
                 })
                 .unwrap_or(false);
-            if let Ok(mut p) = self.pause_paging_until.lock() {
-                *p = None;
+            if let Ok(mut p) = self.pause_paging.lock() {
+                p.clear();
             }
             if !still_user_disconnected
                 && !self.wifi_carplay_active.load(Ordering::Relaxed)
@@ -1025,7 +1222,7 @@ pub mod dbus_impl {
 
         /// Clears suppression (`ConnectSession`) and immediately triggers active paging.
         /// When `mac` is `Some(valid_mac)`, pins outbound paging + inbound BT acceptance strictly
-        /// to `valid_mac` for `BT_CONNECT_TARGET_WINDOW` (30 s) while preserving any OTHER phone's
+        /// to `valid_mac` for `BT_CONNECT_TARGET_WINDOW` (120 s) while preserving any OTHER phone's
         /// suppression so a displaced phone can never hijack a targeted 2-phone switch over BT!
         pub fn resume_connect(&self, mac: Option<String>) {
             let now = Instant::now();
@@ -1042,8 +1239,8 @@ pub mod dbus_impl {
                     h.clear();
                 }
             }
-            if let Ok(mut p) = self.pause_paging_until.lock() {
-                *p = None;
+            if let Ok(mut p) = self.pause_paging.lock() {
+                p.clear();
             }
             if let Some(m) = valid_target
                 && let Ok(mut g) = self.last_connected_mac.lock()
@@ -1055,30 +1252,52 @@ pub mod dbus_impl {
             }
         }
 
+        /// Refreshes the bounded `BT_CONNECT_TARGET_WINDOW` (120 s) deadline when `peer_mac`
+        /// matches the currently targeted/pinned peer (e.g. on `AclConnected` / `WifiCredentialsSent`).
+        pub fn refresh_connect_target(&self, peer_mac: &str) {
+            if let Ok(mut h) = self.disconnect_hold.lock() {
+                h.refresh_connect_target(peer_mac, Instant::now(), super::BT_CONNECT_TARGET_WINDOW);
+            }
+        }
+
         /// Clears explicit pairing and user-disconnect suppression once a newly bootstrapped peer
-        /// finishes BT iAP2 `WifiCredentialsSent` (keeping any active target pin & paging pause intact).
-        pub fn clear_explicit_pairing_mode(&self) {
+        /// finishes BT iAP2 `WifiCredentialsSent` (keeping any displaced phone suppressed and
+        /// refreshing the target pin for `peer_mac` across the `"Use CarPlay?"` consent dwell).
+        pub fn clear_explicit_pairing_mode_for_handoff(&self, peer_mac: Option<&str>) {
             if let Ok(mut p) = self.explicit_pairing_until.lock() {
                 *p = None;
             }
             if let Ok(mut h) = self.disconnect_hold.lock() {
-                h.clear_for_handoff();
+                h.clear_for_handoff(peer_mac, Instant::now(), super::BT_CONNECT_TARGET_WINDOW);
             }
         }
 
-        /// Temporarily pauses outbound BT paging (e.g. for 6 s after `WifiCredentialsSent`
-        /// while keeping the BT ACL alive for iOS `carkitd` validation).
+        /// Temporarily pauses outbound BT paging (monotonic extension; never shortens an active
+        /// longer post-creds handoff pause).
         pub fn pause_paging_for(&self, dur: Duration) {
-            if let Ok(mut g) = self.pause_paging_until.lock() {
-                *g = Some(Instant::now() + dur);
+            if let Ok(mut g) = self.pause_paging.lock() {
+                g.pause_generic(Instant::now(), dur);
+            }
+        }
+
+        /// Pauses outbound BT paging after `WifiCredentialsSent` for `peer_mac` (`45 s` unpaired /
+        /// `20 s` paired), deferring `BtPagerState` and guarding the pause against same-MAC
+        /// `Device1.Connected` / `ServicesResolved` churn while `"Use CarPlay?"` is displayed.
+        pub fn pause_paging_for_post_creds(&self, peer_mac: Option<&str>, dur: Duration) {
+            let now = Instant::now();
+            if let Ok(mut g) = self.pause_paging.lock() {
+                g.pause_for_post_creds(peer_mac, now, dur);
+            }
+            if let Ok(mut pg) = self.pager.lock() {
+                pg.defer_at_least(now, dur);
             }
         }
 
         /// Immediately clears any temporary outbound BT paging pause (e.g. after rejecting an
-        /// unauthorized or suppressed RTSP peer so targeted BT paging resumes without a 12 s stall).
+        /// unauthorized or suppressed RTSP peer so targeted BT paging resumes without a stall).
         pub fn clear_paging_pause(&self) {
-            if let Ok(mut g) = self.pause_paging_until.lock() {
-                *g = None;
+            if let Ok(mut g) = self.pause_paging.lock() {
+                g.clear();
             }
         }
 
@@ -1673,7 +1892,7 @@ pub mod dbus_impl {
         stop: Arc<AtomicBool>,
         wifi_carplay_active: Arc<AtomicBool>,
         explicit_pairing_until: Arc<Mutex<Option<Instant>>>,
-        pause_paging_until: Arc<Mutex<Option<Instant>>>,
+        pause_paging: Arc<Mutex<super::PagingPauseState>>,
         last_connected_mac: Arc<Mutex<Option<String>>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
         adapter_mac_state: Arc<Mutex<(String, [u8; 6])>>,
@@ -1711,11 +1930,10 @@ pub mod dbus_impl {
                     .ok()
                     .and_then(|g| *g)
                     .is_some_and(|u| now < u)
-                || pause_paging_until
+                || pause_paging
                     .lock()
-                    .ok()
-                    .and_then(|g| *g)
-                    .is_some_and(|u| now < u)
+                    .map(|p| p.is_paused(now))
+                    .unwrap_or(false)
                 || disconnect_hold
                     .lock()
                     .map(|h| h.is_paging_suppressed(now))
@@ -1860,7 +2078,7 @@ pub mod dbus_impl {
         let wifi_carplay_active = Arc::new(AtomicBool::new(false));
         let bluez_online = Arc::new(AtomicBool::new(false));
         let explicit_pairing_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
-        let pause_paging_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let pause_paging = Arc::new(Mutex::new(super::PagingPauseState::default()));
         let last_connected_mac: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let disconnect_hold = Arc::new(Mutex::new(super::DisconnectHoldState::default()));
         let disconnect_req: DisconnectReqSlot = Arc::new(Mutex::new(None));
@@ -1884,7 +2102,7 @@ pub mod dbus_impl {
             wifi_carplay_active: Arc::clone(&wifi_carplay_active),
             bluez_online: Arc::clone(&bluez_online),
             explicit_pairing_until: Arc::clone(&explicit_pairing_until),
-            pause_paging_until: Arc::clone(&pause_paging_until),
+            pause_paging: Arc::clone(&pause_paging),
             last_connected_mac: Arc::clone(&last_connected_mac),
             disconnect_hold: Arc::clone(&disconnect_hold),
             disconnect_req: Arc::clone(&disconnect_req),
@@ -1903,7 +2121,7 @@ pub mod dbus_impl {
             let stop_d = Arc::clone(&stop);
             let wifi_d = Arc::clone(&wifi_carplay_active);
             let exp_d = Arc::clone(&explicit_pairing_until);
-            let pause_d = Arc::clone(&pause_paging_until);
+            let pause_d = Arc::clone(&pause_paging);
             let last_d = Arc::clone(&last_connected_mac);
             let hold_d = Arc::clone(&disconnect_hold);
             let ad_d = Arc::clone(&adapter_mac_state);
@@ -1937,7 +2155,7 @@ pub mod dbus_impl {
                     wifi_carplay_active,
                     bluez_online,
                     explicit_pairing_until,
-                    pause_paging_until,
+                    pause_paging,
                     last_connected_mac,
                     disconnect_hold,
                     disconnect_req,
@@ -1989,7 +2207,7 @@ pub mod dbus_impl {
         wifi_carplay_active: Arc<AtomicBool>,
         bluez_online_flag: Arc<AtomicBool>,
         explicit_pairing_until: Arc<Mutex<Option<Instant>>>,
-        pause_paging_until: Arc<Mutex<Option<Instant>>>,
+        pause_paging: Arc<Mutex<super::PagingPauseState>>,
         last_connected_mac: Arc<Mutex<Option<String>>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
         disconnect_req: DisconnectReqSlot,
@@ -2037,11 +2255,10 @@ pub mod dbus_impl {
             }
             let now = Instant::now();
             if now >= next_hci_warn_at {
-                let paused = pause_paging_until
+                let paused = pause_paging
                     .lock()
-                    .ok()
-                    .and_then(|g| *g)
-                    .is_some_and(|u| now < u);
+                    .map(|p| p.is_paused(now))
+                    .unwrap_or(false);
                 if !super::late_bluez_suppress_wait_or_page(
                     wifi_carplay_active.load(Ordering::Relaxed),
                     paused,
@@ -2131,7 +2348,7 @@ pub mod dbus_impl {
             let active_rf_sig = Arc::clone(&active_rfcomm);
             let wifi_sig = Arc::clone(&wifi_carplay_active);
             let exp_pair_sig = Arc::clone(&explicit_pairing_until);
-            let pause_sig = Arc::clone(&pause_paging_until);
+            let pause_sig = Arc::clone(&pause_paging);
             let hold_sig = Arc::clone(&disconnect_hold);
             let manage_disc = cfg.manage_discoverable;
             let adapter_path_sig = adapter_path.clone();
@@ -2200,17 +2417,21 @@ pub mod dbus_impl {
                                     .unwrap_or(false),
                             };
                             if allowed {
-                                if let Some(mac) = peer_mac
-                                    && let Ok(mut g) = last_mac_sig.lock()
-                                {
-                                    *g = Some(mac);
-                                }
-                                // A newly connected/paired peer clears any short paging pause
-                                if let Ok(mut p) = pause_sig.lock() {
-                                    *p = None;
-                                }
-                                if let Ok(mut pg) = pager_sig.lock() {
-                                    pg.on_device_connected_signal(now, saw_services_resolved);
+                                let wake_pager = pause_sig
+                                    .lock()
+                                    .map(|mut p| {
+                                        p.should_wake_on_device_connected(peer_mac.as_deref(), now)
+                                    })
+                                    .unwrap_or(true);
+                                if wake_pager {
+                                    if let Some(mac) = peer_mac
+                                        && let Ok(mut g) = last_mac_sig.lock()
+                                    {
+                                        *g = Some(mac);
+                                    }
+                                    if let Ok(mut pg) = pager_sig.lock() {
+                                        pg.on_device_connected_signal(now, saw_services_resolved);
+                                    }
                                 }
                             }
                         }
@@ -2602,11 +2823,10 @@ pub mod dbus_impl {
                 .lock()
                 .map(|pg| (pg.is_due(now), pg.is_event_triggered()))
                 .unwrap_or((false, false));
-            let paging_paused = pause_paging_until
+            let paging_paused = pause_paging
                 .lock()
-                .ok()
-                .and_then(|g| *g)
-                .is_some_and(|until| now < until);
+                .map(|p| p.is_paused(now))
+                .unwrap_or(false);
             let hold_active = disconnect_hold
                 .lock()
                 .map(|h| h.is_paging_suppressed(now))
@@ -3289,9 +3509,17 @@ mod tests {
         assert!(hold.on_device_connected(mac_b, t1, false));
         assert!(hold.on_inbound_profile_connection(mac_b, t1, false));
 
-        // After 30 s target window expires, target pin clears cleanly
+        // Target stays pinned past the old 30 s mark (`120 s` window) and refreshes cleanly,
+        // expiring only after `BT_CONNECT_TARGET_WINDOW` (`120 s`) while keeping outbound paging
+        // pinned strictly to `[mac_b]` (NEVER round-robins back onto displaced `mac_a`!).
         let after_30s = t0 + Duration::from_secs(32);
-        assert_eq!(hold.active_connect_target(after_30s), None);
+        assert_eq!(hold.active_connect_target(after_30s), Some(mac_b));
+        let after_120s = t0 + Duration::from_secs(122);
+        assert_eq!(hold.active_connect_target(after_120s), None);
+        assert_eq!(
+            hold.filter_paging_candidates(vec![mac_b.into(), mac_a.into()], after_120s),
+            vec![mac_b.to_string()]
+        );
 
         // 2) P2-1: Pairing mode displaces Phone A -> premature exit_pairing_mode() (`clear_pairing`)
         //    keeps Phone A out of background paging & unsolicited reconnects while allowing Phone B!
@@ -3305,8 +3533,128 @@ mod tests {
         );
         assert!(!hold2.on_device_connected(mac_a, t1, false));
         assert!(!hold2.on_inbound_profile_connection(mac_a, t1, false));
-        // Newly paired Phone B connecting releases displaced Phone A hold cleanly!
+        // Newly paired Phone B emitting bare Device1.Connected is allowed WITHOUT wiping Phone A's
+        // displaced hold (only live Wi-Fi CarPlay `clear()` or explicit `ConnectSession(Phone A)`
+        // clears it!).
         assert!(hold2.on_device_connected(mac_b, t1, false));
+        assert!(!hold2.on_device_connected(mac_a, t1, false));
+        assert_eq!(
+            hold2.filter_paging_candidates(vec![mac_b.into(), mac_a.into()], t1),
+            vec![mac_b.to_string()]
+        );
+        hold2.clear();
+        assert!(hold2.on_device_connected(mac_a, t1, false));
+    }
+
+    #[test]
+    fn walkup8_pairing_hijack_regression_phone_a_never_paged_or_released() {
+        let mut hold = DisconnectHoldState::default();
+        let t0 = Instant::now();
+        let phone_a = "02:AA:BB:CC:DD:01";
+        let phone_b = "02:AA:BB:CC:DD:02";
+
+        // 1) User taps Pair New Phone while Phone A is active -> pairing mode displaces Phone A.
+        hold.arm_pairing(Some(phone_a), t0, Duration::from_secs(180));
+        // 2) Phone B completes SSP at +47 s -> ConnectSession(Phone B).
+        let t_conn = t0 + Duration::from_secs(47);
+        hold.arm_connect_target(phone_b, t_conn, BT_CONNECT_TARGET_WINDOW);
+        assert_eq!(hold.active_connect_target(t_conn), Some(phone_b));
+        assert_eq!(hold.suppressed_mac(), Some(phone_a));
+
+        // 3) Phone B runs iAP2 and receives WifiCredentialsSent at +13 s -> refreshes target pin
+        //    to t_creds + 120 s and preserves Phone A's displaced suppression.
+        let t_creds = t_conn + Duration::from_secs(13);
+        hold.clear_for_handoff(Some(phone_b), t_creds, BT_CONNECT_TARGET_WINDOW);
+        assert_eq!(
+            hold.active_connect_target(t_creds + Duration::from_secs(119)),
+            Some(phone_b)
+        );
+        assert_eq!(hold.suppressed_mac(), Some(phone_a));
+
+        // 4) User pauses on iOS "Use CarPlay?" past the old 30 s mark AND even past 120 s.
+        //    Phone B emits Device1.Connected: MUST allow Phone B WITHOUT clearing Phone A's
+        //    suppression, and BtPagerState MUST NEVER round-robin onto Phone A across all 6 attempts!
+        for dt_s in [45u64, 130u64] {
+            let t_probe = t_creds + Duration::from_secs(dt_s);
+            assert!(hold.on_device_connected(phone_b, t_probe, false));
+            assert!(!hold.on_device_connected(phone_a, t_probe, false));
+            assert!(!hold.on_inbound_profile_connection(phone_a, t_probe, false));
+
+            let candidates =
+                hold.filter_paging_candidates(vec![phone_b.into(), phone_a.into()], t_probe);
+            assert_eq!(candidates, vec![phone_b.to_string()]);
+
+            let mut pg = BtPagerState::new(t_probe);
+            let mut now = t_probe;
+            for _ in 0..PAGER_MAX_ATTEMPTS {
+                let picked = pg.pick_candidate(&candidates).expect("target candidate");
+                assert_eq!(
+                    picked, phone_b,
+                    "displaced Phone A MUST NEVER be paged while Phone B is targeted"
+                );
+                let g = pg.begin_attempt();
+                let d = pg
+                    .record_outcome(g, now, PageAttemptOutcome::OtherError)
+                    .unwrap();
+                now += d;
+            }
+        }
+
+        // 5) Only when Wi-Fi CarPlay goes live (`clear()`) or explicit `ConnectSession(Phone A)`
+        //    does Phone A become eligible again.
+        hold.clear();
+        let t_live = t_creds + Duration::from_secs(140);
+        assert!(hold.on_device_connected(phone_a, t_live, false));
+        assert!(hold.on_inbound_profile_connection(phone_a, t_live, false));
+    }
+
+    #[test]
+    fn post_creds_paging_pause_survives_same_mac_device_connected_and_short_generic_pause() {
+        let mut pause = PagingPauseState::default();
+        let t0 = Instant::now();
+        let phone_b = "02:AA:BB:CC:DD:02";
+        let phone_c = "02:AA:BB:CC:DD:03";
+
+        // 1) Unpaired first-time phone: 45 s post-creds pause protects iOS "Use CarPlay?" modal.
+        pause.pause_for_post_creds(Some(phone_b), t0, Duration::from_secs(45));
+        assert!(pause.is_paused(t0 + Duration::from_secs(44)));
+        assert!(!pause.is_paused(t0 + Duration::from_secs(46)));
+        assert_eq!(
+            pause.handoff_mac(t0 + Duration::from_secs(10)),
+            Some(phone_b)
+        );
+
+        // 2) Shorter generic pause (e.g. rtsp_accept 12 s) MUST NOT shorten the 45 s pause or
+        //    strip handoff_mac!
+        pause.pause_generic(t0 + Duration::from_secs(5), Duration::from_secs(12));
+        assert!(pause.is_paused(t0 + Duration::from_secs(40)));
+        assert_eq!(
+            pause.handoff_mac(t0 + Duration::from_secs(40)),
+            Some(phone_b)
+        );
+
+        // 3) Same-MAC Device1.Connected / ServicesResolved (and unparseable None path) MUST NOT
+        //    wipe the post-creds pause or wake the pager!
+        assert!(!pause.should_wake_on_device_connected(
+            Some("02:aa:bb:cc:dd:02"),
+            t0 + Duration::from_secs(10)
+        ));
+        assert!(!pause.should_wake_on_device_connected(None, t0 + Duration::from_secs(12)));
+        assert!(pause.is_paused(t0 + Duration::from_secs(44)));
+
+        // 4) Distinct allowed phone wakes cleanly and clears the pause.
+        assert!(pause.should_wake_on_device_connected(Some(phone_c), t0 + Duration::from_secs(15)));
+        assert!(!pause.is_paused(t0 + Duration::from_secs(15)));
+
+        // 5) Paired 20 s pause: preserved across same-MAC signal until expiry, cleared on `clear()`.
+        let t1 = t0 + Duration::from_secs(60);
+        pause.pause_for_post_creds(Some(phone_b), t1, Duration::from_secs(20));
+        assert!(!pause.should_wake_on_device_connected(Some(phone_b), t1 + Duration::from_secs(8)));
+        assert!(pause.is_paused(t1 + Duration::from_secs(19)));
+        assert!(pause.should_wake_on_device_connected(Some(phone_b), t1 + Duration::from_secs(20)));
+        pause.pause_for_post_creds(Some(phone_b), t1, Duration::from_secs(20));
+        pause.clear();
+        assert!(!pause.is_paused(t1 + Duration::from_secs(1)));
     }
 
     #[test]

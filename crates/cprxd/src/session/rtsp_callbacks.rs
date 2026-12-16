@@ -146,6 +146,10 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.cfg.ev_ac_vo
     }
 
+    fn ev_stop_wait(&self) -> bool {
+        self.state.cfg.ev_stop_wait
+    }
+
     fn oem_return_take_screen(&self) -> bool {
         self.state.cfg.oem_return_take_screen
     }
@@ -248,7 +252,11 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_session_live(&self, device_name: Option<String>, _event_tx: ReverseEventSender) {
         log::inc_sessions_connected();
-        cprx_life!("SESSION_CONNECTED", "device={device_name:?} wireless=true");
+        let (peer_ip, bt_mac) = self.state.active_session_peer_meta();
+        cprx_life!(
+            "SESSION_CONNECTED",
+            "device={device_name:?} wireless=true peer_ip={peer_ip:?} bt_mac={bt_mac:?}"
+        );
         self.state.try_persist_mfi_cert_cache();
         if let Ok(mut g) = self.state.live_device_name.lock() {
             *g = device_name.clone();
@@ -279,6 +287,8 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                 connected: true,
                 device_name,
                 wireless: true,
+                peer_ip,
+                bt_mac,
             });
         // Defer Wi-Fi iAP2 (`start_wifi_iap2`) until AFTER `SCREEN_FIRST_IDR` (with a 600 ms
         // fallback if Screen stream doesn't open) so MFi I2C + `accessoryd` XPC never contend
@@ -393,6 +403,8 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                 connected: false,
                 device_name: None,
                 wireless: true,
+                peer_ip: None,
+                bt_mac: None,
             });
     }
 

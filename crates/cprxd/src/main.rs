@@ -522,9 +522,10 @@ fn main() -> ExitCode {
                             state_bt.record_bt_peer_mac(&peer_mac);
                             state_bt.touch_carplay_incoming();
                             log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
-                            // Pause BT paging 8 s, boost mDNS, wait directly for RFCOMM close
-                            // (15 ms acked / 450 ms cap), then immediately disconnect BT ACL via
-                            // kernel `MGMT_OP_DISCONNECT` (~50–155 ms) BEFORE dropping bt_coex=0!
+                            // Pause BT paging (45 s unpaired / 20 s paired), boost mDNS, wait
+                            // directly for RFCOMM close (15 ms acked / 550 ms cap), then
+                            // immediately disconnect BT ACL via kernel `MGMT_OP_DISCONNECT`
+                            // (~16–155 ms) BEFORE dropping bt_coex=0!
                             state_bt.schedule_post_creds_handoff(Some(peer_mac.clone()));
                         }
                         _ => {}
@@ -612,13 +613,14 @@ fn main() -> ExitCode {
     } else {
         cprx_life!(
             "HID_LISTENING",
-            "unix={} geom={}x{} resample={} mt={} coalesce={}",
+            "unix={} geom={}x{} resample={} mt={} coalesce={} knob_pipelined={}",
             cfg.hid_sock.display(),
             cfg.display_width,
             cfg.display_height,
             cfg.touch_resample,
             cfg.hid_mt,
-            cfg.touch_coalesce
+            cfg.touch_coalesce,
+            !cfg.ev_stop_wait
         );
     }
 
