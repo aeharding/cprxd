@@ -1550,13 +1550,31 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
     assert!(!st.should_invite_mdns_peer(&peer_a_noid_v4));
     assert!(rtsp_cb.should_suppress_incoming_peer(ip_a_v6));
 
-    // 2) Even if Phone A connects unsolicited over IPv4 and runs HAP Pair-Verify, M4 rejects it
-    //    and adds ip_a_v4 to suppressed IPs!
+    // 2) Even if Phone A opens TCP to :7000 from its alternate IPv4 (which wasn't yet in
+    //    suppressed peer_ips), on_rtsp_accepted MUST defer BT_COEX: state=0 while ConnectSession(B)
+    //    is waiting on BT handoff, and Pair-Verify M4 rejects Phone A + records ip_a_v4!
+    assert!(!st.bt_coex.is_wifi_priority());
+    assert!(st.should_defer_preauth_rtsp_radio_switch());
+    rtsp_cb.on_rtsp_accepted("192.168.100.114:50533");
+    assert!(
+        !st.bt_coex.is_wifi_priority(),
+        "stray pre-auth RTSP accept from displaced Phone A's alternate IP must NOT flip bt_coex_state=0 mid-BT-page"
+    );
     assert!(!rtsp_cb.should_allow_verified_controller(cid_a, ip_a_v4));
     assert!(rtsp_cb.should_suppress_incoming_peer(ip_a_v4));
+    assert!(!st.bt_coex.is_wifi_priority());
+
+    // 2b) Defense-in-depth (P1-1): stray BT AclConnected / WifiCredentialsSent from displaced
+    //     Phone A while ConnectSession(Phone B) is pinned MUST NOT release Phone A or hijack target!
+    st.record_bt_peer_mac(mac_a);
+    st.schedule_post_creds_handoff(Some(mac_a.into()));
+    assert!(!st.is_pair_setup_allowed());
+    assert_eq!(st.active_connect_target_bt_mac().as_deref(), Some(mac_b));
+    assert!(!st.should_invite_mdns_peer(&peer_a_id));
+    assert!(!rtsp_cb.should_allow_verified_controller(cid_a, ip_a_v6));
 
     // 3) Phone B is welcomed via mDNS (with bt_id immediately, or without bt_id after WifiCredentialsSent)
-    //    and passes Pair-Verify M4 cleanly!
+    //    and passes Pair-Verify M4 cleanly (engaging Wi-Fi coex on verified identity)!
     let peer_b_id = CarPlayCtrlPeer {
         instance: "iPhone._carplay-ctrl._tcp.local".into(),
         bt_id: Some(mac_b.into()),
@@ -1564,6 +1582,7 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
         addrs: vec![ip_b_v6],
     };
     assert!(st.should_invite_mdns_peer(&peer_b_id));
+    st.record_bt_peer_mac(mac_b);
     st.schedule_post_creds_handoff(Some(mac_b.into()));
     let peer_b_noid = CarPlayCtrlPeer {
         instance: "iPhone._carplay-ctrl._tcp.local".into(),
@@ -1575,6 +1594,8 @@ fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_h
     assert!(!st.should_invite_mdns_peer(&peer_a_noid_v6));
     assert!(!st.should_invite_mdns_peer(&peer_a_noid_v4));
     assert!(rtsp_cb.should_allow_verified_controller(cid_b, ip_b_v6));
+    rtsp_cb.on_pair_verify_ok(cid_b);
+    assert!(st.bt_coex.is_wifi_priority());
 
     // 4) Explicitly switching back via ConnectSession(Phone A) releases Phone A cleanly!
     st.handle_continuity_command(ContinuityCommand::ConnectSession {

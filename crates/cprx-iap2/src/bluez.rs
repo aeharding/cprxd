@@ -11,6 +11,10 @@ use std::time::{Duration, Instant};
 /// contention; `2,000 ms` gives safe headroom against premature D-Bus reply timeouts while still
 /// returning immediately once `Connected=false`.
 pub const POST_WIFI_DISCONNECT_WAIT: Duration = Duration::from_millis(2_000);
+/// Bounded target-pinning window for an explicit `ConnectSession { bt_mac: Some(mac) }` so
+/// outbound BT paging and inbound `Device1` / `Profile1.NewConnection` signals never fall back
+/// to a displaced phone during a multi-phone hot-swap.
+pub const BT_CONNECT_TARGET_WINDOW: Duration = Duration::from_secs(30);
 pub const BT_DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Settle window after `Device1.Connected=true` before firing an outbound `ConnectProfile` page,
 /// letting SSP/SDP and iPhone's inbound RFCOMM ch 19 connection win without RFCOMM glare.
@@ -435,6 +439,14 @@ pub struct DisconnectHoldState {
     pairing_hold_until: Option<std::time::Instant>,
     user_disconnected: bool,
     suppressed_mac: Option<String>,
+    /// Displaced phone carried across `clear_pairing()` (`SetPairingMode { active: false }`) so
+    /// an early pairing-mode exit right after bare SSP `Bonded=true` cannot immediately page or
+    /// re-accept the displaced phone before the newly paired phone completes SDP/iAP2.
+    displaced_after_pairing_exit: Option<String>,
+    /// Bounded (`30 s`) explicit connect target set by `ConnectSession { bt_mac: Some(mac) }`.
+    /// While active, outbound paging is strictly pinned to this MAC and non-target inbound
+    /// `Device1` / `Profile1.NewConnection` signals are rejected outside a pairing window.
+    connect_target: Option<(String, std::time::Instant)>,
 }
 
 impl DisconnectHoldState {
@@ -446,6 +458,8 @@ impl DisconnectHoldState {
         now: std::time::Instant,
         dur: std::time::Duration,
     ) {
+        self.connect_target = None;
+        self.displaced_after_pairing_exit = None;
         let was_active = self.is_paging_suppressed(now);
         let next_mac = mac
             .map(|m| m.to_ascii_uppercase())
@@ -478,6 +492,8 @@ impl DisconnectHoldState {
         preserve_pairing_bound: bool,
         preserve_existing_mac: bool,
     ) {
+        self.connect_target = None;
+        self.displaced_after_pairing_exit = None;
         let valid_mac = mac
             .map(|m| m.to_ascii_uppercase())
             .filter(|m| parse_mac(m).is_some());
@@ -494,22 +510,74 @@ impl DisconnectHoldState {
         }
     }
 
+    /// Arms a bounded explicit connect target (`ConnectSession { bt_mac: Some(mac) }`):
+    /// clears global paging holds (`pairing_hold_until`, `user_disconnected`), releases `mac`
+    /// from suppression if it was previously displaced/disconnected, preserves any *other*
+    /// phone's suppression, and pins outbound paging + inbound acceptance strictly to `mac`.
+    pub fn arm_connect_target(
+        &mut self,
+        mac: &str,
+        now: std::time::Instant,
+        dur: std::time::Duration,
+    ) {
+        self.pairing_hold_until = None;
+        self.user_disconnected = false;
+        let up = mac.to_ascii_uppercase();
+        if parse_mac(&up).is_none() {
+            self.connect_target = None;
+            return;
+        }
+        if self.suppressed_mac.as_deref() == Some(up.as_str()) {
+            self.suppressed_mac = None;
+        } else if let Some(other_sup) = self.suppressed_mac.take() {
+            // Preserve the other displaced phone's suppression even after the 30 s target pin expires.
+            self.displaced_after_pairing_exit = Some(other_sup);
+        }
+        if self.displaced_after_pairing_exit.as_deref() == Some(up.as_str()) {
+            self.displaced_after_pairing_exit = None;
+        }
+        self.connect_target = Some((up, now + dur));
+    }
+
+    pub fn active_connect_target(&self, now: std::time::Instant) -> Option<&str> {
+        self.connect_target
+            .as_ref()
+            .filter(|(_, until)| now < *until)
+            .map(|(m, _)| m.as_str())
+    }
+
     /// Clears only the bounded pairing-mode hold (`SetPairingMode { active: false }`), keeping
-    /// any pre-existing indefinite `user_disconnected` hold intact so canceling *Pair New Phone*
-    /// never pulls an explicitly disconnected phone back into CarPlay.
+    /// any pre-existing indefinite `user_disconnected` hold intact and carrying forward any
+    /// pairing-displaced `suppressed_mac` into `displaced_after_pairing_exit` so premature
+    /// pairing exit after bare SSP `Bonded=true` cannot immediately page the displaced phone.
     pub fn clear_pairing(&mut self) {
         self.pairing_hold_until = None;
-        if !self.user_disconnected {
-            self.suppressed_mac = None;
+        if !self.user_disconnected
+            && let Some(mac) = self.suppressed_mac.take()
+        {
+            self.displaced_after_pairing_exit = Some(mac);
         }
     }
 
-    /// Clears all pairing and user-disconnect suppression (used on explicit `ConnectSession`,
-    /// live Wi-Fi CarPlay start, or when a distinct/newly paired peer connects).
+    /// Clears pairing and global disconnect holds once a peer finishes BT iAP2 `WifiCredentialsSent`,
+    /// while preserving any active `connect_target` pin until Wi-Fi CarPlay goes live.
+    pub fn clear_for_handoff(&mut self) {
+        self.pairing_hold_until = None;
+        self.user_disconnected = false;
+        if self.connect_target.is_none() {
+            self.suppressed_mac = None;
+            self.displaced_after_pairing_exit = None;
+        }
+    }
+
+    /// Clears all pairing, target-pinning, and user-disconnect suppression (used on generic
+    /// `ConnectSession { bt_mac: None }`, live Wi-Fi CarPlay start, or distinct peer connect).
     pub fn clear(&mut self) {
         self.pairing_hold_until = None;
         self.user_disconnected = false;
         self.suppressed_mac = None;
+        self.displaced_after_pairing_exit = None;
+        self.connect_target = None;
     }
 
     pub fn is_pairing_hold_active(&self, now: std::time::Instant) -> bool {
@@ -521,15 +589,35 @@ impl DisconnectHoldState {
     }
 
     pub fn suppressed_mac(&self) -> Option<&str> {
-        self.suppressed_mac.as_deref()
+        self.suppressed_mac
+            .as_deref()
+            .or(self.displaced_after_pairing_exit.as_deref())
     }
 
     pub fn active_suppressed_mac(&self, now: std::time::Instant) -> Option<&str> {
         if self.is_paging_suppressed(now) {
             self.suppressed_mac.as_deref()
         } else {
-            None
+            self.displaced_after_pairing_exit.as_deref()
         }
+    }
+
+    /// Filters outbound paging candidates according to active target-pinning and suppression:
+    /// - When a bounded `connect_target` is active, returns strictly `[target_mac]` (never
+    ///   round-robins onto another bonded phone!).
+    /// - Otherwise removes any active `suppressed_mac` / `displaced_after_pairing_exit`.
+    pub fn filter_paging_candidates(
+        &self,
+        mut candidates: Vec<String>,
+        now: std::time::Instant,
+    ) -> Vec<String> {
+        if let Some(target) = self.active_connect_target(now) {
+            return vec![target.to_string()];
+        }
+        if let Some(sup) = self.active_suppressed_mac(now) {
+            candidates.retain(|m| m != sup);
+        }
+        candidates
     }
 
     pub fn is_paging_suppressed(&self, now: std::time::Instant) -> bool {
@@ -544,8 +632,11 @@ impl DisconnectHoldState {
 
     /// Evaluates an incoming `Device1.Connected=true` / `ServicesResolved=true` signal for
     /// outbound paging triggers:
-    /// - Returns `false` if suppression is active and `peer_mac` matches `suppressed_mac` (so an
-    ///   unsolicited bounce from a disconnected phone never triggers active outbound paging), OR
+    /// - While a bounded `connect_target` is active outside a pairing window, rejects any
+    ///   non-target peer MAC so a displaced phone cannot hijack a targeted 2-phone switch.
+    /// - Rejects a `displaced_after_pairing_exit` peer outside a pairing window until a
+    ///   different peer connects or `ConnectSession` clears it.
+    /// - Returns `false` if suppression is active and `peer_mac` matches `suppressed_mac`, OR
     ///   if `user_disconnected` is active with no specific MAC outside a pairing window.
     /// - Returns `true` and clears suppression if no hold is active, if `peer_mac` is a
     ///   *different* peer (e.g. newly paired Phone B), or if `suppressed_mac` is `None` during an
@@ -559,11 +650,25 @@ impl DisconnectHoldState {
         if !self.is_pairing_hold_active(now) {
             self.pairing_hold_until = None;
         }
-        if !self.is_paging_suppressed(now) {
-            self.clear();
-            return true;
+        if self.active_connect_target(now).is_none() {
+            self.connect_target = None;
         }
         let up = peer_mac.to_ascii_uppercase();
+        if !in_pairing_window && let Some(target) = self.active_connect_target(now) {
+            return up == target;
+        }
+        if !self.is_paging_suppressed(now) {
+            if !in_pairing_window && let Some(ref displaced) = self.displaced_after_pairing_exit {
+                if displaced == &up {
+                    return false;
+                }
+                self.displaced_after_pairing_exit = None;
+            }
+            self.pairing_hold_until = None;
+            self.user_disconnected = false;
+            self.suppressed_mac = None;
+            return true;
+        }
         match self.suppressed_mac.as_deref() {
             Some(sup) if sup == up => false,
             Some(_) => {
@@ -586,10 +691,10 @@ impl DisconnectHoldState {
     /// Evaluates an **inbound** `Profile1.NewConnection` (iPhone explicitly opened RFCOMM ch 19):
     /// - During an active pairing window (`in_pairing_window || is_pairing_hold_active`), **ALWAYS**
     ///   accepts and clears the hold — even if `peer_mac == suppressed_mac` (fixes same-phone
-    ///   re-pairing `"Connection Unsuccessful"`!). `suppressed_mac` only suppresses outbound paging
-    ///   and unsolicited background reconnects, never a user-initiated tap during pairing.
-    /// - Outside a pairing window: rejects ONLY when `user_disconnected` is active for that exact
-    ///   `Some(suppressed_mac)`. Never rejects on a blank `suppressed_mac == None`!
+    ///   re-pairing `"Connection Unsuccessful"`!).
+    /// - Outside a pairing window: rejects any non-target peer while a bounded `connect_target`
+    ///   is active, rejects a `displaced_after_pairing_exit` peer, and rejects `suppressed_mac`
+    ///   while `user_disconnected` is active. Never rejects on a blank `suppressed_mac == None`!
     pub fn on_inbound_profile_connection(
         &mut self,
         peer_mac: &str,
@@ -599,15 +704,29 @@ impl DisconnectHoldState {
         if !self.is_pairing_hold_active(now) {
             self.pairing_hold_until = None;
         }
+        if self.active_connect_target(now).is_none() {
+            self.connect_target = None;
+        }
         if in_pairing_window || self.is_pairing_hold_active(now) {
             self.clear();
             return true;
         }
+        let up = peer_mac.to_ascii_uppercase();
+        if let Some(target) = self.active_connect_target(now) {
+            return up == target;
+        }
         if !self.is_paging_suppressed(now) {
-            self.clear();
+            if let Some(ref displaced) = self.displaced_after_pairing_exit {
+                if displaced == &up {
+                    return false;
+                }
+                self.displaced_after_pairing_exit = None;
+            }
+            self.pairing_hold_until = None;
+            self.user_disconnected = false;
+            self.suppressed_mac = None;
             return true;
         }
-        let up = peer_mac.to_ascii_uppercase();
         match self.suppressed_mac.as_deref() {
             Some(sup) if sup == up => false,
             _ => {
@@ -768,18 +887,20 @@ pub mod dbus_impl {
 
         /// Enters bounded Bluetooth pairing mode (`SetPairingMode { active: true }`):
         /// suppresses unprompted background paging for `timeout`, disconnects any active BT ACL
-        /// (preserving `bt-last.txt`), and holds off the previous peer while immediately allowing
-        /// any newly paired peer (or user-initiated inbound same-phone tap) to connect.
-        pub fn enter_pairing_mode(&self, timeout: Duration) {
+        /// (preserving `bt-last.txt`), and holds off the previous peer (`displaced_mac` if known,
+        /// else `last_connected_mac` / `bt-last.txt`) while immediately allowing any newly paired
+        /// peer (or user-initiated inbound same-phone tap) to connect.
+        pub fn enter_pairing_mode(&self, timeout: Duration, displaced_mac: Option<String>) {
             let now = Instant::now();
             if let Ok(mut p) = self.explicit_pairing_until.lock() {
                 *p = Some(now + timeout);
             }
-            let resolved_mac = self
-                .last_connected_mac
-                .lock()
-                .ok()
-                .and_then(|g| g.clone())
+            let valid_displaced = displaced_mac
+                .map(|m| m.to_ascii_uppercase())
+                .filter(|m| parse_mac(m).is_some());
+            let resolved_mac = valid_displaced
+                .clone()
+                .or_else(|| self.last_connected_mac.lock().ok().and_then(|g| g.clone()))
                 .or_else(|| read_bt_last(&self.bt_cache_path));
             if let Ok(mut h) = self.disconnect_hold.lock() {
                 h.arm_pairing(resolved_mac.as_deref(), now, timeout);
@@ -787,11 +908,12 @@ pub mod dbus_impl {
             if let Ok(mut pg) = self.pager.lock() {
                 pg.defer_at_least(now, Duration::from_millis(500));
             }
-            self.request_disconnect(None, false);
+            self.request_disconnect(valid_displaced, false);
         }
 
         /// Exits Bluetooth pairing mode (`SetPairingMode { active: false }`), clearing the
-        /// bounded pairing hold while preserving any pre-existing indefinite user-disconnect hold.
+        /// bounded pairing hold while preserving any pre-existing indefinite user-disconnect hold
+        /// and keeping any pairing-displaced peer out of background paging until explicitly reconnected.
         pub fn exit_pairing_mode(&self) {
             if let Ok(mut p) = self.explicit_pairing_until.lock() {
                 *p = None;
@@ -815,38 +937,46 @@ pub mod dbus_impl {
             }
         }
 
-        /// Clears all suppression (`ConnectSession`) and immediately triggers active paging
-        /// (prioritizing `mac` if provided and valid).
+        /// Clears suppression (`ConnectSession`) and immediately triggers active paging.
+        /// When `mac` is `Some(valid_mac)`, pins outbound paging + inbound BT acceptance strictly
+        /// to `valid_mac` for `BT_CONNECT_TARGET_WINDOW` (30 s) while preserving any OTHER phone's
+        /// suppression so a displaced phone can never hijack a targeted 2-phone switch over BT!
         pub fn resume_connect(&self, mac: Option<String>) {
+            let now = Instant::now();
             if let Ok(mut p) = self.explicit_pairing_until.lock() {
                 *p = None;
             }
+            let valid_target = mac
+                .map(|s| s.to_ascii_uppercase())
+                .filter(|s| parse_mac(s).is_some());
             if let Ok(mut h) = self.disconnect_hold.lock() {
-                h.clear();
+                if let Some(ref target) = valid_target {
+                    h.arm_connect_target(target, now, super::BT_CONNECT_TARGET_WINDOW);
+                } else {
+                    h.clear();
+                }
             }
             if let Ok(mut p) = self.pause_paging_until.lock() {
                 *p = None;
             }
-            if let Some(m) = mac
-                .map(|s| s.to_ascii_uppercase())
-                .filter(|s| parse_mac(s).is_some())
+            if let Some(m) = valid_target
                 && let Ok(mut g) = self.last_connected_mac.lock()
             {
                 *g = Some(m);
             }
             if let Ok(mut pg) = self.pager.lock() {
-                pg.reset_and_arm_triggered(Instant::now(), Duration::ZERO);
+                pg.reset_and_arm_triggered(now, Duration::ZERO);
             }
         }
 
         /// Clears explicit pairing and user-disconnect suppression once a newly bootstrapped peer
-        /// finishes BT iAP2 `WifiCredentialsSent` (keeping any short paging pause intact).
+        /// finishes BT iAP2 `WifiCredentialsSent` (keeping any active target pin & paging pause intact).
         pub fn clear_explicit_pairing_mode(&self) {
             if let Ok(mut p) = self.explicit_pairing_until.lock() {
                 *p = None;
             }
             if let Ok(mut h) = self.disconnect_hold.lock() {
-                h.clear();
+                h.clear_for_handoff();
             }
         }
 
@@ -855,6 +985,14 @@ pub mod dbus_impl {
         pub fn pause_paging_for(&self, dur: Duration) {
             if let Ok(mut g) = self.pause_paging_until.lock() {
                 *g = Some(Instant::now() + dur);
+            }
+        }
+
+        /// Immediately clears any temporary outbound BT paging pause (e.g. after rejecting an
+        /// unauthorized or suppressed RTSP peer so targeted BT paging resumes without a 12 s stall).
+        pub fn clear_paging_pause(&self) {
+            if let Ok(mut g) = self.pause_paging_until.lock() {
+                *g = None;
             }
         }
 
@@ -1520,9 +1658,13 @@ pub mod dbus_impl {
                                     .lock()
                                     .map(|mut h| h.on_device_connected(mac, now, in_pairing))
                                     .unwrap_or(true),
-                                None => !hold_sig
+                                None => hold_sig
                                     .lock()
-                                    .map(|h| h.is_paging_suppressed(now))
+                                    .map(|h| {
+                                        !h.is_paging_suppressed(now)
+                                            && (in_pairing
+                                                || h.active_connect_target(now).is_none())
+                                    })
                                     .unwrap_or(false),
                             };
                             if allowed {
@@ -1655,8 +1797,9 @@ pub mod dbus_impl {
                                     || hold_nc
                                         .lock()
                                         .map(|h| {
-                                            !h.is_user_disconnected()
-                                                || h.suppressed_mac().is_none()
+                                            h.active_connect_target(now).is_none()
+                                                && (!h.is_user_disconnected()
+                                                    || h.suppressed_mac().is_none())
                                         })
                                         .unwrap_or(true)
                             };
@@ -1993,20 +2136,17 @@ pub mod dbus_impl {
                 let last_conn_opt = last_connected_mac.lock().ok().and_then(|g| g.clone());
                 let bt_last_opt = read_bt_last(&cfg.bt_cache_path);
                 let bonded = list_bonded_peers(Path::new("/var/lib/bluetooth"), &adapter_mac);
-                let suppressed_opt = disconnect_hold
-                    .lock()
-                    .ok()
-                    .and_then(|h| h.active_suppressed_mac(now).map(str::to_string));
-                let mut candidates = super::collect_paging_candidates(
+                let raw_candidates = super::collect_paging_candidates(
                     &adapter_mac,
                     last_conn_opt.as_deref(),
                     bt_last_opt.as_deref(),
                     cfg.explicit_bt_mac.as_deref(),
                     &bonded,
                 );
-                if let Some(ref sup) = suppressed_opt {
-                    candidates.retain(|m| m != sup);
-                }
+                let candidates = disconnect_hold
+                    .lock()
+                    .map(|h| h.filter_paging_candidates(raw_candidates, now))
+                    .unwrap_or_default();
 
                 let target_and_gen = pager.lock().ok().and_then(|mut pg| {
                     let picked = pg.pick_candidate(&candidates).map(str::to_string);
@@ -2492,5 +2632,47 @@ mod tests {
         assert!(!is_already_disconnected_dbus_err(
             "Did not receive a reply. Possible causes include: the reply timeout expired"
         ));
+    }
+
+    #[test]
+    fn connect_target_pins_bt_paging_and_rejects_displaced_peer_inbound_and_post_pairing_exit() {
+        let mut hold = DisconnectHoldState::default();
+        let t0 = std::time::Instant::now();
+        let mac_a = "02:AA:BB:CC:DD:01";
+        let mac_b = "02:AA:BB:CC:DD:02";
+
+        // 1) Disconnect Phone A -> ConnectSession(Phone B):
+        //    Paging MUST be pinned strictly to [mac_b] (never round-robin to mac_a!) and stray
+        //    Device1.Connected / Profile1.NewConnection from Phone A MUST be rejected!
+        hold.arm_user_disconnect(Some(mac_a), t0, true, true);
+        hold.arm_connect_target(mac_b, t0 + Duration::from_secs(1), BT_CONNECT_TARGET_WINDOW);
+        let t1 = t0 + Duration::from_secs(2);
+        assert_eq!(hold.active_connect_target(t1), Some(mac_b));
+        let filtered = hold.filter_paging_candidates(vec![mac_b.into(), mac_a.into()], t1);
+        assert_eq!(filtered, vec![mac_b.to_string()]);
+        assert!(!hold.on_device_connected(mac_a, t1, false));
+        assert!(!hold.on_inbound_profile_connection(mac_a, t1, false));
+        // Target Phone B itself IS accepted on both Device1 and Profile1.NewConnection!
+        assert!(hold.on_device_connected(mac_b, t1, false));
+        assert!(hold.on_inbound_profile_connection(mac_b, t1, false));
+
+        // After 30 s target window expires, target pin clears cleanly
+        let after_30s = t0 + Duration::from_secs(32);
+        assert_eq!(hold.active_connect_target(after_30s), None);
+
+        // 2) P2-1: Pairing mode displaces Phone A -> premature exit_pairing_mode() (`clear_pairing`)
+        //    keeps Phone A out of background paging & unsolicited reconnects while allowing Phone B!
+        let mut hold2 = DisconnectHoldState::default();
+        hold2.arm_pairing(Some(mac_a), t0, Duration::from_secs(180));
+        hold2.clear_pairing();
+        assert!(!hold2.is_paging_suppressed(t1));
+        assert_eq!(
+            hold2.filter_paging_candidates(vec![mac_a.into(), mac_b.into()], t1),
+            vec![mac_b.to_string()]
+        );
+        assert!(!hold2.on_device_connected(mac_a, t1, false));
+        assert!(!hold2.on_inbound_profile_connection(mac_a, t1, false));
+        // Newly paired Phone B connecting releases displaced Phone A hold cleanly!
+        assert!(hold2.on_device_connected(mac_b, t1, false));
     }
 }

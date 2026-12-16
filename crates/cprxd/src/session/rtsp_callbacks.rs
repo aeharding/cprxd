@@ -178,6 +178,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         );
         if !self.state.session_ctl.is_active() {
             self.state.restore_bt_coex("pair_setup_denied");
+            self.state.clear_bt_paging_pause();
         }
     }
 
@@ -197,7 +198,9 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_rtsp_accepted(&self, peer: &str) {
         log::emit_boot_stage("rtsp_accept", Some(peer));
-        if self.state.has_eligible_paired_controllers() || self.state.is_pair_setup_allowed() {
+        if (self.state.has_eligible_paired_controllers() || self.state.is_pair_setup_allowed())
+            && !self.state.should_defer_preauth_rtsp_radio_switch()
+        {
             self.state.pause_bt_paging(Duration::from_secs(12));
             self.state.pause_ctrl_inviter(Duration::from_secs(4));
             self.state.enter_wifi_coex_off("rtsp_accept");
@@ -216,6 +219,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         log::emit_boot_stage("pair_verify_ok", Some(controller_id));
         self.state.associate_verified_controller(controller_id);
         self.state.pause_bt_paging(Duration::from_secs(10));
+        self.state.enter_wifi_coex_off("pair_verify_ok");
     }
 
     fn on_pair_verify_failed(&self, reason: &str) {

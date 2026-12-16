@@ -404,25 +404,47 @@ impl SharedRuntimeState {
     /// Records the most recently active Bluetooth peer MAC so the subsequent HAP Pair-Verify
     /// can persist a 1:1 `bt_mac -> controller_id` mapping in `bt-controller-map.txt`, AND arms
     /// the bounded BT handoff authorization window allowing `POST /pair-setup` for this phone.
+    ///
+    /// Defense-in-depth (`P1-1`): if an explicit `connect_target` is active for a *different*
+    /// phone outside a pairing window, refuses to release the non-target phone or arm `pair-setup`.
     #[allow(dead_code)]
     pub fn record_bt_peer_mac(&self, peer_mac: &str) {
         let Some(bytes) = parse_mac(peer_mac) else {
             return;
         };
         let norm = format_mac(&bytes);
-        if let Ok(mut g) = self.last_bt_peer_mac.lock() {
-            *g = Some((norm.clone(), Instant::now()));
-        }
+        let in_pairing = self.bt_coex.is_bt_pairing();
         let mapped_cid = self.lookup_controller_for_mac(&norm);
-        if let Ok(mut policy) = self.peer_access.lock() {
+        let rejected_target = {
+            let Ok(mut policy) = self.peer_access.lock() else {
+                return;
+            };
             policy.prune_expired();
-            policy.release_peer(Some(&norm), mapped_cid.as_deref());
-            policy.bt_handoff_auth_until = Some(Instant::now() + BT_HANDOFF_AUTH_WINDOW);
-            if let Some(ref mut target) = policy.connect_target
-                && target.bt_mac == norm
+            if !in_pairing
+                && let Some(target) = policy.active_connect_target()
+                && target.bt_mac != norm
             {
-                target.deadline = Instant::now() + CONNECT_TARGET_WINDOW;
+                Some(target.bt_mac.clone())
+            } else {
+                policy.release_peer(Some(&norm), mapped_cid.as_deref());
+                policy.bt_handoff_auth_until = Some(Instant::now() + BT_HANDOFF_AUTH_WINDOW);
+                if let Some(ref mut target) = policy.connect_target
+                    && target.bt_mac == norm
+                {
+                    target.deadline = Instant::now() + CONNECT_TARGET_WINDOW;
+                }
+                None
             }
+        };
+        if let Some(target_mac) = rejected_target {
+            cprx_life!(
+                "BT_PEER_MISMATCH_IGNORED",
+                "peer_mac={norm} target_mac={target_mac} source=acl_connected"
+            );
+            return;
+        }
+        if let Ok(mut g) = self.last_bt_peer_mac.lock() {
+            *g = Some((norm, Instant::now()));
         }
     }
 
@@ -635,9 +657,24 @@ impl SharedRuntimeState {
         !peer.addrs.iter().any(|&ip| policy.is_ip_suppressed(ip))
     }
 
+    /// Returns `true` when pre-auth RTSP radio switches (`bt_coex_state=0`, `pause_bt_paging`)
+    /// MUST be deferred until `on_pair_verify_ok`: true while an explicit targeted connect is
+    /// waiting on BT handoff (`!wifi_creds_sent`) with another phone suppressed, so a stray TCP
+    /// probe from the displaced phone's alternate IP cannot kill BT coex or freeze BT paging.
+    pub fn should_defer_preauth_rtsp_radio_switch(&self) -> bool {
+        self.peer_access
+            .lock()
+            .map(|p| {
+                p.active_connect_target()
+                    .is_some_and(|t| !t.wifi_creds_sent)
+                    && !p.suppressed_peers.is_empty()
+            })
+            .unwrap_or(false)
+    }
+
     /// Validates a HAP Pair-Verify authenticated `controller_id` from `peer_ip` before M4 is sent.
     /// Rejects explicitly disconnected/forgotten controllers or non-target phones during a targeted
-    /// `ConnectSession`, recording `peer_ip` as suppressed and restoring BT coex if idle.
+    /// `ConnectSession`, recording `peer_ip` as suppressed and restoring BT coex + paging if idle.
     pub fn should_allow_verified_controller(&self, controller_id: &str, peer_ip: IpAddr) -> bool {
         let norm_ip = normalize_ip(peer_ip);
         let mapped_mac = self.lookup_mac_for_controller(controller_id);
@@ -673,6 +710,7 @@ impl SharedRuntimeState {
             );
             if !self.session_ctl.is_active() {
                 self.restore_bt_coex("peer_suppressed");
+                self.clear_bt_paging_pause();
             }
             return false;
         }
@@ -890,6 +928,15 @@ impl SharedRuntimeState {
         let _ = dur;
     }
 
+    pub fn clear_bt_paging_pause(&self) {
+        #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+        if let Ok(g) = self.bt_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.clear_paging_pause();
+        }
+    }
+
     #[allow(dead_code)]
     pub fn disconnect_bt_acl_keep_cache(&self, peer_mac: Option<String>) {
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
@@ -1081,10 +1128,17 @@ impl SharedRuntimeState {
             // Record any currently active CarPlay peer as displaced BEFORE tearing down the
             // session so a premature `SetPairingMode(false)` (e.g. right after bare SSP Bonded=true)
             // cannot re-invite the old phone over mDNS and slam `BT_COEX: state=0` mid-SDP!
-            if let Some((active_cid, active_ip)) = self.active_session_peer() {
+            let displaced_mac = if let Some((active_cid, active_ip)) = self.active_session_peer() {
                 let mapped_mac = self.lookup_mac_for_controller(&active_cid);
-                self.record_peer_disconnected(mapped_mac, Some(active_cid), Some(active_ip));
-            }
+                self.record_peer_disconnected(
+                    mapped_mac.clone(),
+                    Some(active_cid),
+                    Some(active_ip),
+                );
+                mapped_mac
+            } else {
+                None
+            };
             self.clear_ctrl_inviter_peers();
             self.send_mdns_goodbye();
             if self.session_ctl.is_active() {
@@ -1095,8 +1149,10 @@ impl SharedRuntimeState {
             if let Ok(g) = self.bt_ctl.lock()
                 && let Some(ref ctl) = *g
             {
-                ctl.enter_pairing_mode(timeout);
+                ctl.enter_pairing_mode(timeout, displaced_mac);
             }
+            #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+            let _ = displaced_mac;
         } else {
             cprx_life!("SET_PAIRING_MODE", "active=false");
             if let Some(wifi_priority) =
@@ -1236,25 +1292,47 @@ impl SharedRuntimeState {
     ///    (including if `wifi_priority` was already `true` or if thread spawn fails).
     #[allow(dead_code)]
     pub fn schedule_post_creds_handoff(self: &Arc<Self>, peer_mac: Option<String>) {
-        // Fresh BT iAP2 WifiCredentialsSent clears any prior DisconnectSession / pairing suppression!
+        // Fresh BT iAP2 WifiCredentialsSent clears any prior DisconnectSession / pairing suppression,
+        // EXCEPT if an explicit connect_target is pinned to a *different* phone outside pairing mode
+        // (defense-in-depth against a displaced phone hijacking a targeted 2-phone switch!).
         let norm_mac = peer_mac
             .as_deref()
             .and_then(parse_mac)
             .map(|b| format_mac(&b));
+        let in_pairing = self.bt_coex.is_bt_pairing();
         let mapped_cid = norm_mac
             .as_deref()
             .and_then(|m| self.lookup_controller_for_mac(m));
-        if let Ok(mut policy) = self.peer_access.lock() {
+        let rejected_target = {
+            let Ok(mut policy) = self.peer_access.lock() else {
+                return;
+            };
             policy.prune_expired();
-            if let Some(ref m) = norm_mac {
-                policy.release_peer(Some(m), mapped_cid.as_deref());
-                policy.connect_target = Some(ConnectTarget {
-                    bt_mac: m.clone(),
-                    deadline: Instant::now() + CONNECT_TARGET_WINDOW,
-                    wifi_creds_sent: true,
-                });
+            if !in_pairing
+                && let Some(ref m) = norm_mac
+                && let Some(target) = policy.active_connect_target()
+                && target.bt_mac != *m
+            {
+                Some((m.clone(), target.bt_mac.clone()))
+            } else {
+                if let Some(ref m) = norm_mac {
+                    policy.release_peer(Some(m), mapped_cid.as_deref());
+                    policy.connect_target = Some(ConnectTarget {
+                        bt_mac: m.clone(),
+                        deadline: Instant::now() + CONNECT_TARGET_WINDOW,
+                        wifi_creds_sent: true,
+                    });
+                }
+                policy.bt_handoff_auth_until = Some(Instant::now() + BT_HANDOFF_AUTH_WINDOW);
+                None
             }
-            policy.bt_handoff_auth_until = Some(Instant::now() + BT_HANDOFF_AUTH_WINDOW);
+        };
+        if let Some((m, target_mac)) = rejected_target {
+            cprx_life!(
+                "BT_PEER_MISMATCH_IGNORED",
+                "peer_mac={m} target_mac={target_mac} source=wifi_creds_sent"
+            );
+            return;
         }
         self.clear_mdns_autoconnect_suppression();
         self.disconnect_cmd_active.store(false, Ordering::SeqCst);
