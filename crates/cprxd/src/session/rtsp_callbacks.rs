@@ -18,6 +18,7 @@ use cprx_rtsp::info::AccessoryInfoConfig;
 use cprx_rtsp::rtsp_wire::SessionLivenessSnapshot;
 use cprx_rtsp::server::{AudioStreamSetup, RtspCallbacks, ScreenStreamSetup, WireModesState};
 use std::io;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::thread;
@@ -157,15 +158,50 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.is_mdns_autoconnect_suppressed()
     }
 
+    fn should_suppress_incoming_peer(&self, peer_ip: IpAddr) -> bool {
+        self.state.is_peer_ip_suppressed(peer_ip)
+    }
+
+    fn allow_pair_setup(&self) -> bool {
+        self.state.is_pair_setup_allowed()
+    }
+
+    fn on_pair_setup_denied(&self, peer: &str) {
+        cprx_life!(
+            "PAIR_SETUP_DENIED",
+            "peer={peer} reason=no_bt_handoff paired_controllers={}",
+            self.state
+                .store
+                .lock()
+                .map(|s| s.paired_count())
+                .unwrap_or(0)
+        );
+        if !self.state.session_ctl.is_active() {
+            self.state.restore_bt_coex("pair_setup_denied");
+        }
+    }
+
+    fn should_allow_verified_controller(&self, controller_id: &str, peer_ip: IpAddr) -> bool {
+        self.state
+            .should_allow_verified_controller(controller_id, peer_ip)
+    }
+
+    fn on_verified_session_peer(&self, controller_id: &str, peer_ip: IpAddr) {
+        self.state
+            .record_active_session_peer(controller_id, peer_ip);
+    }
+
     fn on_rtsp_suppressed(&self, peer: &str) {
         self.state.log_reconnect_suppressed("rtsp", peer);
     }
 
     fn on_rtsp_accepted(&self, peer: &str) {
         log::emit_boot_stage("rtsp_accept", Some(peer));
-        self.state.pause_bt_paging(Duration::from_secs(12));
-        self.state.pause_ctrl_inviter(Duration::from_secs(4));
-        self.state.enter_wifi_coex_off("rtsp_accept");
+        if self.state.has_eligible_paired_controllers() || self.state.is_pair_setup_allowed() {
+            self.state.pause_bt_paging(Duration::from_secs(12));
+            self.state.pause_ctrl_inviter(Duration::from_secs(4));
+            self.state.enter_wifi_coex_off("rtsp_accept");
+        }
     }
 
     fn on_rtsp_closed(&self, session_installed: bool) {
@@ -208,6 +244,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             *g = device_name.clone();
         }
         self.state.mark_hid_session_reset();
+        self.state.consume_bt_handoff_on_session_live();
         self.state.post_creds_rfcomm.notify_all();
         self.state
             .disconnect_cmd_active
@@ -292,6 +329,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if let Ok(mut g) = self.state.live_device_name.lock() {
             *g = None;
         }
+        self.state.clear_active_session_peer();
         self.state.location_active.store(false, Ordering::SeqCst);
         self.state.pll.reset();
         self.state.reset_hid_session_flags();

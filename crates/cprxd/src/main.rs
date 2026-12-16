@@ -490,7 +490,11 @@ fn main() -> ExitCode {
             iface_info.if_index,
             session_ctl.clone(),
             Arc::clone(&stop),
-            move || state_for_inviter.is_mdns_autoconnect_suppressed(),
+            move || {
+                state_for_inviter.is_mdns_autoconnect_suppressed()
+                    || (!state_for_inviter.has_eligible_paired_controllers()
+                        && !state_for_inviter.is_pair_setup_allowed())
+            },
             move |msg| {
                 if msg.contains("CARPLAY_CTRL_INVITE:")
                     && msg.contains("200")
@@ -520,7 +524,6 @@ fn main() -> ExitCode {
             pi_uuid,
             pk_hex,
         };
-        let sess_for_mdns = session_ctl.clone();
         let state_for_mdns = Arc::clone(&state);
         let inviter_for_ann = inviter.clone();
         let state_for_ann = Arc::clone(&state);
@@ -531,7 +534,7 @@ fn main() -> ExitCode {
         let mdns_ctl = cprx_rtsp::mdns::spawn_mdns_responder(
             mdns_cfg,
             Arc::clone(&stop),
-            move || !sess_for_mdns.is_active() && !state_for_mdns.is_mdns_autoconnect_suppressed(),
+            move || state_for_mdns.can_advertise_mdns(),
             move |info| {
                 inviter_for_ann.update_iface(info.mac, info.if_index);
                 state_for_ann
@@ -550,7 +553,7 @@ fn main() -> ExitCode {
                 if state_for_ctrl.session_ctl.is_active() {
                     return;
                 }
-                if state_for_ctrl.is_mdns_autoconnect_suppressed() {
+                if !state_for_ctrl.should_invite_mdns_peer(&peer) {
                     state_for_ctrl.log_reconnect_suppressed("mdns_ctrl", &peer.instance);
                     return;
                 }
@@ -559,13 +562,23 @@ fn main() -> ExitCode {
                 }
                 // Phone is live on Wi-Fi -> release BT ACL once per 5 s while session is still
                 // connecting so 2.4 GHz radio is 100% clear for RTSP/Screen (with automatic 6 s
-                // paging recovery if RTSP never reaches RECORD).
+                // paging recovery if RTSP never reaches RECORD). Target the matched peer MAC when
+                // known (or skip blind None disconnect while another peer is suppressed) so we
+                // never tear down an unrelated phone's BT ACL!
                 state_for_ctrl.enter_wifi_coex_off("mdns_ctrl_found");
                 if let Ok(mut last) = last_ctrl_bt_disc.lock()
                     && last.is_none_or(|t| t.elapsed() >= std::time::Duration::from_secs(5))
                 {
-                    *last = Some(std::time::Instant::now());
-                    state_for_ctrl.disconnect_bt_acl_keep_cache();
+                    let disc_mac = peer
+                        .bt_id
+                        .as_deref()
+                        .filter(|s| parse_mac_str(s).is_some())
+                        .map(str::to_string)
+                        .or_else(|| state_for_ctrl.active_connect_target_bt_mac());
+                    if disc_mac.is_some() || !state_for_ctrl.has_suppressed_peers() {
+                        *last = Some(std::time::Instant::now());
+                        state_for_ctrl.disconnect_bt_acl_keep_cache(disc_mac);
+                    }
                 }
                 state_for_ctrl.pause_bt_paging(std::time::Duration::from_secs(6));
                 cprx_info!(
@@ -678,7 +691,7 @@ fn main() -> ExitCode {
                             log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
                             // Pause BT paging 8 s, boost mDNS, wait directly for RFCOMM close
                             // (bounded at 550 ms), then synchronously disconnect BT ACL & wait up
-                            // to 1,200 ms for LMP_DETACH completion BEFORE setting bt_coex_state=0
+                            // to 2,000 ms for LMP_DETACH completion BEFORE setting bt_coex_state=0
                             // (with 8 s auto-restore watchdog)!
                             state_bt.schedule_post_creds_handoff(Some(peer_mac.clone()));
                         }

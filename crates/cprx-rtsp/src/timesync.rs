@@ -118,7 +118,9 @@ pub fn encode_timesync_request(t1_ntp: u64) -> [u8; TIMESYNC_PKT_LEN] {
     pkt[1] = PT_TIMESYNC_REQ;
     pkt[2] = 0x00;
     pkt[3] = 0x07;
-    pkt[8..16].copy_from_slice(&t1_ntp.to_be_bytes());
+    // RFC 5905 / Apple RTCP TimeSync `0xD2`: client transmit timestamp `t1` lives in bytes
+    // `24..32` (`ntp_xmit`); `8..16` (`ntp_orig`) and `16..24` (`ntp_recv`) are zero in requests.
+    pkt[24..32].copy_from_slice(&t1_ntp.to_be_bytes());
     pkt
 }
 
@@ -144,7 +146,11 @@ pub fn parse_timesync_response(pkt: &[u8], t4_ntp: u64) -> Option<TimeSyncSample
     if pkt.len() < TIMESYNC_PKT_LEN || pkt[1] != PT_TIMESYNC_RESP {
         return None;
     }
-    let t1 = i128::from(ntp_to_ns(u64::from_be_bytes(pkt[8..16].try_into().ok()?)));
+    let t1_raw = u64::from_be_bytes(pkt[8..16].try_into().ok()?);
+    if t1_raw == 0 {
+        return None;
+    }
+    let t1 = i128::from(ntp_to_ns(t1_raw));
     let t2 = i128::from(ntp_to_ns(u64::from_be_bytes(pkt[16..24].try_into().ok()?)));
     let t3 = i128::from(ntp_to_ns(u64::from_be_bytes(pkt[24..32].try_into().ok()?)));
     let t4 = i128::from(ntp_to_ns(t4_ntp));
@@ -291,12 +297,13 @@ where
                                 }
                             }
                             PT_TIMESYNC_REQ => {
-                                // Answer peer TimeSync probes cleanly too.
+                                // Answer peer TimeSync probes cleanly too (client transmit timestamp
+                                // `t1` lives in `buf[24..32]` and is echoed back in `resp[8..16]`).
                                 liveness.record_timesync(rx_at);
                                 if watchdog.on_rx(rx_at) == TimeSyncAction::RecoveredNow {
                                     on_log("TimeSync UDP recovered");
                                 }
-                                let t1 = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+                                let t1 = u64::from_be_bytes(buf[24..32].try_into().unwrap());
                                 let resp = encode_timesync_response(
                                     t1,
                                     t_now,
@@ -376,11 +383,99 @@ mod tests {
         assert_eq!(mono_ns_to_ntp(10_500_000_000), t1);
         let pkt = encode_timesync_request(t1);
         let expected: [u8; 32] = [
-            0x80, 0xD2, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A, 0x80, 0x00,
-            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
-            0x00, 0x00, 0x00, 0x00,
+            0x80, 0xD2, 0x00, 0x07, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x0A,
+            0x80, 0x00, 0x00, 0x00,
         ];
         assert_eq!(pkt, expected);
+    }
+
+    #[test]
+    fn timesync_rejects_zero_origin_and_roundtrips_bidirectional_0xd2_0xd3() {
+        // 1) Zeroed echoed t1 MUST be rejected so clock lock & telemetry are never poisoned by uptime!
+        let bad = encode_timesync_response(
+            0,
+            mono_ns_to_ntp(10_000_000_000),
+            mono_ns_to_ntp(10_000_500_000),
+        );
+        assert!(parse_timesync_response(&bad, mono_ns_to_ntp(10_002_000_000)).is_none());
+
+        // 2) Live bidirectional UDP proof:
+        //    - cprxd sends 0xD2 with t1 in [24..32] & zeroed [8..24]; echoing [24..32] into 0xD3
+        //      [8..16] produces a real sub-100ms RTT sample in SessionLiveness.
+        //    - Sending a peer 0xD2 with t1 in [24..32] to cprxd's local timingPort echoes exact
+        //      t1 into 0xD3 [8..16] with non-zero t2/t3!
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_port = peer_sock.local_addr().unwrap().port();
+        peer_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+
+        let stop = Arc::new(SessionStopSignal::new());
+        let liveness = Arc::new(SessionLiveness::new(Instant::now()));
+        let local_port = spawn_timesync(
+            IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            0,
+            peer_port,
+            Arc::clone(&stop),
+            Arc::clone(&liveness),
+            |_| {},
+        )
+        .unwrap();
+
+        // Receive cprxd's outbound 0xD2 request and verify bytes [8..24]==0, [24..32]!=0
+        let mut buf = [0u8; 64];
+        let (n, src) = peer_sock.recv_from(&mut buf).unwrap();
+        assert_eq!(n, TIMESYNC_PKT_LEN);
+        assert_eq!(buf[1], PT_TIMESYNC_REQ);
+        assert_eq!(&buf[8..24], &[0u8; 16]);
+        let req_t1 = u64::from_be_bytes(buf[24..32].try_into().unwrap());
+        assert_ne!(req_t1, 0);
+
+        let peer_now = mono_ns_to_ntp(now_mono_ns());
+        let resp = encode_timesync_response(req_t1, peer_now, peer_now);
+        peer_sock.send_to(&resp, src).unwrap();
+
+        // Wait briefly for cprxd to record the real RTT sample
+        let mut rtt_window = None;
+        for _ in 0..40 {
+            if let Some(w) = liveness.take_timesync_rtt_window() {
+                rtt_window = Some(w);
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        let (avg_us, max_us) = rtt_window.expect("expected valid TimeSync RTT sample");
+        assert!(
+            max_us < 200_000 && avg_us <= max_us,
+            "RTT must reflect real roundtrip, not monotonic uptime: avg_us={avg_us} max_us={max_us}"
+        );
+
+        // Now send a peer-originated 0xD2 request to cprxd and verify cprxd echoes [24..32] -> [8..16]!
+        let peer_t1 = 0x0000_002A_4000_0000u64; // 42.25 s
+        let peer_req = encode_timesync_request(peer_t1);
+        peer_sock
+            .send_to(&peer_req, ("127.0.0.1", local_port))
+            .unwrap();
+        let mut echoed = false;
+        for _ in 0..10 {
+            let (rn, _) = peer_sock.recv_from(&mut buf).unwrap();
+            if rn == TIMESYNC_PKT_LEN && buf[1] == PT_TIMESYNC_RESP {
+                let got_t1 = u64::from_be_bytes(buf[8..16].try_into().unwrap());
+                let got_t2 = u64::from_be_bytes(buf[16..24].try_into().unwrap());
+                let got_t3 = u64::from_be_bytes(buf[24..32].try_into().unwrap());
+                assert_eq!(
+                    got_t1, peer_t1,
+                    "0xD3 must echo peer's [24..32] t1 into [8..16]"
+                );
+                assert_ne!(got_t2, 0);
+                assert_ne!(got_t3, 0);
+                echoed = true;
+                break;
+            }
+        }
+        assert!(echoed, "cprxd must reply to incoming 0xD2 TimeSync probe");
+        stop.trigger(StopReason::IpcDisconnect);
     }
 
     #[test]

@@ -326,6 +326,14 @@ impl PairingStore {
         self.controllers.len()
     }
 
+    /// Returns all paired controller IDs currently in the store.
+    pub fn controller_ids(&self) -> Vec<String> {
+        self.controllers
+            .iter()
+            .map(|(cid, _)| cid.clone())
+            .collect()
+    }
+
     /// Returns the sole paired controller ID when exactly one controller is stored.
     pub fn single_controller_id(&self) -> Option<&str> {
         if self.controllers.len() == 1 {

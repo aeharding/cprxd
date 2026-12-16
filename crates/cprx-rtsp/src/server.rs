@@ -6,7 +6,8 @@ use crate::events::{EventPriority, ReverseEventSender, spawn_reverse_event_chann
 use crate::info::{AccessoryInfoConfig, build_info_plist, encode_airplay_txt_record};
 use crate::rtsp_wire::{
     RtspConn, RtspRequest, RtspResponse, SessionLiveness, SessionLivenessSnapshot,
-    SessionStopSignal, StopReason, bind_dual_stack_tcp, set_tcp_keepalive, set_tcp_quickack,
+    SessionStopSignal, StopReason, bind_dual_stack_tcp, normalize_ip, set_tcp_keepalive,
+    set_tcp_quickack,
 };
 use crate::timesync::{spawn_keepalive_sink, spawn_timesync};
 use cprx_hap::auth_setup::handle_auth_setup;
@@ -230,6 +231,27 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn should_suppress_incoming_session(&self) -> bool {
         false
     }
+    /// Returns `true` when incoming RTSP connections from a specific normalized peer IP MUST be
+    /// refused (e.g. a disconnected/forgotten phone still lingering on Wi-Fi while connecting
+    /// another phone).
+    fn should_suppress_incoming_peer(&self, _peer_ip: IpAddr) -> bool {
+        false
+    }
+    /// Returns `true` when `POST /pair-setup` (creating a new HAP pairing) is authorized (e.g.
+    /// during an active Bluetooth iAP2 handoff window). Defaults to `true` for standalone
+    /// harnesses; `cprxd` enforces BT-backed authorization so forgotten phones on Wi-Fi can never
+    /// silently re-pair.
+    fn allow_pair_setup(&self) -> bool {
+        true
+    }
+    fn on_pair_setup_denied(&self, _peer: &str) {}
+    /// Returns `true` when a HAP Pair-Verify authenticated `controller_id` from `peer_ip` is
+    /// allowed to take over CarPlay (rejects suppressed phones or non-target phones during a
+    /// targeted `ConnectSession`).
+    fn should_allow_verified_controller(&self, _controller_id: &str, _peer_ip: IpAddr) -> bool {
+        true
+    }
+    fn on_verified_session_peer(&self, _controller_id: &str, _peer_ip: IpAddr) {}
     fn on_rtsp_suppressed(&self, _peer: &str) {}
 
     fn on_rtsp_accepted(&self, _peer: &str) {}
@@ -450,7 +472,10 @@ pub fn spawn_rtsp_server(
             while !daemon_stop.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, peer_addr)) => {
-                        if cb.should_suppress_incoming_session() {
+                        let norm_ip = normalize_ip(peer_addr.ip());
+                        if cb.should_suppress_incoming_session()
+                            || cb.should_suppress_incoming_peer(norm_ip)
+                        {
                             cb.on_rtsp_suppressed(&peer_addr.to_string());
                             drop(stream);
                             continue;
@@ -667,11 +692,20 @@ fn handle_rtsp_connection(
                 }
             }
             ("POST", "/pair-setup") => {
-                if cb.should_suppress_incoming_session() {
+                if cb.should_suppress_incoming_session()
+                    || cb.should_suppress_incoming_peer(peer_ip)
+                {
                     cb.on_rtsp_suppressed(&peer_addr.to_string());
                     let resp = RtspResponse::status(503, "Service Unavailable", &cseq);
                     let _ = conn.write_all_rtsp(&resp.encode());
                     disconnect_reason = Some("reconnect_suppressed");
+                    break;
+                }
+                if !cb.allow_pair_setup() {
+                    cb.on_pair_setup_denied(&peer_addr.to_string());
+                    let resp = RtspResponse::status(503, "Service Unavailable", &cseq);
+                    let _ = conn.write_all_rtsp(&resp.encode());
+                    disconnect_reason = Some("pair_setup_unauthorized");
                     break;
                 }
                 let mut st = store.lock().unwrap_or_else(|p| p.into_inner());
@@ -695,7 +729,9 @@ fn handle_rtsp_connection(
                 }
             }
             ("POST", "/pair-verify") => {
-                if cb.should_suppress_incoming_session() {
+                if cb.should_suppress_incoming_session()
+                    || cb.should_suppress_incoming_peer(peer_ip)
+                {
                     cb.on_rtsp_suppressed(&peer_addr.to_string());
                     let resp = RtspResponse::status(503, "Service Unavailable", &cseq);
                     let _ = conn.write_all_rtsp(&resp.encode());
@@ -721,8 +757,13 @@ fn handle_rtsp_connection(
                 };
                 drop(st);
 
-                // Re-check suppression right before sending M4 + installing session (closes TOCTOU).
-                if verified.is_some() && cb.should_suppress_incoming_session() {
+                // Re-check suppression & per-controller access right before sending M4 +
+                // installing session (closes TOCTOU and blocks multi-phone Wi-Fi hijack!).
+                if let Some(ref res) = verified
+                    && (cb.should_suppress_incoming_session()
+                        || cb.should_suppress_incoming_peer(peer_ip)
+                        || !cb.should_allow_verified_controller(&res.controller_id, peer_ip))
+                {
                     cb.on_rtsp_suppressed(&peer_addr.to_string());
                     let resp = RtspResponse::status(503, "Service Unavailable", &cseq);
                     let _ = conn.write_all_rtsp(&resp.encode());
@@ -737,6 +778,7 @@ fn handle_rtsp_connection(
                     break;
                 }
                 if let Some(res) = verified {
+                    cb.on_verified_session_peer(&res.controller_id, peer_ip);
                     cb.on_pair_verify_ok(&res.controller_id);
                     cb.on_log_info(&format!(
                         "HAP Pair-Verify succeeded for controller {}",

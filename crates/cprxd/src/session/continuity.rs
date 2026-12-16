@@ -198,6 +198,26 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 "DISCONNECT_SESSION",
                 "reason=ipc_command clear_bt_last={clear_flag} bt_mac={bt_mac:?} pairing_window={in_pairing}"
             );
+            // Record the disconnected peer's BT MAC, HAP controller_id, and live peer IP BEFORE
+            // tearing down the session so a subsequent `ConnectSession(Phone B)` cannot be hijacked
+            // by Phone A still associated on Wi-Fi (even when DisconnectSession arrived with bt_mac=None).
+            let norm_mac = bt_mac
+                .as_deref()
+                .and_then(parse_mac)
+                .map(|b| format_mac(&b));
+            let active_peer = state.active_session_peer();
+            let active_cid = active_peer.as_ref().map(|(cid, _)| cid.clone());
+            let active_ip = active_peer.as_ref().map(|(_, ip)| *ip);
+            let mapped_cid = norm_mac
+                .as_deref()
+                .and_then(|m| state.lookup_controller_for_mac(m));
+            let mapped_mac = active_cid
+                .as_deref()
+                .and_then(|cid| state.lookup_mac_for_controller(cid));
+            let eff_mac = norm_mac.or(mapped_mac);
+            let eff_cid = mapped_cid.or(active_cid);
+            state.record_peer_disconnected(eff_mac.clone(), eff_cid, active_ip);
+
             // Standalone DisconnectSession arms INDEFINITE user-disconnect suppression (never
             // auto-reconnecting after 25 s!). When DisconnectSession accompanies an already-open
             // SetPairingMode(true) (*Pair New Phone*), keep the hold bounded by the pairing window.
@@ -206,7 +226,8 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             }
             state.clear_ctrl_inviter_peers();
             state.send_mdns_goodbye();
-            if state.session_ctl.is_active() {
+            let was_wifi_active = state.session_ctl.is_active();
+            if was_wifi_active {
                 state.disconnect_cmd_active.store(true, Ordering::SeqCst);
             }
             if clear_flag {
@@ -216,15 +237,38 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             if let Ok(g) = state.bt_ctl.lock()
                 && let Some(ref ctl) = *g
             {
-                ctl.request_disconnect_user(bt_mac, clear_flag, true);
+                // Target the resolved displaced phone MAC (`eff_mac`) so `bt_mac=None` during a
+                // Wi-Fi CarPlay hot-swap or open pairing window NEVER falls back to disconnecting
+                // an unrelated newly pairing/connecting phone's BT ACL!
+                if let Some(target_mac) = eff_mac {
+                    ctl.request_disconnect_user(Some(target_mac), clear_flag, true);
+                } else if in_pairing || was_wifi_active {
+                    ctl.suppress_user_disconnect_without_acl_drop(true);
+                } else {
+                    ctl.request_disconnect_user(None, clear_flag, true);
+                }
             }
             #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
-            let _ = bt_mac;
+            let _ = (bt_mac, eff_mac);
             state.session_ctl.disconnect_active();
             state.restore_bt_coex("disconnect_cmd");
         }
         ContinuityCommand::ConnectSession { bt_mac } => {
             cprx_life!("CONNECT_SESSION", "bt_mac={bt_mac:?}");
+            if let Some(norm_target) = bt_mac
+                .as_deref()
+                .and_then(parse_mac)
+                .map(|b| format_mac(&b))
+            {
+                let mapped_cid = state.lookup_controller_for_mac(&norm_target);
+                state.begin_targeted_connect(&norm_target, mapped_cid.as_deref());
+                // Evict cached peers from any previously connected phone so we never waste 2 s
+                // inviting a dead or non-target phone during a multi-phone switch.
+                state.clear_ctrl_inviter_peers();
+                state.clear_mdns_peer_cache();
+            } else {
+                state.clear_all_peer_suppressions();
+            }
             state.clear_mdns_autoconnect_suppression();
             state.disconnect_cmd_active.store(false, Ordering::SeqCst);
             if let Some(wifi_priority) =
@@ -255,6 +299,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             bt_mac,
             controller_id,
         } => {
+            let active_peer = state.active_session_peer();
             state.clear_ctrl_inviter_peers();
             state.send_mdns_goodbye();
             if state.session_ctl.is_active() {
@@ -349,6 +394,25 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 *c = None;
             }
 
+            // Record the forgotten peer in `peer_access` and clear any active BT Pair-Setup
+            // handoff window so the forgotten phone lingering on Wi-Fi can NEVER be auto-invited
+            // over mDNS or silently re-paired via `POST /pair-setup` without Bluetooth pairing!
+            let active_matches_forget = active_peer.as_ref().is_some_and(|(ac, _)| {
+                removed_cid.as_deref() == Some(ac.as_str())
+                    || controller_id.as_deref() == Some(ac.as_str())
+                    || remaining_controllers == 0
+            });
+            let forgotten_ip = if active_matches_forget {
+                active_peer.as_ref().map(|(_, ip)| *ip)
+            } else {
+                None
+            };
+            state.record_peer_forgotten(
+                norm_mac,
+                removed_cid.clone().or_else(|| controller_id.clone()),
+                forgotten_ip,
+            );
+
             // When forgetting the last paired controller (0 remaining), clear suppression just
             // like ClearPairings so no blank `user_disconnected=true` trap blocks the next phone.
             // When other paired controllers remain, suppress auto-reconnect until explicit connect.
@@ -383,8 +447,10 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             cprx_life!("CLEAR_PAIRINGS", "reason=ipc_command");
             // Clear all cached/suppressed pairing state WITHOUT arming a blank
             // `(user_disconnected=true, suppressed_mac=None)` rejection trap: wiping
-            // `PairingStore` controllers already rejects any prior phone's HAP Pair-Verify,
-            // while future newly paired phones must connect cleanly even after Discoverable ends.
+            // `PairingStore` controllers + clearing `bt_handoff_auth_until` rejects BOTH
+            // `Pair-Verify` AND `Pair-Setup` AND unsolicited mDNS invites for any prior phone
+            // lingering on Wi-Fi, while a freshly BT-paired phone re-arms handoff cleanly.
+            state.on_clear_pairings_access_policy();
             state.clear_mdns_autoconnect_suppression();
             state.clear_ctrl_inviter_peers();
             state.pause_ctrl_inviter(Duration::from_secs(3));

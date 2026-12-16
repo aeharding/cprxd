@@ -1300,3 +1300,403 @@ fn forget_device_prunes_hap_controller_via_bt_map_and_single_controller_fallback
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn forget_device_zero_controllers_blocks_mdns_invite_and_rtsp_pair_setup_until_bt_handoff() {
+    use cprx_rtsp::mdns::CarPlayCtrlPeer;
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, TcpListener, TcpStream};
+
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-forget-pair-gate-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let mac_a = "02:AA:BB:CC:DD:01";
+    let mac_b = "02:AA:BB:CC:DD:02";
+    let ip_a = IpAddr::V4(Ipv4Addr::new(192, 168, 100, 114));
+    let ip_b = IpAddr::V4(Ipv4Addr::new(192, 168, 100, 103));
+
+    let mut store_init = PairingStore::load_or_init(&cfg.homekit_path).unwrap();
+    let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
+        .unwrap()
+        .public_key_bytes();
+    store_init.upsert_controller(cid_a.into(), pk_a).unwrap();
+
+    let store = Arc::new(Mutex::new(store_init));
+    let stop = Arc::new(AtomicBool::new(false));
+    let session_ctl = ActiveSessionControl::new();
+    let st = SharedRuntimeState::new(
+        cfg.clone(),
+        Arc::clone(&stop),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        Arc::clone(&store),
+        session_ctl.clone(),
+    );
+    let rtsp_cb = Arc::new(DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    });
+
+    // Establish Phone A mapping and active session peer, then ForgetDevice(Phone A) -> 0 controllers.
+    st.record_bt_peer_mac(mac_a);
+    rtsp_cb.on_verified_session_peer(cid_a, ip_a);
+    rtsp_cb.on_pair_verify_ok(cid_a);
+    st.handle_continuity_command(ContinuityCommand::ForgetDevice {
+        bt_mac: Some(mac_a.into()),
+        controller_id: None,
+    });
+    assert_eq!(store.lock().unwrap().paired_count(), 0);
+    assert!(!st.is_user_disconnected());
+    assert!(!st.is_pair_setup_allowed());
+    assert!(!st.can_advertise_mdns());
+
+    let peer_a = CarPlayCtrlPeer {
+        instance: "PhoneA._carplay-ctrl._tcp.local".into(),
+        bt_id: Some(mac_a.into()),
+        port: 50507,
+        addrs: vec![ip_a],
+    };
+    let peer_unidentified = CarPlayCtrlPeer {
+        instance: "Unknown._carplay-ctrl._tcp.local".into(),
+        bt_id: None,
+        port: 50508,
+        addrs: vec![ip_b],
+    };
+    assert!(
+        !st.should_invite_mdns_peer(&peer_a),
+        "forgotten phone lingering on Wi-Fi must NEVER be invited over mDNS"
+    );
+    assert!(
+        !st.should_invite_mdns_peer(&peer_unidentified),
+        "unsolicited Wi-Fi peer must NEVER be invited when paired_count == 0 without BT handoff"
+    );
+
+    // Spawn live RTSP server and prove POST /pair-setup over Wi-Fi is refused with 503!
+    let rtsp_port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    cprx_rtsp::server::spawn_rtsp_server(
+        rtsp_port,
+        0,
+        Arc::clone(&store),
+        None,
+        Arc::clone(&rtsp_cb) as Arc<dyn RtspCallbacks>,
+        session_ctl,
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    // Minimal TLV8 Pair-Setup M1 body: Method=0x00, State=0x01
+    let m1_body = [0x00u8, 0x01, 0x00, 0x06, 0x01, 0x01];
+    let send_pair_setup = || -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", rtsp_port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let req = format!(
+            "POST /pair-setup RTSP/1.0\r\nCSeq: 1\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+            m1_body.len()
+        );
+        s.write_all(req.as_bytes()).unwrap();
+        s.write_all(&m1_body).unwrap();
+        let mut buf = [0u8; 512];
+        let n = s.read(&mut buf).unwrap();
+        String::from_utf8_lossy(&buf[..n]).into_owned()
+    };
+
+    let denied_resp = send_pair_setup();
+    assert!(
+        denied_resp.starts_with("RTSP/1.0 503 Service Unavailable"),
+        "POST /pair-setup MUST be refused without fresh BT handoff, got: {denied_resp:?}"
+    );
+
+    // Fresh BT iAP2 handoff for Phone B re-arms Pair-Setup + mDNS discovery for Phone B ONLY!
+    st.record_bt_peer_mac(mac_b);
+    st.schedule_post_creds_handoff(Some(mac_b.into()));
+    assert!(st.is_pair_setup_allowed());
+    assert!(st.can_advertise_mdns());
+    assert!(
+        !st.should_invite_mdns_peer(&peer_a),
+        "forgotten Phone A must stay blocked during Phone B BT handoff"
+    );
+    let peer_b = CarPlayCtrlPeer {
+        instance: "PhoneB._carplay-ctrl._tcp.local".into(),
+        bt_id: Some(mac_b.into()),
+        port: 51286,
+        addrs: vec![ip_b],
+    };
+    assert!(st.should_invite_mdns_peer(&peer_b));
+    let allowed_resp = send_pair_setup();
+    assert!(
+        allowed_resp.starts_with("RTSP/1.0 200 OK"),
+        "POST /pair-setup MUST succeed once BT handoff is active, got: {allowed_resp:?}"
+    );
+
+    // ClearPairings immediately closes the BT Pair-Setup window again!
+    st.handle_continuity_command(ContinuityCommand::ClearPairings);
+    assert!(!st.is_pair_setup_allowed());
+    let denied_again = send_pair_setup();
+    assert!(denied_again.starts_with("RTSP/1.0 503 Service Unavailable"));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn disconnect_phone_a_then_connect_phone_b_blocks_phone_a_mdns_and_pair_verify_hijack() {
+    use cprx_rtsp::mdns::CarPlayCtrlPeer;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-multiphone-hijack-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let cid_b = "22222222-2222-4222-8222-222222222222";
+    let mac_a = "02:AA:BB:CC:DD:01";
+    let mac_b = "02:AA:BB:CC:DD:02";
+    let ip_a_v6 = IpAddr::V6(Ipv6Addr::new(
+        0xfe80, 0, 0, 0, 0x0011, 0x0022, 0x0033, 0x0044,
+    ));
+    let ip_a_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 100, 114));
+    let ip_b_v6 = IpAddr::V6(Ipv6Addr::new(
+        0xfe80, 0, 0, 0, 0x00aa, 0x00bb, 0x00cc, 0x00dd,
+    ));
+
+    let mut store_init = PairingStore::load_or_init(&cfg.homekit_path).unwrap();
+    let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
+        .unwrap()
+        .public_key_bytes();
+    let pk_b = PairingStore::generate_fresh(dir.join("kb.bin"))
+        .unwrap()
+        .public_key_bytes();
+    store_init.upsert_controller(cid_a.into(), pk_a).unwrap();
+    store_init.upsert_controller(cid_b.into(), pk_b).unwrap();
+
+    let store = Arc::new(Mutex::new(store_init));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::new(AtomicBool::new(false)),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        Arc::clone(&store),
+        ActiveSessionControl::new(),
+    );
+    let rtsp_cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+
+    // Map both phones and simulate Phone A live on CarPlay over IPv6 link-local.
+    st.record_bt_peer_mac(mac_b);
+    rtsp_cb.on_pair_verify_ok(cid_b);
+    st.record_bt_peer_mac(mac_a);
+    rtsp_cb.on_verified_session_peer(cid_a, ip_a_v6);
+    rtsp_cb.on_pair_verify_ok(cid_a);
+
+    // Reproduce exact multi-phone switch: DisconnectSession(bt_mac=None) -> ConnectSession(Phone B)!
+    st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+        clear_bt_last: false,
+        bt_mac: None,
+    });
+    st.handle_continuity_command(ContinuityCommand::ConnectSession {
+        bt_mac: Some(mac_b.into()),
+    });
+
+    // 1) Phone A (whether advertising bt_id, its live IPv6, or unidentified IPv4 while BT page is
+    //    in flight to Phone B) MUST NOT be invited over mDNS!
+    let peer_a_id = CarPlayCtrlPeer {
+        instance: "PhoneA._carplay-ctrl._tcp.local".into(),
+        bt_id: Some(mac_a.into()),
+        port: 50507,
+        addrs: vec![ip_a_v6],
+    };
+    let peer_a_noid_v6 = CarPlayCtrlPeer {
+        instance: "PhoneA._carplay-ctrl._tcp.local".into(),
+        bt_id: None,
+        port: 50507,
+        addrs: vec![ip_a_v6],
+    };
+    let peer_a_noid_v4 = CarPlayCtrlPeer {
+        instance: "PhoneA._carplay-ctrl._tcp.local".into(),
+        bt_id: None,
+        port: 50507,
+        addrs: vec![ip_a_v4],
+    };
+    assert!(!st.should_invite_mdns_peer(&peer_a_id));
+    assert!(!st.should_invite_mdns_peer(&peer_a_noid_v6));
+    assert!(!st.should_invite_mdns_peer(&peer_a_noid_v4));
+    assert!(rtsp_cb.should_suppress_incoming_peer(ip_a_v6));
+
+    // 2) Even if Phone A connects unsolicited over IPv4 and runs HAP Pair-Verify, M4 rejects it
+    //    and adds ip_a_v4 to suppressed IPs!
+    assert!(!rtsp_cb.should_allow_verified_controller(cid_a, ip_a_v4));
+    assert!(rtsp_cb.should_suppress_incoming_peer(ip_a_v4));
+
+    // 3) Phone B is welcomed via mDNS (with bt_id immediately, or without bt_id after WifiCredentialsSent)
+    //    and passes Pair-Verify M4 cleanly!
+    let peer_b_id = CarPlayCtrlPeer {
+        instance: "iPhone._carplay-ctrl._tcp.local".into(),
+        bt_id: Some(mac_b.into()),
+        port: 51286,
+        addrs: vec![ip_b_v6],
+    };
+    assert!(st.should_invite_mdns_peer(&peer_b_id));
+    st.schedule_post_creds_handoff(Some(mac_b.into()));
+    let peer_b_noid = CarPlayCtrlPeer {
+        instance: "iPhone._carplay-ctrl._tcp.local".into(),
+        bt_id: None,
+        port: 51286,
+        addrs: vec![ip_b_v6],
+    };
+    assert!(st.should_invite_mdns_peer(&peer_b_noid));
+    assert!(!st.should_invite_mdns_peer(&peer_a_noid_v6));
+    assert!(!st.should_invite_mdns_peer(&peer_a_noid_v4));
+    assert!(rtsp_cb.should_allow_verified_controller(cid_b, ip_b_v6));
+
+    // 4) Explicitly switching back via ConnectSession(Phone A) releases Phone A cleanly!
+    st.handle_continuity_command(ContinuityCommand::ConnectSession {
+        bt_mac: Some(mac_a.into()),
+    });
+    assert!(!rtsp_cb.should_suppress_incoming_peer(ip_a_v6));
+    assert!(st.should_invite_mdns_peer(&peer_a_id));
+    assert!(rtsp_cb.should_allow_verified_controller(cid_a, ip_a_v6));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_pairing_mode_displaces_live_phone_and_keeps_it_suppressed_after_early_exit() {
+    use cprx_rtsp::mdns::CarPlayCtrlPeer;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-pair-displace-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let mac_a = "02:AA:BB:CC:DD:01";
+    let mac_b = "02:AA:BB:CC:DD:02";
+    let ip_a_v6 = IpAddr::V6(Ipv6Addr::new(
+        0xfe80, 0, 0, 0, 0x0011, 0x0022, 0x0033, 0x0044,
+    ));
+    let ip_a_v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 100, 114));
+    let ip_b_v6 = IpAddr::V6(Ipv6Addr::new(
+        0xfe80, 0, 0, 0, 0x00aa, 0x00bb, 0x00cc, 0x00dd,
+    ));
+
+    let mut store_init = PairingStore::load_or_init(&cfg.homekit_path).unwrap();
+    let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
+        .unwrap()
+        .public_key_bytes();
+    store_init.upsert_controller(cid_a.into(), pk_a).unwrap();
+
+    let store = Arc::new(Mutex::new(store_init));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::new(AtomicBool::new(false)),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        Arc::clone(&store),
+        ActiveSessionControl::new(),
+    );
+    let rtsp_cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+
+    // 1) Phone A is live on CarPlay
+    st.record_bt_peer_mac(mac_a);
+    rtsp_cb.on_verified_session_peer(cid_a, ip_a_v6);
+    rtsp_cb.on_pair_verify_ok(cid_a);
+
+    // 2) Driver taps "Pair New Phone": SetPairingMode(true) -> DisconnectSession(bt_mac=None)
+    st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: true });
+    st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+        clear_bt_last: false,
+        bt_mac: None,
+    });
+    // Simulate session teardown clearing active_session_peer
+    st.clear_active_session_peer();
+
+    // 3) Premature SetPairingMode(false) fires right after new Phone B SSP Bonded=true
+    //    (BEFORE Phone B completes post-SSP SDP / iAP2!). Displaced Phone A MUST stay blocked
+    //    from mDNS invite, RTSP accept, and Pair-Verify so BT coex stays clean for Phone B's SDP!
+    st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: false });
+    assert!(!st.is_user_disconnected());
+    let peer_a_id = CarPlayCtrlPeer {
+        instance: "PhoneA._carplay-ctrl._tcp.local".into(),
+        bt_id: Some(mac_a.into()),
+        port: 50507,
+        addrs: vec![ip_a_v6],
+    };
+    let peer_a_noid = CarPlayCtrlPeer {
+        instance: "PhoneA._carplay-ctrl._tcp.local".into(),
+        bt_id: None,
+        port: 50507,
+        addrs: vec![ip_a_v6],
+    };
+    let peer_a_noid_v4 = CarPlayCtrlPeer {
+        instance: "PhoneA._carplay-ctrl._tcp.local".into(),
+        bt_id: None,
+        port: 50507,
+        addrs: vec![ip_a_v4],
+    };
+    assert!(!st.can_advertise_mdns());
+    assert!(!st.should_invite_mdns_peer(&peer_a_id));
+    assert!(!st.should_invite_mdns_peer(&peer_a_noid));
+    assert!(
+        !st.should_invite_mdns_peer(&peer_a_noid_v4),
+        "displaced sole paired phone MUST NOT re-invite even from an alternate IPv4 with bt_id=None"
+    );
+    assert!(rtsp_cb.should_suppress_incoming_peer(ip_a_v6));
+    assert!(!rtsp_cb.should_allow_verified_controller(cid_a, ip_a_v4));
+
+    // 4) New Phone B completes BT SDP + iAP2 handoff -> Pair-Setup & mDNS invite allowed for B,
+    //    while displaced Phone A remains blocked!
+    st.record_bt_peer_mac(mac_b);
+    st.schedule_post_creds_handoff(Some(mac_b.into()));
+    let peer_b = CarPlayCtrlPeer {
+        instance: "iPhone._carplay-ctrl._tcp.local".into(),
+        bt_id: None,
+        port: 51286,
+        addrs: vec![ip_b_v6],
+    };
+    assert!(st.is_pair_setup_allowed());
+    assert!(st.should_invite_mdns_peer(&peer_b));
+    assert!(!st.should_invite_mdns_peer(&peer_a_noid));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

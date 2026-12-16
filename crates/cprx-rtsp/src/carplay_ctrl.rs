@@ -42,10 +42,11 @@ pub fn build_connect_invite_http(port: u16, receiver_mac: [u8; 6]) -> Vec<u8> {
 }
 
 /// Orders resolved peer IP addresses by connect speed: IPv6 `fe80::` link-local first,
-/// then other IPv6, then IPv4.
+/// then IPv6 loopback (tests), then IPv4. Drops non-link-local global/ULA IPv6 addresses
+/// (which can leak from a phone's home-LAN cache and always fail with `ENETUNREACH`).
 pub fn prioritized_peer_addrs(peer: &CarPlayCtrlPeer, if_index: u32) -> Vec<SocketAddr> {
     let mut link_local = Vec::new();
-    let mut other_v6 = Vec::new();
+    let mut loopback_v6 = Vec::new();
     let mut v4_list = Vec::new();
 
     for &ip in &peer.addrs {
@@ -55,8 +56,8 @@ pub fn prioritized_peer_addrs(peer: &CarPlayCtrlPeer, if_index: u32) -> Vec<Sock
                     link_local.push(SocketAddr::V6(SocketAddrV6::new(
                         v6, peer.port, 0, if_index,
                     )));
-                } else {
-                    other_v6.push(SocketAddr::V6(SocketAddrV6::new(v6, peer.port, 0, 0)));
+                } else if v6.is_loopback() {
+                    loopback_v6.push(SocketAddr::V6(SocketAddrV6::new(v6, peer.port, 0, 0)));
                 }
             }
             IpAddr::V4(v4) => {
@@ -65,29 +66,48 @@ pub fn prioritized_peer_addrs(peer: &CarPlayCtrlPeer, if_index: u32) -> Vec<Sock
         }
     }
 
-    link_local.extend(other_v6);
+    link_local.extend(loopback_v6);
     link_local.extend(v4_list);
     link_local
 }
 
-/// Performs one synchronous `GET /ctrl-int/1/connect` HTTP invite to `addr` (1 s connect,
-/// 1.5 s read timeout, returning immediately once `\r\n\r\n` arrives without waiting for EOF).
-/// Returns the first HTTP status line on success.
-pub fn send_connect_invite(
+struct InviteErr {
+    message: String,
+    unreachable: bool,
+    timed_out: bool,
+}
+
+fn send_connect_invite_classified(
     addr: SocketAddr,
     port: u16,
     receiver_mac: [u8; 6],
-) -> Result<String, String> {
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(1000))
-        .map_err(|e| format!("connect {addr}: {e}"))?;
+) -> Result<String, InviteErr> {
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_millis(1000)).map_err(|e| {
+            let unreachable = matches!(
+                e.kind(),
+                std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
+            ) || matches!(
+                e.raw_os_error(),
+                Some(libc::ENETUNREACH | libc::EHOSTUNREACH)
+            );
+            let timed_out = e.kind() == std::io::ErrorKind::TimedOut;
+            InviteErr {
+                message: format!("connect {addr}: {e}"),
+                unreachable,
+                timed_out,
+            }
+        })?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
 
     let req = build_connect_invite_http(port, receiver_mac);
-    stream
-        .write_all(&req)
-        .map_err(|e| format!("write invite {addr}: {e}"))?;
+    stream.write_all(&req).map_err(|e| InviteErr {
+        message: format!("write invite {addr}: {e}"),
+        unreachable: false,
+        timed_out: e.kind() == std::io::ErrorKind::TimedOut,
+    })?;
     let _ = stream.flush();
 
     let mut resp = Vec::with_capacity(256);
@@ -114,6 +134,17 @@ pub fn send_connect_invite(
         .trim()
         .to_string();
     Ok(first_line)
+}
+
+/// Performs one synchronous `GET /ctrl-int/1/connect` HTTP invite to `addr` (1 s connect,
+/// 1.5 s read timeout, returning immediately once `\r\n\r\n` arrives without waiting for EOF).
+/// Returns the first HTTP status line on success.
+pub fn send_connect_invite(
+    addr: SocketAddr,
+    port: u16,
+    receiver_mac: [u8; 6],
+) -> Result<String, String> {
+    send_connect_invite_classified(addr, port, receiver_mac).map_err(|e| e.message)
 }
 
 /// Stepped retry backoff after a failed or non-200 `/ctrl-int/1/connect` invite:
@@ -218,6 +249,9 @@ impl CarPlayCtrlInviter {
                             .unwrap_or((receiver_mac, if_index));
                         let candidates = prioritized_peer_addrs(&peer, cur_if_index);
                         let mut got_200 = false;
+                        let mut succeeded_ip: Option<IpAddr> = None;
+                        let mut unreachable_ips: Vec<IpAddr> = Vec::new();
+                        let mut timed_out_ips: Vec<IpAddr> = Vec::new();
                         for addr in candidates {
                             if stop.load(Ordering::Relaxed)
                                 || session_ctl.is_active()
@@ -225,10 +259,11 @@ impl CarPlayCtrlInviter {
                             {
                                 break;
                             }
-                            match send_connect_invite(addr, peer.port, cur_mac) {
+                            match send_connect_invite_classified(addr, peer.port, cur_mac) {
                                 Ok(status) => {
                                     if status.contains("200") {
                                         got_200 = true;
+                                        succeeded_ip = Some(addr.ip());
                                     }
                                     on_log(&format!(
                                         "CARPLAY_CTRL_INVITE: peer={} addr={} dev_id={} status=\"{}\"",
@@ -240,23 +275,68 @@ impl CarPlayCtrlInviter {
                                     break;
                                 }
                                 Err(err) => {
+                                    if err.unreachable {
+                                        unreachable_ips.push(addr.ip());
+                                    } else if err.timed_out {
+                                        timed_out_ips.push(addr.ip());
+                                    }
                                     on_log(&format!(
                                         "CARPLAY_CTRL_INVITE_ERR: peer={} addr={} err={}",
-                                        peer.instance, addr, err
+                                        peer.instance, addr, err.message
                                     ));
                                 }
                             }
                         }
                         let (lock, _) = &*peers_t;
-                        if let Ok(mut map) = lock.lock()
-                            && let Some(rec) = map.get_mut(&key)
-                        {
-                            if got_200 {
-                                rec.consecutive_errors = 0;
-                            } else {
-                                let delay = invite_error_backoff(rec.consecutive_errors);
-                                rec.consecutive_errors = rec.consecutive_errors.saturating_add(1);
-                                rec.next_try = Instant::now() + delay;
+                        if let Ok(mut map) = lock.lock() {
+                            let mut remove_key = false;
+                            if let Some(rec) = map.get_mut(&key) {
+                                // Only prune failed candidates if this peer record wasn't already
+                                // replaced by a fresher SRV port announcement mid-connect.
+                                if rec.peer.port == peer.port {
+                                    if !unreachable_ips.is_empty() {
+                                        rec.peer.addrs.retain(|ip| !unreachable_ips.contains(ip));
+                                    }
+                                    if let Some(ok_ip) = succeeded_ip {
+                                        if !timed_out_ips.is_empty() {
+                                            rec.peer.addrs.retain(|ip| {
+                                                *ip == ok_ip || !timed_out_ips.contains(ip)
+                                            });
+                                        }
+                                        if let Some(pos) =
+                                            rec.peer.addrs.iter().position(|&ip| ip == ok_ip)
+                                        {
+                                            let ip = rec.peer.addrs.remove(pos);
+                                            rec.peer.addrs.insert(0, ip);
+                                        }
+                                    } else if !timed_out_ips.is_empty() && rec.peer.addrs.len() > 1
+                                    {
+                                        let mut kept = Vec::with_capacity(rec.peer.addrs.len());
+                                        let mut demoted = Vec::new();
+                                        for &ip in &rec.peer.addrs {
+                                            if timed_out_ips.contains(&ip) {
+                                                demoted.push(ip);
+                                            } else {
+                                                kept.push(ip);
+                                            }
+                                        }
+                                        kept.extend(demoted);
+                                        rec.peer.addrs = kept;
+                                    }
+                                }
+                                if rec.peer.addrs.is_empty() {
+                                    remove_key = true;
+                                } else if got_200 {
+                                    rec.consecutive_errors = 0;
+                                } else {
+                                    let delay = invite_error_backoff(rec.consecutive_errors);
+                                    rec.consecutive_errors =
+                                        rec.consecutive_errors.saturating_add(1);
+                                    rec.next_try = Instant::now() + delay;
+                                }
+                            }
+                            if remove_key {
+                                map.remove(&key);
                             }
                         }
                     }
@@ -396,6 +476,40 @@ mod tests {
     }
 
     #[test]
+    fn prioritized_peer_addrs_drops_global_and_ula_ipv6_keeping_link_local_and_ipv4() {
+        let peer = CarPlayCtrlPeer {
+            instance: "iPhone._carplay-ctrl._tcp.local".into(),
+            bt_id: None,
+            port: 51286,
+            addrs: vec![
+                IpAddr::V6(Ipv6Addr::new(
+                    0xfd00, 0x1234, 0x200, 0, 0x0001, 0x0002, 0x0003, 0x0004,
+                )),
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1)),
+                IpAddr::V4(Ipv4Addr::new(192, 168, 100, 103)),
+                IpAddr::V6(Ipv6Addr::new(
+                    0xfe80, 0, 0, 0, 0x00aa, 0x00bb, 0x00cc, 0x00dd,
+                )),
+            ],
+        };
+        let ordered = prioritized_peer_addrs(&peer, 2);
+        assert_eq!(ordered.len(), 2);
+        assert_eq!(
+            ordered[0],
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::new(0xfe80, 0, 0, 0, 0x00aa, 0x00bb, 0x00cc, 0x00dd),
+                51286,
+                0,
+                2
+            ))
+        );
+        assert_eq!(
+            ordered[1],
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::new(192, 168, 100, 103)), 51286)
+        );
+    }
+
+    #[test]
     fn invite_error_backoff_steps_and_caps_cleanly() {
         assert_eq!(invite_error_backoff(0), Duration::from_millis(200));
         assert_eq!(invite_error_backoff(1), Duration::from_millis(400));
@@ -478,6 +592,82 @@ mod tests {
         assert!(
             hits.load(Ordering::SeqCst) >= 1,
             "inviter must connect once unpaused & unsuppressed"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn ctrl_inviter_recovers_immediately_when_peer_updates_port_and_replaces_dead_addrs() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicU32;
+
+        // Grab an unused port for the stale announcement, then a live listener on a new port
+        let dead_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = live_listener.local_addr().unwrap().port();
+        live_listener.set_nonblocking(true).unwrap();
+
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let _srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match live_listener.accept() {
+                    Ok((mut s, _)) => {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let mut b = [0u8; 256];
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = s.read(&mut b);
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(10)),
+                }
+            }
+        });
+
+        let inviter = CarPlayCtrlInviter::spawn(
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+            0,
+            ActiveSessionControl::new(),
+            Arc::clone(&stop),
+            || false,
+            |_| {},
+        );
+
+        // Stale discovery with dead port + unroutable home-LAN IPv6
+        inviter.on_peer(CarPlayCtrlPeer {
+            instance: "iPhone._carplay-ctrl._tcp.local".into(),
+            bt_id: None,
+            port: dead_port,
+            addrs: vec![
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1)),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ],
+        });
+        thread::sleep(Duration::from_millis(80));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        // Fresh post-roam discovery updates port + live address -> resets backoff and invites immediately!
+        inviter.on_peer(CarPlayCtrlPeer {
+            instance: "iPhone._carplay-ctrl._tcp.local".into(),
+            bt_id: None,
+            port: live_port,
+            addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        });
+        for _ in 0..40 {
+            if hits.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        assert!(
+            hits.load(Ordering::SeqCst) >= 1,
+            "inviter must immediately invite when fresh SRV port & live addr arrive"
         );
 
         stop.store(true, Ordering::SeqCst);

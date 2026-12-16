@@ -1045,9 +1045,9 @@ After Initial `SETUP` returns `timingPort`, the receiver runs an NTP-style UDP t
 | `1` | 1 | `PT` | `u8` | `0xD2` (`210`) = TimeSync Request; `0xD3` (`211`) = TimeSync Response |
 | `2..4` | 2 | `Length` | `u16 BE` | `0x0007` (`(32 / 4) - 1 = 7`) |
 | `4..8` | 4 | `RTP_TS` | `u32 BE` | `0x00000000` (ignored by Apple) |
-| `8..16` | 8 | `t1` (`ntp_orig`) | `u64 BE` | Client transmit timestamp in 32.32 NTP format (echoed by server) |
-| `16..24` | 8 | `t2` (`ntp_recv`) | `u64 BE` | Server receive timestamp (`0` in request) |
-| `24..32` | 8 | `t3` (`ntp_xmit`) | `u64 BE` | Server transmit timestamp (`0` in request) |
+| `8..16` | 8 | `ntp_orig` | `u64 BE` | `0` in `0xD2` request; echoed client `t1` (copied from request `24..32`) in `0xD3` response |
+| `16..24` | 8 | `ntp_recv` | `u64 BE` | `0` in `0xD2` request; server receive timestamp `t2` in `0xD3` response |
+| `24..32` | 8 | `ntp_xmit` | `u64 BE` | Client transmit timestamp `t1` in `0xD2` request; server transmit timestamp `t3` in `0xD3` response |
 
 **32.32 Fixed-Point NTP Conversion (`CLOCK_MONOTONIC`):**
 - `secs = nanos / 1_000_000_000`, `frac = ((nanos % 1_000_000_000) << 32) / 1_000_000_000`
@@ -1128,6 +1128,6 @@ All test vectors below are deterministic and SHOULD be codified as unit tests in
 - **L16 PCM Sample Endianness Check:** Stereo frame `L = +0x1234, R = -1 (0xFFFF)` encodes on wire as `12 34 FF FF` (Big-Endian).
 
 ### Vector 8: RTCP TimeSync Request (`0xD2`)
-- **Input:** `t1 = 0x0000000A_80000000` (`10.5 s` monotonic).
+- **Input:** `t1 = 0x0000000A_80000000` (`10.5 s` monotonic, placed in `ntp_xmit` bytes `24..32`).
 - **Exact 32-Byte UDP Datagram:**
-  `80 D2 00 07 00 00 00 00 00 00 00 0A 80 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00`
+  `80 D2 00 07 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 0A 80 00 00 00`

@@ -5,12 +5,14 @@
 #[cfg(target_os = "linux")]
 use crate::netinfo::{IfaceNetInfo, query_iface};
 #[cfg(target_os = "linux")]
+use std::ffi::CString;
+#[cfg(target_os = "linux")]
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 #[cfg(target_os = "linux")]
 use std::net::{SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 #[cfg(target_os = "linux")]
-use std::os::unix::io::{AsRawFd, FromRawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
@@ -351,6 +353,43 @@ pub fn parse_carplay_ctrl_response(pkt: &[u8]) -> Option<CarPlayCtrlPeer> {
     cache.ingest(pkt, None)
 }
 
+/// Returns `true` if `ip` is reachable on the local CarPlay Wi-Fi AP link.
+///
+/// Always accepts RFC 4291 link-local IPv6 (`fe80::/10`) and rejects global unicast (`2000::/3`),
+/// ULA (`fc00::/7`), multicast, and unspecified IPv6 (which can leak from a phone's home-LAN
+/// `mDNSResponder` cache right after roaming onto the CarPlay AP and fail with `ENETUNREACH`).
+/// When `local_ipv4` `(ap_ip, netmask)` is known, only same-subnet IPv4 or RFC 3927 link-local
+/// (`169.254.0.0/16`) is accepted; off-subnet RFC 1918 home-LAN addresses are dropped.
+pub fn is_usable_ap_peer_ip(ip: IpAddr, local_ipv4: Option<(Ipv4Addr, Ipv4Addr)>) -> bool {
+    match ip {
+        IpAddr::V6(v6) => {
+            if (v6.segments()[0] & 0xFFC0) == 0xFE80 {
+                true
+            } else {
+                v6.is_loopback() && local_ipv4.is_none()
+            }
+        }
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast() {
+                return false;
+            }
+            if let Some((local, mask)) = local_ipv4 {
+                let mask_u = u32::from(mask);
+                v4.is_link_local() || (u32::from(v4) & mask_u) == (u32::from(local) & mask_u)
+            } else {
+                true
+            }
+        }
+    }
+}
+
+fn normalize_peer_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        other => other,
+    }
+}
+
 struct CachedSrv {
     instance: String,
     port: u16,
@@ -358,15 +397,34 @@ struct CachedSrv {
     bt_id: Option<String>,
 }
 
-/// Stateful multi-packet mDNS cache resolving split PTR/SRV/TXT/A/AAAA packets and falling
-/// back to the UDP packet's source IP (`fe80::` / IPv4) when an `SRV` arrives without inline A/AAAA.
+/// Stateful multi-packet mDNS cache resolving split PTR/SRV/TXT/A/AAAA packets, honoring RFC 6762
+/// Cache-Flush (`0x8000`) and `TTL == 0` goodbyes, filtering out off-subnet / global home-LAN IPs,
+/// and always prioritizing the live `recvfrom` `sender_ip` first.
 #[derive(Default)]
 pub struct MdnsPeerCache {
     host_addrs: Vec<(String, Vec<IpAddr>)>,
     srv_records: Vec<CachedSrv>,
+    local_ipv4: Option<(Ipv4Addr, Ipv4Addr)>,
 }
 
 impl MdnsPeerCache {
+    /// Configures the local AP IPv4 `(addr, netmask)` used to reject off-subnet home-LAN A records.
+    pub fn set_local_ipv4(&mut self, subnet: Option<(Ipv4Addr, Ipv4Addr)>) {
+        self.local_ipv4 = subnet;
+        if let Some(sub) = subnet {
+            for (_, list) in &mut self.host_addrs {
+                list.retain(|&ip| is_usable_ap_peer_ip(ip, Some(sub)));
+            }
+            self.host_addrs.retain(|(_, list)| !list.is_empty());
+        }
+    }
+
+    /// Wipes all cached SRV and A/AAAA peer records (e.g. on disconnect, forget, or phone switch).
+    pub fn clear(&mut self) {
+        self.host_addrs.clear();
+        self.srv_records.clear();
+    }
+
     fn get_host_addrs(&self, host_lc: &str) -> Option<&[IpAddr]> {
         self.host_addrs
             .iter()
@@ -374,17 +432,56 @@ impl MdnsPeerCache {
             .map(|(_, addrs)| addrs.as_slice())
     }
 
+    fn remove_host_addr(&mut self, host_lc: &str, ip: IpAddr) {
+        if let Some(pos) = self.host_addrs.iter().position(|(h, _)| h == host_lc) {
+            self.host_addrs[pos].1.retain(|&a| a != ip);
+            if self.host_addrs[pos].1.is_empty() {
+                self.host_addrs.remove(pos);
+            }
+        }
+    }
+
+    fn flush_host_family(&mut self, host_lc: &str, is_v6: bool) {
+        if let Some((_, list)) = self.host_addrs.iter_mut().find(|(h, _)| h == host_lc) {
+            list.retain(|a| a.is_ipv6() != is_v6);
+        }
+    }
+
     fn insert_host_addr(&mut self, host_lc: &str, ip: IpAddr) {
         if let Some((_, list)) = self.host_addrs.iter_mut().find(|(h, _)| h == host_lc) {
-            if !list.contains(&ip) && list.len() < 8 {
-                list.push(ip);
+            if let Some(pos) = list.iter().position(|&a| a == ip) {
+                // Refresh recency (move to back).
+                let existing = list.remove(pos);
+                list.push(existing);
+                return;
             }
+            // FIFO evict oldest instead of silently dropping fresh post-roam addresses!
+            while list.len() >= 8 {
+                list.remove(0);
+            }
+            list.push(ip);
             return;
         }
         if self.host_addrs.len() >= 16 {
             self.host_addrs.remove(0);
         }
         self.host_addrs.push((host_lc.to_string(), vec![ip]));
+    }
+
+    fn build_peer_addrs(&self, cached: &[IpAddr], sender_ip: Option<IpAddr>) -> Vec<IpAddr> {
+        let mut out = Vec::with_capacity(cached.len() + 1);
+        if let Some(sip) = sender_ip.map(normalize_peer_ip)
+            && is_usable_ap_peer_ip(sip, self.local_ipv4)
+        {
+            out.push(sip);
+        }
+        // Most-recently-learned usable cached addresses next (deduplicated against sender_ip).
+        for &ip in cached.iter().rev() {
+            if is_usable_ap_peer_ip(ip, self.local_ipv4) && !out.contains(&ip) {
+                out.push(ip);
+            }
+        }
+        out
     }
 
     pub fn ingest(&mut self, pkt: &[u8], sender_ip: Option<IpAddr>) -> Option<CarPlayCtrlPeer> {
@@ -410,10 +507,12 @@ impl MdnsPeerCache {
         }
 
         let mut touched_instance: Option<String> = None;
+        let mut goodbye_instances: Vec<String> = Vec::new();
         let mut pkt_target_host: Option<String> = None;
         let mut pkt_port: u16 = 0;
         let mut pkt_bt_id: Option<String> = None;
-        let mut pkt_addrs: Vec<(String, IpAddr)> = Vec::new();
+        // (host_lc, ip, cache_flush, is_goodbye)
+        let mut pkt_addrs: Vec<(String, IpAddr, bool, bool)> = Vec::new();
 
         let total_rrs = usize::from(an) + usize::from(ns) + usize::from(ar);
         for _ in 0..total_rrs {
@@ -422,6 +521,11 @@ impl MdnsPeerCache {
                 break;
             }
             let rtype = u16::from_be_bytes([pkt[next], pkt[next + 1]]);
+            let rclass = u16::from_be_bytes([pkt[next + 2], pkt[next + 3]]);
+            let cache_flush = (rclass & 0x8000) != 0;
+            let ttl =
+                u32::from_be_bytes([pkt[next + 4], pkt[next + 5], pkt[next + 6], pkt[next + 7]]);
+            let is_goodbye = ttl == 0;
             let rdlen = usize::from(u16::from_be_bytes([pkt[next + 8], pkt[next + 9]]));
             let rdata_start = next + 10;
             let Some(rdata_end) = rdata_start.checked_add(rdlen) else {
@@ -433,33 +537,44 @@ impl MdnsPeerCache {
             match rtype {
                 TYPE_PTR if name.eq_ignore_ascii_case(CARPLAY_CTRL_SERVICE) => {
                     if let Some((ptr_target, _)) = read_dns_name(pkt, rdata_start) {
-                        touched_instance = Some(ptr_target);
+                        if is_goodbye {
+                            goodbye_instances.push(ptr_target);
+                        } else {
+                            touched_instance = Some(ptr_target);
+                        }
                     }
                 }
                 TYPE_SRV if rdlen >= 6 => {
                     if name.to_ascii_lowercase().ends_with(CARPLAY_CTRL_SERVICE) {
-                        touched_instance.get_or_insert_with(|| name.clone());
-                        pkt_port = u16::from_be_bytes([pkt[rdata_start + 4], pkt[rdata_start + 5]]);
-                        if let Some((tgt, _)) = read_dns_name(pkt, rdata_start + 6) {
-                            pkt_target_host = Some(tgt);
+                        if is_goodbye {
+                            goodbye_instances.push(name);
+                        } else {
+                            touched_instance.get_or_insert_with(|| name.clone());
+                            pkt_port =
+                                u16::from_be_bytes([pkt[rdata_start + 4], pkt[rdata_start + 5]]);
+                            if let Some((tgt, _)) = read_dns_name(pkt, rdata_start + 6) {
+                                pkt_target_host = Some(tgt);
+                            }
                         }
                     }
                 }
                 TYPE_TXT if name.to_ascii_lowercase().ends_with(CARPLAY_CTRL_SERVICE) => {
-                    touched_instance.get_or_insert_with(|| name.clone());
-                    let mut pos = rdata_start;
-                    while pos < rdata_end {
-                        let l = usize::from(pkt[pos]);
-                        pos += 1;
-                        if pos + l > rdata_end {
-                            break;
+                    if !is_goodbye {
+                        touched_instance.get_or_insert_with(|| name.clone());
+                        let mut pos = rdata_start;
+                        while pos < rdata_end {
+                            let l = usize::from(pkt[pos]);
+                            pos += 1;
+                            if pos + l > rdata_end {
+                                break;
+                            }
+                            if let Ok(entry) = std::str::from_utf8(&pkt[pos..pos + l])
+                                && let Some(val) = entry.strip_prefix("id=")
+                            {
+                                pkt_bt_id = Some(val.to_string());
+                            }
+                            pos += l;
                         }
-                        if let Ok(entry) = std::str::from_utf8(&pkt[pos..pos + l])
-                            && let Some(val) = entry.strip_prefix("id=")
-                        {
-                            pkt_bt_id = Some(val.to_string());
-                        }
-                        pos += l;
                     }
                 }
                 TYPE_A if rdlen == 4 => {
@@ -469,24 +584,60 @@ impl MdnsPeerCache {
                         pkt[rdata_start + 2],
                         pkt[rdata_start + 3],
                     ));
-                    pkt_addrs.push((name.to_ascii_lowercase(), ip));
+                    pkt_addrs.push((name.to_ascii_lowercase(), ip, cache_flush, is_goodbye));
                 }
                 TYPE_AAAA if rdlen == 16 => {
                     let octets: [u8; 16] = pkt[rdata_start..rdata_end].try_into().ok()?;
                     let ip = IpAddr::V6(Ipv6Addr::from(octets));
-                    pkt_addrs.push((name.to_ascii_lowercase(), ip));
+                    pkt_addrs.push((name.to_ascii_lowercase(), ip, cache_flush, is_goodbye));
                 }
                 _ => {}
             }
             off = rdata_end;
         }
 
-        for (host_lc, ip) in &pkt_addrs {
+        // Remove any service explicitly withdrawn by TTL=0 (unless re-announced live in this packet).
+        for gb in &goodbye_instances {
+            if touched_instance
+                .as_deref()
+                .is_none_or(|t| !t.eq_ignore_ascii_case(gb))
+            {
+                self.srv_records
+                    .retain(|e| !e.instance.eq_ignore_ascii_case(gb));
+            }
+        }
+
+        // Apply A/AAAA updates with RFC 6762 Cache-Flush (once per (host, family) per packet)
+        // and TTL=0 removals, rejecting off-subnet/global home-LAN addresses.
+        let mut flushed_families: Vec<(String, bool)> = Vec::new();
+        let mut live_addr_hosts: Vec<String> = Vec::new();
+        for (host_lc, ip, cache_flush, is_goodbye) in &pkt_addrs {
+            if *is_goodbye {
+                self.remove_host_addr(host_lc, *ip);
+                continue;
+            }
+            if !is_usable_ap_peer_ip(*ip, self.local_ipv4) {
+                continue;
+            }
+            if *cache_flush {
+                let key = (host_lc.clone(), ip.is_ipv6());
+                if !flushed_families.contains(&key) {
+                    self.flush_host_family(host_lc, ip.is_ipv6());
+                    flushed_families.push(key);
+                }
+            }
             self.insert_host_addr(host_lc, *ip);
+            if !live_addr_hosts.contains(host_lc) {
+                live_addr_hosts.push(host_lc.clone());
+            }
         }
 
         if let Some(inst) = touched_instance {
-            let idx = if let Some(pos) = self.srv_records.iter().position(|e| e.instance == inst) {
+            let idx = if let Some(pos) = self
+                .srv_records
+                .iter()
+                .position(|e| e.instance.eq_ignore_ascii_case(&inst))
+            {
                 pos
             } else {
                 if self.srv_records.len() >= 8 {
@@ -517,24 +668,19 @@ impl MdnsPeerCache {
                 return None;
             }
 
-            let mut resolved: Vec<IpAddr> = Vec::new();
-            if let Some(ref th) = target_host {
+            let raw_addrs: Vec<IpAddr> = if let Some(ref th) = target_host {
                 let th_lc = th.to_ascii_lowercase();
-                if let Some(cached) = self.get_host_addrs(&th_lc) {
-                    resolved.extend_from_slice(cached);
-                }
+                self.get_host_addrs(&th_lc)
+                    .map(|s| s.to_vec())
+                    .unwrap_or_default()
             } else {
-                for (_, ip) in &pkt_addrs {
-                    if !resolved.contains(ip) {
-                        resolved.push(*ip);
-                    }
-                }
-            }
-            if resolved.is_empty()
-                && let Some(sip) = sender_ip
-            {
-                resolved.push(sip);
-            }
+                pkt_addrs
+                    .iter()
+                    .filter(|(_, _, _, gb)| !gb)
+                    .map(|(_, ip, _, _)| *ip)
+                    .collect()
+            };
+            let resolved = self.build_peer_addrs(&raw_addrs, sender_ip);
             if resolved.is_empty() {
                 return None;
             }
@@ -546,24 +692,27 @@ impl MdnsPeerCache {
             });
         }
 
-        // If this packet only brought A/AAAA records for an already-cached SRV target, resolve it now!
-        if !pkt_addrs.is_empty() {
+        // If this packet only brought fresh A/AAAA records for an already-cached SRV target,
+        // resolve it now with sender_ip prioritized first!
+        if !live_addr_hosts.is_empty() {
             for srv in &self.srv_records {
                 if srv.port == 0 {
                     continue;
                 }
                 if let Some(ref th) = srv.target_host {
                     let th_lc = th.to_ascii_lowercase();
-                    if pkt_addrs.iter().any(|(h, _)| h == &th_lc)
+                    if live_addr_hosts.iter().any(|h| h == &th_lc)
                         && let Some(cached) = self.get_host_addrs(&th_lc)
-                        && !cached.is_empty()
                     {
-                        return Some(CarPlayCtrlPeer {
-                            instance: srv.instance.clone(),
-                            bt_id: srv.bt_id.clone(),
-                            port: srv.port,
-                            addrs: cached.to_vec(),
-                        });
+                        let resolved = self.build_peer_addrs(cached, sender_ip);
+                        if !resolved.is_empty() {
+                            return Some(CarPlayCtrlPeer {
+                                instance: srv.instance.clone(),
+                                bt_id: srv.bt_id.clone(),
+                                port: srv.port,
+                                addrs: resolved,
+                            });
+                        }
                     }
                 }
             }
@@ -576,7 +725,22 @@ impl MdnsPeerCache {
 // ── Live Multicast UDP Responder Thread ───────────────────────────────────────
 
 #[cfg(target_os = "linux")]
-fn bind_mdns_v4(if_index: u32, ipv4: Ipv4Addr) -> io::Result<UdpSocket> {
+fn bind_socket_to_device(fd: RawFd, iface: &str) {
+    if let Ok(c_iface) = CString::new(iface) {
+        let _ = unsafe {
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                c_iface.as_ptr().cast(),
+                c_iface.as_bytes_with_nul().len() as libc::socklen_t,
+            )
+        };
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bind_mdns_v4(iface: &str, if_index: u32, ipv4: Ipv4Addr) -> io::Result<UdpSocket> {
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -599,6 +763,7 @@ fn bind_mdns_v4(if_index: u32, ipv4: Ipv4Addr) -> io::Result<UdpSocket> {
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
+    bind_socket_to_device(sock.as_raw_fd(), iface);
 
     let addr = libc::sockaddr_in {
         sin_family: libc::AF_INET as libc::sa_family_t,
@@ -655,7 +820,7 @@ fn bind_mdns_v4(if_index: u32, ipv4: Ipv4Addr) -> io::Result<UdpSocket> {
 }
 
 #[cfg(target_os = "linux")]
-fn bind_mdns_v6(if_index: u32) -> io::Result<UdpSocket> {
+fn bind_mdns_v6(iface: &str, if_index: u32) -> io::Result<UdpSocket> {
     let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
@@ -685,6 +850,7 @@ fn bind_mdns_v6(if_index: u32) -> io::Result<UdpSocket> {
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
+    bind_socket_to_device(sock.as_raw_fd(), iface);
 
     let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
     addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
@@ -745,6 +911,7 @@ pub struct MdnsControl {
     boost_until: Arc<Mutex<Option<Instant>>>,
     trigger_now: Arc<AtomicBool>,
     goodbye_now: Arc<AtomicBool>,
+    clear_cache: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -757,13 +924,20 @@ impl MdnsControl {
         self.trigger_now.store(true, Ordering::SeqCst);
     }
 
-    /// Cancels any active discovery boost and schedules an immediate RFC 6762 `TTL=0` goodbye
-    /// packet so iOS `mDNSResponder` evicts our cached `_airplay._tcp` service on disconnect.
+    /// Schedules an immediate wipe of `MdnsPeerCache` inside `cprx-mdns` so stale addresses
+    /// or prior phones can never linger across disconnect/forget/phone-switch transitions.
+    pub fn clear_peer_cache(&self) {
+        self.clear_cache.store(true, Ordering::SeqCst);
+    }
+
+    /// Cancels any active discovery boost, schedules a peer-cache wipe, and sends an immediate
+    /// RFC 6762 `TTL=0` goodbye packet so iOS `mDNSResponder` evicts our cached `_airplay._tcp`.
     pub fn send_goodbye(&self) {
         if let Ok(mut g) = self.boost_until.lock() {
             *g = None;
         }
         self.trigger_now.store(false, Ordering::SeqCst);
+        self.clear_cache.store(true, Ordering::SeqCst);
         self.goodbye_now.store(true, Ordering::SeqCst);
     }
 }
@@ -784,10 +958,12 @@ where
     let boost_until = Arc::new(Mutex::new(Some(Instant::now() + Duration::from_secs(12))));
     let trigger_now = Arc::new(AtomicBool::new(false));
     let goodbye_now = Arc::new(AtomicBool::new(false));
+    let clear_cache = Arc::new(AtomicBool::new(false));
     let ctl = MdnsControl {
         boost_until: Arc::clone(&boost_until),
         trigger_now: Arc::clone(&trigger_now),
         goodbye_now: Arc::clone(&goodbye_now),
+        clear_cache: Arc::clone(&clear_cache),
     };
 
     thread::Builder::new()
@@ -811,11 +987,13 @@ where
 
             let mut cur_if_index = info.if_index;
             let mut cur_ipv4 = info.ipv4;
+            let mut cur_ipv4_subnet = info.ipv4_subnet();
             let mut cur_ipv6 = info.ipv6_link_local;
             // Only bind sock_v6 once a non-tentative fe80:: address actually exists; re-bind below
             // the instant fe80:: transitions from None -> Some (fixes cold-boot IPv6 deaf bug!).
-            let mut sock_v6 = cur_ipv6.and_then(|_| bind_mdns_v6(cur_if_index).ok());
-            let mut sock_v4 = cur_ipv4.and_then(|v4| bind_mdns_v4(cur_if_index, v4).ok());
+            let mut sock_v6 = cur_ipv6.and_then(|_| bind_mdns_v6(&cfg.iface, cur_if_index).ok());
+            let mut sock_v4 =
+                cur_ipv4.and_then(|v4| bind_mdns_v4(&cfg.iface, cur_if_index, v4).ok());
 
             let mcast_v4 = SocketAddr::V4(SocketAddrV4::new(MDNS_MCAST_V4, MDNS_PORT));
             let mut mcast_v6 =
@@ -847,10 +1025,12 @@ where
                     }
                 };
 
-            // Immediate announcement + `_carplay-ctrl` query at t=0
-            send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+            // Immediate announcement + `_carplay-ctrl` query at t=0 (only when idle/allowed)
+            if is_idle() {
+                send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+            }
             on_announced(&info);
-            send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
 
             let mut burst_origin = Instant::now();
             let mut burst_idx: usize = 0;
@@ -861,6 +1041,7 @@ where
             let mut last_ctrl_query = Instant::now();
             let mut last_ctrl_announce: Option<Instant> = None;
             let mut peer_cache = MdnsPeerCache::default();
+            peer_cache.set_local_ipv4(cur_ipv4_subnet);
             let mut buf = [0u8; 2048];
 
             while !stop.load(Ordering::Relaxed) {
@@ -871,6 +1052,9 @@ where
                     .and_then(|g| *g)
                     .is_some_and(|until| now < until);
 
+                if clear_cache.swap(false, Ordering::SeqCst) {
+                    peer_cache.clear();
+                }
                 if goodbye_now.swap(false, Ordering::SeqCst) {
                     send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, true);
                 }
@@ -980,14 +1164,16 @@ where
                             ));
                         }
                         cur_ipv4 = fresh.ipv4;
+                        cur_ipv4_subnet = fresh.ipv4_subnet();
+                        peer_cache.set_local_ipv4(cur_ipv4_subnet);
                         cur_ipv6 = fresh.ipv6_link_local;
                         if (sock_v4.is_none() || if_changed)
                             && let Some(v4) = cur_ipv4
                         {
-                            sock_v4 = bind_mdns_v4(cur_if_index, v4).ok();
+                            sock_v4 = bind_mdns_v4(&cfg.iface, cur_if_index, v4).ok();
                         }
                         if (sock_v6.is_none() || v6_changed || if_changed) && cur_ipv6.is_some() {
-                            sock_v6 = bind_mdns_v6(cur_if_index).ok();
+                            sock_v6 = bind_mdns_v6(&cfg.iface, cur_if_index).ok();
                         }
                         if is_idle() {
                             send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
@@ -1156,7 +1342,7 @@ mod tests {
         assert_eq!(peer1.port, 50867);
         assert_eq!(peer1.addrs, vec![sender]);
 
-        // Packet 2: AAAA arrives separately -> updates resolved peer with advertised IPv6!
+        // Packet 2: AAAA arrives separately -> keeps live sender_ip first AND includes advertised IPv6!
         let ip6 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0xaa, 0xbb, 0xcc, 0xdd);
         let mut ans2 = Vec::new();
         push_rr(
@@ -1174,6 +1360,159 @@ mod tests {
             .ingest(&pkt2, Some(sender))
             .expect("resolve via cached SRV + AAAA");
         assert_eq!(peer2.port, 50867);
-        assert_eq!(peer2.addrs, vec![IpAddr::V6(ip6)]);
+        assert_eq!(peer2.addrs, vec![sender, IpAddr::V6(ip6)]);
+    }
+
+    #[test]
+    fn mdns_peer_cache_rejects_stale_home_lan_addrs_honors_cache_flush_and_srv_port_update() {
+        let mut cache = MdnsPeerCache::default();
+        cache.set_local_ipv4(Some((
+            Ipv4Addr::new(192, 168, 100, 1),
+            Ipv4Addr::new(255, 255, 255, 0),
+        )));
+
+        let inst = "iPhone._carplay-ctrl._tcp.local";
+        let host = "iPhone.local";
+        let stale_fe80 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x0011, 0x0022, 0x0033, 0x0044);
+        let stale_ula = Ipv6Addr::new(0xfd00, 0x1234, 0x0200, 0, 0x0001, 0x0002, 0x0003, 0x0004);
+        let stale_globals = [
+            Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1),
+            Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 2),
+            Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 3),
+            Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 4),
+            Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 5),
+        ];
+        let stale_v4 = Ipv4Addr::new(10, 20, 30, 40);
+        let live_fe80 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0x00aa, 0x00bb, 0x00cc, 0x00dd);
+        let live_v4 = Ipv4Addr::new(192, 168, 100, 103);
+
+        // Packet 1: reproduces an 8-stale-home-LAN-IP announcement received from live AP fe80::
+        let mut ans1 = Vec::new();
+        let mut srv1 = vec![0, 0, 0, 0];
+        srv1.extend_from_slice(&51284u16.to_be_bytes());
+        push_dns_name(&mut srv1, host);
+        push_rr(&mut ans1, inst, TYPE_SRV, CLASS_IN_FLUSH, 120, &srv1);
+        push_rr(
+            &mut ans1,
+            host,
+            TYPE_AAAA,
+            CLASS_IN,
+            120,
+            &stale_fe80.octets(),
+        );
+        push_rr(
+            &mut ans1,
+            host,
+            TYPE_AAAA,
+            CLASS_IN,
+            120,
+            &stale_ula.octets(),
+        );
+        for g in &stale_globals {
+            push_rr(&mut ans1, host, TYPE_AAAA, CLASS_IN, 120, &g.octets());
+        }
+        push_rr(&mut ans1, host, TYPE_A, CLASS_IN, 120, &stale_v4.octets());
+
+        let mut pkt1 = vec![0, 0, 0x84, 0x00, 0, 0, 0, 9, 0, 0, 0, 0];
+        pkt1.extend_from_slice(&ans1);
+        let peer1 = cache
+            .ingest(&pkt1, Some(IpAddr::V6(live_fe80)))
+            .expect("peer1 must resolve");
+        assert_eq!(peer1.port, 51284);
+        // Live AP sender_ip MUST be attempt #1; ULA, 5x global IPv6, and off-subnet IPv4 MUST be dropped!
+        assert_eq!(
+            peer1.addrs,
+            vec![IpAddr::V6(live_fe80), IpAddr::V6(stale_fe80)]
+        );
+
+        // Packet 2: RFC 6762 CACHE_FLUSH AAAA + A + SRV port update (51284 -> 51286)
+        let mut ans2 = Vec::new();
+        let mut srv2 = vec![0, 0, 0, 0];
+        srv2.extend_from_slice(&51286u16.to_be_bytes());
+        push_dns_name(&mut srv2, host);
+        push_rr(&mut ans2, inst, TYPE_SRV, CLASS_IN_FLUSH, 120, &srv2);
+        push_rr(
+            &mut ans2,
+            host,
+            TYPE_AAAA,
+            CLASS_IN_FLUSH,
+            120,
+            &live_fe80.octets(),
+        );
+        push_rr(
+            &mut ans2,
+            host,
+            TYPE_A,
+            CLASS_IN_FLUSH,
+            120,
+            &live_v4.octets(),
+        );
+        let mut pkt2 = vec![0, 0, 0x84, 0x00, 0, 0, 0, 3, 0, 0, 0, 0];
+        pkt2.extend_from_slice(&ans2);
+        let peer2 = cache
+            .ingest(&pkt2, Some(IpAddr::V6(live_fe80)))
+            .expect("peer2 must resolve");
+        assert_eq!(peer2.port, 51286);
+        // Stale fe80::14ac MUST be evicted by CACHE_FLUSH, leaving ONLY live wlan0 addresses!
+        assert_eq!(
+            peer2.addrs,
+            vec![IpAddr::V6(live_fe80), IpAddr::V4(live_v4)]
+        );
+
+        // Packet 3: TTL=0 goodbye for SRV withdraws peer cleanly!
+        let mut ans3 = Vec::new();
+        push_rr(&mut ans3, inst, TYPE_SRV, CLASS_IN_FLUSH, 0, &srv2);
+        let mut pkt3 = vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+        pkt3.extend_from_slice(&ans3);
+        assert!(cache.ingest(&pkt3, Some(IpAddr::V6(live_fe80))).is_none());
+    }
+
+    #[test]
+    fn mdns_peer_cache_evicts_oldest_at_cap_and_removes_ttl_zero_addrs() {
+        let mut cache = MdnsPeerCache::default();
+        let inst = "Phone._carplay-ctrl._tcp.local";
+        let host = "Phone.local";
+
+        // Insert SRV + 8 distinct link-local addresses without CACHE_FLUSH
+        let mut ans = Vec::new();
+        let mut srv = vec![0, 0, 0, 0];
+        srv.extend_from_slice(&50001u16.to_be_bytes());
+        push_dns_name(&mut srv, host);
+        push_rr(&mut ans, inst, TYPE_SRV, CLASS_IN, 120, &srv);
+        for i in 1u16..=8 {
+            let ip = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, i);
+            push_rr(&mut ans, host, TYPE_AAAA, CLASS_IN, 120, &ip.octets());
+        }
+        let mut pkt = vec![0, 0, 0x84, 0x00, 0, 0, 0, 9, 0, 0, 0, 0];
+        pkt.extend_from_slice(&ans);
+        let p1 = cache.ingest(&pkt, None).unwrap();
+        assert_eq!(p1.addrs.len(), 8);
+
+        // 9th usable address MUST evict oldest (::1) instead of being dropped!
+        let ip9 = Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 9);
+        let mut ans2 = Vec::new();
+        push_rr(&mut ans2, host, TYPE_AAAA, CLASS_IN, 120, &ip9.octets());
+        let mut pkt2 = vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+        pkt2.extend_from_slice(&ans2);
+        let p2 = cache.ingest(&pkt2, None).unwrap();
+        assert_eq!(p2.addrs.len(), 8);
+        assert_eq!(p2.addrs[0], IpAddr::V6(ip9));
+        assert!(
+            !p2.addrs
+                .contains(&IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1)))
+        );
+
+        // TTL=0 on ip9 removes it cleanly
+        let mut ans3 = Vec::new();
+        push_rr(&mut ans3, host, TYPE_AAAA, CLASS_IN, 0, &ip9.octets());
+        let mut pkt3 = vec![0, 0, 0x84, 0x00, 0, 0, 0, 1, 0, 0, 0, 0];
+        pkt3.extend_from_slice(&ans3);
+        let _ = cache.ingest(&pkt3, None);
+        assert!(
+            !cache
+                .get_host_addrs("phone.local")
+                .unwrap()
+                .contains(&IpAddr::V6(ip9))
+        );
     }
 }

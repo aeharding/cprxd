@@ -11,6 +11,7 @@ pub struct IfaceNetInfo {
     pub if_index: u32,
     pub mac: [u8; 6],
     pub ipv4: Option<Ipv4Addr>,
+    pub ipv4_netmask: Option<Ipv4Addr>,
     pub ipv6_link_local: Option<Ipv6Addr>,
 }
 
@@ -20,6 +21,15 @@ impl IfaceNetInfo {
             "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
             self.mac[0], self.mac[1], self.mac[2], self.mac[3], self.mac[4], self.mac[5]
         )
+    }
+
+    pub fn ipv4_subnet(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
+        self.ipv4.map(|ip| {
+            (
+                ip,
+                self.ipv4_netmask.unwrap_or(Ipv4Addr::new(255, 255, 255, 0)),
+            )
+        })
     }
 }
 
@@ -84,45 +94,69 @@ pub fn query_iface(iface: &str) -> IfaceNetInfo {
         .and_then(|s| parse_proc_if_inet6(&s, iface))
         .map(|(ip, _)| ip);
 
-    let ipv4 = query_iface_ipv4(iface);
+    let (ipv4, ipv4_netmask) = query_iface_ipv4(iface);
 
     IfaceNetInfo {
         iface: iface.to_string(),
         if_index,
         mac,
         ipv4,
+        ipv4_netmask,
         ipv6_link_local,
     }
 }
 
 #[cfg(target_os = "linux")]
-fn query_iface_ipv4(iface: &str) -> Option<Ipv4Addr> {
+fn query_iface_ipv4(iface: &str) -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
     if iface.len() >= libc::IFNAMSIZ {
-        return None;
+        return (None, None);
     }
     let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     if fd < 0 {
-        return None;
+        return (None, None);
     }
     let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
     for (i, &b) in iface.as_bytes().iter().enumerate() {
         ifr.ifr_name[i] = b as libc::c_char;
     }
     let rc = unsafe { libc::ioctl(fd, libc::SIOCGIFADDR as _, &mut ifr) };
+    let ip = if rc >= 0 {
+        let sa = unsafe {
+            &*(&ifr.ifr_ifru.ifru_addr as *const libc::sockaddr as *const libc::sockaddr_in)
+        };
+        Some(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)))
+    } else {
+        None
+    };
+
+    let mask = if ip.is_some() {
+        let mut ifr_mask: libc::ifreq = unsafe { std::mem::zeroed() };
+        for (i, &b) in iface.as_bytes().iter().enumerate() {
+            ifr_mask.ifr_name[i] = b as libc::c_char;
+        }
+        let rc_m = unsafe { libc::ioctl(fd, libc::SIOCGIFNETMASK as _, &mut ifr_mask) };
+        if rc_m >= 0 {
+            let sa = unsafe {
+                &*(&ifr_mask.ifr_ifru.ifru_addr as *const libc::sockaddr
+                    as *const libc::sockaddr_in)
+            };
+            Some(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     unsafe {
         libc::close(fd);
     }
-    if rc < 0 {
-        return None;
-    }
-    let sa =
-        unsafe { &*(&ifr.ifr_ifru.ifru_addr as *const libc::sockaddr as *const libc::sockaddr_in) };
-    Some(Ipv4Addr::from(u32::from_be(sa.sin_addr.s_addr)))
+    (ip, mask)
 }
 
 #[cfg(not(target_os = "linux"))]
-fn query_iface_ipv4(_iface: &str) -> Option<Ipv4Addr> {
-    None
+fn query_iface_ipv4(_iface: &str) -> (Option<Ipv4Addr>, Option<Ipv4Addr>) {
+    (None, None)
 }
 
 #[cfg(test)]

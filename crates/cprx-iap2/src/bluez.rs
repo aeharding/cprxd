@@ -7,9 +7,10 @@ use std::time::{Duration, Instant};
 
 /// Maximum synchronous wait for BlueZ `Device1.Connected=false` after `WifiCredentialsSent`
 /// so `LMP_DETACH` completes over the air while `bt_coex_state=1` is still enabled.
-/// Real i.MX6 + WL12xx `Device1.Disconnect()` teardown regularly takes 380–550 ms; 1,200 ms
-/// avoids premature D-Bus reply timeouts while still returning immediately once `Connected=false`.
-pub const POST_WIFI_DISCONNECT_WAIT: Duration = Duration::from_millis(1_200);
+/// Real dual-radio `Device1.Disconnect()` teardown can take 380–1,200+ ms under 2.4 GHz
+/// contention; `2,000 ms` gives safe headroom against premature D-Bus reply timeouts while still
+/// returning immediately once `Connected=false`.
+pub const POST_WIFI_DISCONNECT_WAIT: Duration = Duration::from_millis(2_000);
 pub const BT_DISCONNECT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 /// Settle window after `Device1.Connected=true` before firing an outbound `ConnectProfile` page,
 /// letting SSP/SDP and iPhone's inbound RFCOMM ch 19 connection win without RFCOMM glare.
@@ -278,9 +279,13 @@ impl BluezOwnerTracker {
 }
 
 /// Returns `true` if a BlueZ `Device1.Disconnect()` D-Bus error indicates the peer ACL is
-/// already disconnected or absent.
+/// already disconnected or the `Device1` object was removed concurrently (e.g. during Forget).
 pub fn is_already_disconnected_dbus_err(msg: &str) -> bool {
-    msg.contains("NotConnected") || msg.contains("DoesNotExist") || msg.contains("UnknownObject")
+    msg.contains("NotConnected")
+        || msg.contains("DoesNotExist")
+        || msg.contains("UnknownObject")
+        || msg.contains("doesn't exist")
+        || msg.contains("No such interface")
 }
 
 /// Returns `true` if a BlueZ `RegisterProfile` / `RegisterAgent` D-Bus error is
@@ -947,6 +952,20 @@ pub mod dbus_impl {
             self.request_disconnect(mac, clear_cache);
         }
 
+        /// Arms user-disconnect suppression & defers outbound paging WITHOUT issuing a blind
+        /// `Device1.Disconnect()` against `last_connected_mac` / `bt-last.txt` (used when
+        /// `DisconnectSession { bt_mac: None }` tears down a Wi-Fi CarPlay session whose BT MAC
+        /// is unmapped or during an open pairing window so an unrelated phone's BT ACL is never killed).
+        pub fn suppress_user_disconnect_without_acl_drop(&self, preserve_pairing_bound: bool) {
+            let now = Instant::now();
+            if let Ok(mut h) = self.disconnect_hold.lock() {
+                h.arm_user_disconnect(None, now, preserve_pairing_bound, true);
+            }
+            if let Ok(mut pg) = self.pager.lock() {
+                pg.defer_at_least(now, Duration::from_secs(2));
+            }
+        }
+
         /// Handles `ClearPairings` (and `ForgetDevice` when removing the last remaining pairing):
         /// clears `bt-last.txt`, in-memory `last_connected_mac`, and all suppression state
         /// WITHOUT arming a blank `(user_disconnected=true, suppressed_mac=None)` trap that would
@@ -1022,7 +1041,7 @@ pub mod dbus_impl {
             }
         };
         let dbus_timeout = timeout
-            .max(Duration::from_millis(1_200))
+            .max(Duration::from_millis(2_000))
             .min(Duration::from_secs(3));
         let dev_proxy = conn.with_proxy("org.bluez", &dev_path, dbus_timeout);
         if let Err(e) = dev_proxy.method_call::<(), _, _, _>("org.bluez.Device1", "Disconnect", ())
@@ -2455,6 +2474,23 @@ mod tests {
         assert!(!is_bluez_already_exists_err(
             Some("org.bluez.Error.Failed"),
             "Operation failed"
+        ));
+    }
+
+    #[test]
+    fn post_wifi_disconnect_wait_and_device_removed_dbus_error_classification() {
+        assert_eq!(POST_WIFI_DISCONNECT_WAIT, Duration::from_millis(2_000));
+        assert!(is_already_disconnected_dbus_err(
+            "Method \"Disconnect\" with signature \"\" on interface \"org.bluez.Device1\" doesn't exist"
+        ));
+        assert!(is_already_disconnected_dbus_err(
+            "No such interface 'org.bluez.Device1' on object at path /org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF"
+        ));
+        assert!(is_already_disconnected_dbus_err(
+            "org.bluez.Error.NotConnected"
+        ));
+        assert!(!is_already_disconnected_dbus_err(
+            "Did not receive a reply. Possible causes include: the reply timeout expired"
         ));
     }
 }

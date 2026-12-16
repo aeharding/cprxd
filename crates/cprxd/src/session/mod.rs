@@ -34,7 +34,10 @@ use cprx_media::mixer::AudioMixerHandle;
 use cprx_media::rtp_audio::RtpAudioStreamHandle;
 use cprx_media::screen::ScreenStreamHandle;
 use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
+use cprx_rtsp::mdns::CarPlayCtrlPeer;
+use cprx_rtsp::rtsp_wire::normalize_ip;
 use cprx_rtsp::server::ActiveSessionControl;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
@@ -43,6 +46,148 @@ use std::time::{Duration, Instant};
 type InfoCacheEntry = ((bool, String, String, String, u32), Vec<u8>);
 
 pub const DEFAULT_PAIRING_MODE_TIMEOUT: Duration = Duration::from_secs(180);
+/// Authorization window after a fresh Bluetooth iAP2 `AclConnected` / `WifiCredentialsSent`
+/// during which `POST /pair-setup` (creating a new HAP pairing) is permitted over Wi-Fi.
+/// Prevents forgotten phones lingering on the AP from silently re-pairing without Bluetooth!
+pub const BT_HANDOFF_AUTH_WINDOW: Duration = Duration::from_secs(90);
+/// Affinity window for an explicit `ConnectSession { bt_mac: Some(mac) }` or post-creds handoff
+/// preventing a different phone lingering on Wi-Fi from hijacking the connect attempt.
+pub const CONNECT_TARGET_WINDOW: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Debug)]
+struct SuppressedPeer {
+    bt_mac: Option<String>,
+    controller_id: Option<String>,
+    peer_ips: Vec<IpAddr>,
+}
+
+impl SuppressedPeer {
+    fn matches_mac_or_cid(&self, bt_mac: Option<&str>, controller_id: Option<&str>) -> bool {
+        (bt_mac.is_some() && self.bt_mac.as_deref() == bt_mac)
+            || match (self.controller_id.as_deref(), controller_id) {
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+                _ => false,
+            }
+    }
+
+    fn add_ip(&mut self, ip: IpAddr) {
+        if !self.peer_ips.contains(&ip) {
+            while self.peer_ips.len() >= 8 {
+                self.peer_ips.remove(0);
+            }
+            self.peer_ips.push(ip);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ConnectTarget {
+    bt_mac: String,
+    deadline: Instant,
+    #[allow(dead_code)]
+    wifi_creds_sent: bool,
+}
+
+#[derive(Default)]
+struct PeerAccessPolicy {
+    bt_handoff_auth_until: Option<Instant>,
+    suppressed_peers: Vec<SuppressedPeer>,
+    connect_target: Option<ConnectTarget>,
+}
+
+impl PeerAccessPolicy {
+    fn prune_expired(&mut self) {
+        if self
+            .bt_handoff_auth_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.bt_handoff_auth_until = None;
+        }
+        if self
+            .connect_target
+            .as_ref()
+            .is_some_and(|t| Instant::now() >= t.deadline)
+        {
+            self.connect_target = None;
+        }
+    }
+
+    fn has_bt_handoff_auth(&self) -> bool {
+        self.bt_handoff_auth_until
+            .is_some_and(|until| Instant::now() < until)
+    }
+
+    fn active_connect_target(&self) -> Option<&ConnectTarget> {
+        self.connect_target
+            .as_ref()
+            .filter(|t| Instant::now() < t.deadline)
+    }
+
+    fn record_suppressed(
+        &mut self,
+        bt_mac: Option<String>,
+        controller_id: Option<String>,
+        peer_ip: Option<IpAddr>,
+    ) {
+        if bt_mac.is_none() && controller_id.is_none() && peer_ip.is_none() {
+            return;
+        }
+        let norm_ip = peer_ip.map(normalize_ip);
+        if let Some(existing) = self.suppressed_peers.iter_mut().find(|p| {
+            p.matches_mac_or_cid(bt_mac.as_deref(), controller_id.as_deref())
+                || norm_ip.is_some_and(|ip| p.peer_ips.contains(&ip))
+        }) {
+            if bt_mac.is_some() {
+                existing.bt_mac = bt_mac;
+            }
+            if controller_id.is_some() {
+                existing.controller_id = controller_id;
+            }
+            if let Some(ip) = norm_ip {
+                existing.add_ip(ip);
+            }
+            return;
+        }
+        while self.suppressed_peers.len() >= 16 {
+            self.suppressed_peers.remove(0);
+        }
+        let mut peer_ips = Vec::new();
+        if let Some(ip) = norm_ip {
+            peer_ips.push(ip);
+        }
+        self.suppressed_peers.push(SuppressedPeer {
+            bt_mac,
+            controller_id,
+            peer_ips,
+        });
+    }
+
+    fn release_peer(&mut self, bt_mac: Option<&str>, controller_id: Option<&str>) {
+        self.suppressed_peers
+            .retain(|p| !p.matches_mac_or_cid(bt_mac, controller_id));
+    }
+
+    fn is_bt_mac_suppressed(&self, bt_mac: &str) -> bool {
+        self.suppressed_peers
+            .iter()
+            .any(|p| p.bt_mac.as_deref() == Some(bt_mac))
+    }
+
+    fn is_controller_suppressed(&self, controller_id: &str) -> bool {
+        self.suppressed_peers.iter().any(|p| {
+            p.controller_id
+                .as_deref()
+                .is_some_and(|c| c.eq_ignore_ascii_case(controller_id))
+        })
+    }
+
+    fn is_ip_suppressed(&self, ip: IpAddr) -> bool {
+        let norm = normalize_ip(ip);
+        self.suppressed_peers
+            .iter()
+            .any(|p| p.peer_ips.contains(&norm))
+    }
+}
 
 #[derive(Default)]
 struct PostCredsRfcommState {
@@ -148,6 +293,8 @@ pub struct SharedRuntimeState {
     pub(crate) post_creds_rfcomm: PostCredsRfcommWaiter,
     disconnect_cmd_active: AtomicBool,
     user_disconnected: AtomicBool,
+    peer_access: Mutex<PeerAccessPolicy>,
+    active_session_peer: Mutex<Option<(String, IpAddr)>>,
     last_suppress_log: Mutex<Option<Instant>>,
     live_device_name: Mutex<Option<String>>,
     phone_time: Mutex<PhoneTimeTracker>,
@@ -213,6 +360,8 @@ impl SharedRuntimeState {
             post_creds_rfcomm: PostCredsRfcommWaiter::default(),
             disconnect_cmd_active: AtomicBool::new(false),
             user_disconnected: AtomicBool::new(false),
+            peer_access: Mutex::new(PeerAccessPolicy::default()),
+            active_session_peer: Mutex::new(None),
             last_suppress_log: Mutex::new(None),
             live_device_name: Mutex::new(None),
             phone_time: Mutex::new(PhoneTimeTracker::default()),
@@ -253,15 +402,281 @@ impl SharedRuntimeState {
     }
 
     /// Records the most recently active Bluetooth peer MAC so the subsequent HAP Pair-Verify
-    /// can persist a 1:1 `bt_mac -> controller_id` mapping in `bt-controller-map.txt`.
+    /// can persist a 1:1 `bt_mac -> controller_id` mapping in `bt-controller-map.txt`, AND arms
+    /// the bounded BT handoff authorization window allowing `POST /pair-setup` for this phone.
     #[allow(dead_code)]
     pub fn record_bt_peer_mac(&self, peer_mac: &str) {
         let Some(bytes) = parse_mac(peer_mac) else {
             return;
         };
+        let norm = format_mac(&bytes);
         if let Ok(mut g) = self.last_bt_peer_mac.lock() {
-            *g = Some((format_mac(&bytes), Instant::now()));
+            *g = Some((norm.clone(), Instant::now()));
         }
+        let mapped_cid = self.lookup_controller_for_mac(&norm);
+        if let Ok(mut policy) = self.peer_access.lock() {
+            policy.prune_expired();
+            policy.release_peer(Some(&norm), mapped_cid.as_deref());
+            policy.bt_handoff_auth_until = Some(Instant::now() + BT_HANDOFF_AUTH_WINDOW);
+            if let Some(ref mut target) = policy.connect_target
+                && target.bt_mac == norm
+            {
+                target.deadline = Instant::now() + CONNECT_TARGET_WINDOW;
+            }
+        }
+    }
+
+    pub fn lookup_mac_for_controller(&self, controller_id: &str) -> Option<String> {
+        let map_path = map_path_for_homekit(&self.cfg.homekit_path);
+        let _guard = self.bt_controller_map_lock.lock().ok()?;
+        let map = BtControllerMap::load(&map_path).ok()?;
+        map.lookup_mac_for_controller(controller_id)
+    }
+
+    pub fn lookup_controller_for_mac(&self, bt_mac: &str) -> Option<String> {
+        let map_path = map_path_for_homekit(&self.cfg.homekit_path);
+        let _guard = self.bt_controller_map_lock.lock().ok()?;
+        let map = BtControllerMap::load(&map_path).ok()?;
+        map.lookup_by_mac(bt_mac)
+    }
+
+    /// Returns `true` iff at least one paired controller in `PairingStore` is NOT currently
+    /// suppressed (so displacing the sole paired phone via "Pair New Phone" leaves 0 eligible
+    /// paired controllers until a fresh BT handoff arrives or the user explicitly reconnects it).
+    pub fn has_eligible_paired_controllers(&self) -> bool {
+        let cids = self
+            .store
+            .lock()
+            .map(|s| s.controller_ids())
+            .unwrap_or_default();
+        if cids.is_empty() {
+            return false;
+        }
+        self.peer_access
+            .lock()
+            .map(|p| cids.iter().any(|cid| !p.is_controller_suppressed(cid)))
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` iff `POST /pair-setup` (creating a new HAP controller pairing) is authorized:
+    /// requires an active fresh BT iAP2 handoff window and no active pairing/disconnect suppression.
+    pub fn is_pair_setup_allowed(&self) -> bool {
+        if self.is_mdns_autoconnect_suppressed() {
+            return false;
+        }
+        self.peer_access
+            .lock()
+            .map(|p| p.has_bt_handoff_auth())
+            .unwrap_or(false)
+    }
+
+    /// Returns `true` when `cprx-mdns` should actively advertise `_airplay._tcp` and browse for
+    /// `_carplay-ctrl._tcp` peers: requires idle session, no global suppression, AND either at
+    /// least one unsuppressed paired HAP controller or an active fresh BT iAP2 handoff window.
+    #[allow(dead_code)]
+    pub fn can_advertise_mdns(&self) -> bool {
+        !self.session_ctl.is_active()
+            && !self.is_mdns_autoconnect_suppressed()
+            && (self.has_eligible_paired_controllers() || self.is_pair_setup_allowed())
+    }
+
+    pub fn record_active_session_peer(&self, controller_id: &str, peer_ip: IpAddr) {
+        if let Ok(mut g) = self.active_session_peer.lock() {
+            *g = Some((controller_id.to_string(), normalize_ip(peer_ip)));
+        }
+    }
+
+    pub fn active_session_peer(&self) -> Option<(String, IpAddr)> {
+        self.active_session_peer.lock().ok().and_then(|g| g.clone())
+    }
+
+    pub fn clear_active_session_peer(&self) {
+        if let Ok(mut g) = self.active_session_peer.lock() {
+            *g = None;
+        }
+    }
+
+    pub fn consume_bt_handoff_on_session_live(&self) {
+        if let Ok(mut policy) = self.peer_access.lock() {
+            policy.bt_handoff_auth_until = None;
+            policy.connect_target = None;
+        }
+    }
+
+    pub fn record_peer_disconnected(
+        &self,
+        bt_mac: Option<String>,
+        controller_id: Option<String>,
+        peer_ip: Option<IpAddr>,
+    ) {
+        if let Ok(mut policy) = self.peer_access.lock() {
+            policy.prune_expired();
+            policy.bt_handoff_auth_until = None;
+            policy.connect_target = None;
+            policy.record_suppressed(bt_mac, controller_id, peer_ip);
+        }
+    }
+
+    pub fn record_peer_forgotten(
+        &self,
+        bt_mac: Option<String>,
+        controller_id: Option<String>,
+        peer_ip: Option<IpAddr>,
+    ) {
+        if let Ok(mut policy) = self.peer_access.lock() {
+            policy.prune_expired();
+            policy.bt_handoff_auth_until = None;
+            policy.connect_target = None;
+            policy.record_suppressed(bt_mac, controller_id, peer_ip);
+        }
+    }
+
+    pub fn on_clear_pairings_access_policy(&self) {
+        if let Ok(mut policy) = self.peer_access.lock() {
+            policy.bt_handoff_auth_until = None;
+            policy.connect_target = None;
+            policy.suppressed_peers.clear();
+        }
+    }
+
+    pub fn begin_targeted_connect(&self, norm_bt_mac: &str, mapped_cid: Option<&str>) {
+        if let Ok(mut policy) = self.peer_access.lock() {
+            policy.prune_expired();
+            policy.release_peer(Some(norm_bt_mac), mapped_cid);
+            policy.connect_target = Some(ConnectTarget {
+                bt_mac: norm_bt_mac.to_string(),
+                deadline: Instant::now() + CONNECT_TARGET_WINDOW,
+                wifi_creds_sent: false,
+            });
+        }
+    }
+
+    pub fn clear_all_peer_suppressions(&self) {
+        if let Ok(mut policy) = self.peer_access.lock() {
+            policy.suppressed_peers.clear();
+            policy.connect_target = None;
+        }
+    }
+
+    pub fn is_peer_ip_suppressed(&self, peer_ip: IpAddr) -> bool {
+        self.peer_access
+            .lock()
+            .map(|p| p.is_ip_suppressed(peer_ip))
+            .unwrap_or(false)
+    }
+
+    #[allow(dead_code)]
+    pub fn has_suppressed_peers(&self) -> bool {
+        self.peer_access
+            .lock()
+            .map(|p| !p.suppressed_peers.is_empty())
+            .unwrap_or(false)
+    }
+
+    #[allow(dead_code)]
+    pub fn active_connect_target_bt_mac(&self) -> Option<String> {
+        self.peer_access
+            .lock()
+            .ok()
+            .and_then(|p| p.active_connect_target().map(|t| t.bt_mac.clone()))
+    }
+
+    /// Returns `true` iff `_carplay-ctrl._tcp` peer `peer` is permitted to trigger Wi-Fi coex
+    /// transition and outbound `/ctrl-int/1/connect` invitation.
+    #[allow(dead_code)]
+    pub fn should_invite_mdns_peer(&self, peer: &CarPlayCtrlPeer) -> bool {
+        if self.session_ctl.is_active() || self.is_mdns_autoconnect_suppressed() {
+            return false;
+        }
+        let paired_cids = self
+            .store
+            .lock()
+            .map(|s| s.controller_ids())
+            .unwrap_or_default();
+        let peer_bt_mac = peer
+            .bt_id
+            .as_deref()
+            .and_then(parse_mac)
+            .map(|b| format_mac(&b));
+
+        let Ok(mut policy) = self.peer_access.lock() else {
+            return false;
+        };
+        policy.prune_expired();
+
+        let has_eligible_paired = paired_cids
+            .iter()
+            .any(|cid| !policy.is_controller_suppressed(cid));
+        if !has_eligible_paired && !policy.has_bt_handoff_auth() {
+            return false;
+        }
+
+        if let Some(target) = policy.active_connect_target() {
+            if let Some(ref bt_mac) = peer_bt_mac {
+                return bt_mac == &target.bt_mac;
+            }
+            if peer.addrs.iter().any(|&ip| policy.is_ip_suppressed(ip)) {
+                return false;
+            }
+            // While paging a specific target phone over BT (before WifiCredentialsSent) and
+            // another phone is explicitly suppressed, refuse unidentified mDNS peers so a
+            // disconnected phone still on Wi-Fi cannot hijack BT coex or the invite slot.
+            if !target.wifi_creds_sent && !policy.suppressed_peers.is_empty() {
+                return false;
+            }
+            return true;
+        }
+
+        if let Some(ref bt_mac) = peer_bt_mac
+            && policy.is_bt_mac_suppressed(bt_mac)
+        {
+            return false;
+        }
+        !peer.addrs.iter().any(|&ip| policy.is_ip_suppressed(ip))
+    }
+
+    /// Validates a HAP Pair-Verify authenticated `controller_id` from `peer_ip` before M4 is sent.
+    /// Rejects explicitly disconnected/forgotten controllers or non-target phones during a targeted
+    /// `ConnectSession`, recording `peer_ip` as suppressed and restoring BT coex if idle.
+    pub fn should_allow_verified_controller(&self, controller_id: &str, peer_ip: IpAddr) -> bool {
+        let norm_ip = normalize_ip(peer_ip);
+        let mapped_mac = self.lookup_mac_for_controller(controller_id);
+        let rejection = {
+            let Ok(mut policy) = self.peer_access.lock() else {
+                return false;
+            };
+            policy.prune_expired();
+            let target_mac = policy.active_connect_target().map(|t| t.bt_mac.clone());
+            let mismatch_target = target_mac
+                .as_deref()
+                .is_some_and(|t| mapped_mac.as_deref().is_some_and(|m| m != t));
+            let suppressed_cid = policy.is_controller_suppressed(controller_id);
+            let suppressed_mac = mapped_mac
+                .as_deref()
+                .is_some_and(|m| policy.is_bt_mac_suppressed(m));
+            if mismatch_target || suppressed_cid || suppressed_mac {
+                policy.record_suppressed(
+                    mapped_mac.clone(),
+                    Some(controller_id.to_string()),
+                    Some(norm_ip),
+                );
+                Some((target_mac, mismatch_target, suppressed_cid, suppressed_mac))
+            } else {
+                None
+            }
+        };
+
+        if let Some((target_mac, mismatch_target, suppressed_cid, suppressed_mac)) = rejection {
+            cprx_life!(
+                "PEER_RECONNECT_REJECTED",
+                "controller_id={controller_id} peer_ip={norm_ip} mapped_mac={mapped_mac:?} target_mac={target_mac:?} mismatch_target={mismatch_target} suppressed_cid={suppressed_cid} suppressed_mac={suppressed_mac}"
+            );
+            if !self.session_ctl.is_active() {
+                self.restore_bt_coex("peer_suppressed");
+            }
+            return false;
+        }
+        true
     }
 
     /// Associates a HAP-verified `controller_id` with its Bluetooth peer MAC in
@@ -424,6 +839,15 @@ impl SharedRuntimeState {
         }
     }
 
+    pub fn clear_mdns_peer_cache(&self) {
+        #[cfg(target_os = "linux")]
+        if let Ok(g) = self.mdns_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.clear_peer_cache();
+        }
+    }
+
     #[allow(dead_code)]
     pub fn set_ctrl_inviter(&self, inviter: CarPlayCtrlInviter) {
         if let Ok(mut g) = self.ctrl_inviter.lock() {
@@ -467,14 +891,16 @@ impl SharedRuntimeState {
     }
 
     #[allow(dead_code)]
-    pub fn disconnect_bt_acl_keep_cache(&self) {
+    pub fn disconnect_bt_acl_keep_cache(&self, peer_mac: Option<String>) {
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
         if self.cfg.bt_disable_on_iap2
             && let Ok(g) = self.bt_ctl.lock()
             && let Some(ref ctl) = *g
         {
-            ctl.request_disconnect(None, false);
+            ctl.request_disconnect(peer_mac, false);
         }
+        #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+        let _ = peer_mac;
     }
 
     #[allow(dead_code)]
@@ -652,6 +1078,13 @@ impl SharedRuntimeState {
             {
                 self.emit_radio_priority(wifi_priority);
             }
+            // Record any currently active CarPlay peer as displaced BEFORE tearing down the
+            // session so a premature `SetPairingMode(false)` (e.g. right after bare SSP Bonded=true)
+            // cannot re-invite the old phone over mDNS and slam `BT_COEX: state=0` mid-SDP!
+            if let Some((active_cid, active_ip)) = self.active_session_peer() {
+                let mapped_mac = self.lookup_mac_for_controller(&active_cid);
+                self.record_peer_disconnected(mapped_mac, Some(active_cid), Some(active_ip));
+            }
             self.clear_ctrl_inviter_peers();
             self.send_mdns_goodbye();
             if self.session_ctl.is_active() {
@@ -681,7 +1114,7 @@ impl SharedRuntimeState {
             if !self.is_mdns_autoconnect_suppressed() {
                 self.clear_ctrl_inviter_pause();
                 #[cfg(target_os = "linux")]
-                if !self.session_ctl.is_active() {
+                if self.can_advertise_mdns() && !self.has_suppressed_peers() {
                     self.boost_mdns_discovery();
                 }
             }
@@ -708,10 +1141,15 @@ impl SharedRuntimeState {
                     "PAIRING_MODE_SUPPRESS",
                     "pairing_mode=true: suppressing CarPlay auto-reconnect source={source} peer={peer}"
                 );
-            } else {
+            } else if self.is_user_disconnected() {
                 cprx_life!(
                     "RECONNECT_SUPPRESS",
                     "user_disconnected=true: suppressing CarPlay auto-reconnect source={source} peer={peer}"
+                );
+            } else {
+                cprx_life!(
+                    "RECONNECT_SUPPRESS",
+                    "policy=peer_or_unpaired: suppressing CarPlay auto-reconnect source={source} peer={peer}"
                 );
             }
         }
@@ -789,7 +1227,7 @@ impl SharedRuntimeState {
     /// 1) Immediately pauses BT paging 8 s + boosts mDNS discovery + arms `post_creds_rfcomm`.
     /// 2) Waits directly for `cprx-iap2-bt` to close RFCOMM (`BtStatusEvent::RfcommClosed`, bounded
     ///    by `POST_WIFI_CREDS_CLOSE_WAIT_CAP = 550 ms`), eliminating blind sleep coupling.
-    /// 3) Synchronously disconnects BT ACL and waits up to `POST_WIFI_DISCONNECT_WAIT` (`1,200 ms`,
+    /// 3) Synchronously disconnects BT ACL and waits up to `POST_WIFI_DISCONNECT_WAIT` (`2,000 ms`,
     ///    returning immediately once `Device1.Connected=false`) while `bt_coex_state=1` is still
     ///    active so `LMP_DETACH` finishes cleanly over the air.
     /// 4) Only AFTER BT ACL disconnect completes, requests `wifi_priority=true` (`bt_coex_state=0` /
@@ -799,6 +1237,25 @@ impl SharedRuntimeState {
     #[allow(dead_code)]
     pub fn schedule_post_creds_handoff(self: &Arc<Self>, peer_mac: Option<String>) {
         // Fresh BT iAP2 WifiCredentialsSent clears any prior DisconnectSession / pairing suppression!
+        let norm_mac = peer_mac
+            .as_deref()
+            .and_then(parse_mac)
+            .map(|b| format_mac(&b));
+        let mapped_cid = norm_mac
+            .as_deref()
+            .and_then(|m| self.lookup_controller_for_mac(m));
+        if let Ok(mut policy) = self.peer_access.lock() {
+            policy.prune_expired();
+            if let Some(ref m) = norm_mac {
+                policy.release_peer(Some(m), mapped_cid.as_deref());
+                policy.connect_target = Some(ConnectTarget {
+                    bt_mac: m.clone(),
+                    deadline: Instant::now() + CONNECT_TARGET_WINDOW,
+                    wifi_creds_sent: true,
+                });
+            }
+            policy.bt_handoff_auth_until = Some(Instant::now() + BT_HANDOFF_AUTH_WINDOW);
+        }
         self.clear_mdns_autoconnect_suppression();
         self.disconnect_cmd_active.store(false, Ordering::SeqCst);
         self.bt_coex.clear_bt_pairing_for_handoff();

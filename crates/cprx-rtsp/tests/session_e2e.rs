@@ -348,12 +348,14 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
     assert!(event_port > 0);
     assert!(keepalive_port > 0);
 
-    // Verify TimeSync 0xD2 probe arrived and reply with 0xD3
+    // Verify TimeSync 0xD2 probe arrived with t1 in [24..32] and reply with 0xD3
     let mut ts_buf = [0u8; 64];
     let (n, src) = ts_sock.recv_from(&mut ts_buf).unwrap();
     assert_eq!(n, 32);
     assert_eq!(ts_buf[1], PT_TIMESYNC_REQ);
-    let t1 = u64::from_be_bytes(ts_buf[8..16].try_into().unwrap());
+    assert_eq!(&ts_buf[8..24], &[0u8; 16]);
+    let t1 = u64::from_be_bytes(ts_buf[24..32].try_into().unwrap());
+    assert_ne!(t1, 0);
     let now_ntp = mono_ns_to_ntp(now_mono_ns());
     let ts_resp = encode_timesync_response(t1, now_ntp, now_ntp);
     ts_sock.send_to(&ts_resp, src).unwrap();
