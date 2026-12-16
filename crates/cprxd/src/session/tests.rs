@@ -858,12 +858,25 @@ fn oem_icons_monotonic_gen_invalidates_info_cache_and_logs_empty_ready_err() {
     cfg.bt_cache_path = dir.join("bt-last.txt");
     cfg.oem_icon_dir = dir.join("empty-assets");
     assert!(!cfg.advertise_aac_lc, "AAC-LC 102 must default off");
+    assert!(cfg.mfi_sap_bit26, "MFi-SAP bit 26 must default on");
     assert_eq!(
-        airplay_features_for_config(false) & crate::AIRPLAY_FEATURE_AUDIO_AAC_LC,
+        airplay_features_for_config(false, true) & crate::AIRPLAY_FEATURE_AUDIO_AAC_LC,
         0
     );
     assert_ne!(
-        airplay_features_for_config(true) & crate::AIRPLAY_FEATURE_AUDIO_AAC_LC,
+        airplay_features_for_config(true, true) & crate::AIRPLAY_FEATURE_AUDIO_AAC_LC,
+        0
+    );
+    assert_ne!(
+        airplay_features_for_config(false, true) & crate::AIRPLAY_FEATURE_MFI_SAP_V1,
+        0
+    );
+    assert_eq!(
+        airplay_features_for_config(false, false) & crate::AIRPLAY_FEATURE_MFI_SAP_V1,
+        0
+    );
+    assert_eq!(
+        airplay_features_for_config(true, false) & crate::AIRPLAY_FEATURE_MFI_SAP_V1,
         0
     );
 
@@ -2155,5 +2168,263 @@ fn gps_sock_and_send_location_end_to_end_normalizes_filters_rate_limits_and_repl
     stop.store(true, Ordering::SeqCst);
     st.signal_shutdown_wakes();
     thread::sleep(Duration::from_millis(30));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pair_verify_during_post_creds_detach_immediately_applies_wifi_coex_on_guard_drop() {
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-detach-pair-verify-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let coex_path = dir.join("bt_coex_state");
+    std::fs::write(&coex_path, "1\n").unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::Explicit(coex_path.clone());
+    cfg.wifi_iap2 = false;
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let mut store_init = PairingStore::load_or_init(&cfg.homekit_path).unwrap();
+    let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
+        .unwrap()
+        .public_key_bytes();
+    store_init.upsert_controller(cid_a.into(), pk_a).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::clone(&stop),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        Arc::new(Mutex::new(store_init)),
+        ActiveSessionControl::new(),
+    );
+    let rtsp_cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+
+    // 1) Post-creds BT ACL detach holds PostCredsDetachGuard under `my_gen`.
+    let my_gen = st.bt_coex.allocate_handoff_gen();
+    let guard = st.acquire_post_creds_detach_guard();
+    let _ = st.continuity_out.drain_all();
+
+    // 2) RTSP Pair-Verify M4 succeeds and marks the session active (`is_session_active() == true`)
+    //    BEFORE BT ACL LMP_DETACH finishes: `on_pair_verify_ok` defers `bt_coex_state=0`.
+    st.mock_session_active.store(true, Ordering::Release);
+    rtsp_cb.on_rtsp_accepted("[fe80::11:22:33:55]:50843");
+    rtsp_cb.on_pair_verify_ok(cid_a);
+    assert!(!st.bt_coex.is_wifi_priority());
+    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
+    assert_eq!(st.bt_coex.current_gen(), my_gen);
+
+    // While guard is still held, apply_post_creds_coex_off stays deferred.
+    assert!(!st.apply_post_creds_coex_off(my_gen));
+    assert!(!st.bt_coex.is_wifi_priority());
+
+    // 3) The instant BT ACL detach finishes and drops the guard, `apply_post_creds_coex_off`
+    //    MUST immediately flip bt_coex_state=0 + emit RadioPriority(true) even though the
+    //    session is already active (returning run_wd=false so on_session_ended owns restore)!
+    drop(guard);
+    assert!(!st.apply_post_creds_coex_off(my_gen));
+    assert!(st.bt_coex.is_wifi_priority());
+    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
+    assert!(
+        st.continuity_out.drain_all().into_iter().any(|e| matches!(
+            e,
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true
+            }
+        )),
+        "dropping PostCredsDetachGuard with active Pair-Verify session must emit RadioPriority(true)"
+    );
+
+    // 4) Full schedule_post_creds_handoff thread path when session is already active also flips coex=0!
+    st.mock_session_active.store(false, Ordering::Release);
+    rtsp_cb.on_session_ended("test_reset");
+    assert!(!st.bt_coex.is_wifi_priority());
+    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
+    st.mock_session_active.store(true, Ordering::Release);
+    st.schedule_post_creds_handoff(Some("AA:BB:CC:DD:EE:01".into()));
+    st.post_creds_rfcomm.notify_closed();
+    for _ in 0..60 {
+        if st.bt_coex.is_wifi_priority() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(
+        st.bt_coex.is_wifi_priority(),
+        "schedule_post_creds_handoff must flip bt_coex_state=0 when session is already active"
+    );
+    assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rtsp_accept_pauses_ctrl_inviter_during_post_creds_detach_and_deferred_radio_switch() {
+    use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
+    use cprx_rtsp::mdns::CarPlayCtrlPeer;
+    use std::io::{Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, TcpListener};
+    use std::sync::atomic::AtomicU32;
+
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-rtsp-pause-inviter-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let coex_path = dir.join("bt_coex_state");
+    std::fs::write(&coex_path, "1\n").unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::Explicit(coex_path.clone());
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let mut store_init = PairingStore::load_or_init(&cfg.homekit_path).unwrap();
+    let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
+        .unwrap()
+        .public_key_bytes();
+    store_init.upsert_controller(cid_a.into(), pk_a).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let session_ctl = ActiveSessionControl::new();
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::clone(&stop),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        Arc::new(Mutex::new(store_init)),
+        session_ctl.clone(),
+    );
+    let rtsp_cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    listener.set_nonblocking(true).unwrap();
+    let hits = Arc::new(AtomicU32::new(0));
+    let hits_srv = Arc::clone(&hits);
+    let stop_srv = Arc::clone(&stop);
+    let _srv = thread::spawn(move || {
+        while !stop_srv.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let mut b = [0u8; 256];
+                    let _ = s.set_read_timeout(Some(Duration::from_millis(100)));
+                    let _ = s.read(&mut b);
+                    let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                }
+                Err(_) => thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    });
+
+    let inviter = CarPlayCtrlInviter::spawn(
+        [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+        0,
+        session_ctl,
+        Arc::clone(&stop),
+        || false,
+        |_| {},
+    );
+    st.set_ctrl_inviter(inviter.clone());
+
+    // Case A: Active PostCredsDetachGuard -> on_rtsp_accepted defers bt_coex_state=0 BUT still
+    // pauses CarPlayCtrlInviter so no duplicate /ctrl-int/1/connect invite fires!
+    let guard = st.acquire_post_creds_detach_guard();
+    rtsp_cb.on_rtsp_accepted("127.0.0.1:50843");
+    assert!(inviter.is_paused());
+    assert!(!st.bt_coex.is_wifi_priority());
+    inviter.on_peer(CarPlayCtrlPeer {
+        instance: "BenchPhone._carplay-ctrl._tcp.local".into(),
+        bt_id: None,
+        port,
+        addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    });
+    thread::sleep(Duration::from_millis(150));
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "rtsp_accept during PostCredsDetachGuard must pause CarPlayCtrlInviter"
+    );
+    drop(guard);
+
+    // Pre-auth close immediately clears the pause so inviter recovers cleanly.
+    rtsp_cb.on_rtsp_closed(false);
+    assert!(!inviter.is_paused());
+
+    // Case B: Targeted 2-phone switch (`should_defer_preauth_rtsp_radio_switch() == true`) ->
+    // on_rtsp_accepted STILL pauses CarPlayCtrlInviter while deferring bt_coex_state=0!
+    st.record_peer_disconnected(Some("AA:BB:CC:DD:EE:01".into()), Some(cid_a.into()), None);
+    st.begin_targeted_connect("AA:BB:CC:DD:EE:02", None);
+    assert!(st.should_defer_preauth_rtsp_radio_switch());
+    rtsp_cb.on_rtsp_accepted("127.0.0.1:50900");
+    assert!(inviter.is_paused());
+    assert!(!st.bt_coex.is_wifi_priority());
+    rtsp_cb.on_rtsp_closed(false);
+    assert!(!inviter.is_paused());
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn mfi_sap_bit26_flag_controls_airplay_features_in_info_plist() {
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-mfi-sap-bit26-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    cfg.mfi_sap_bit26 = false;
+
+    let store = Arc::new(Mutex::new(
+        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
+    ));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::new(AtomicBool::new(false)),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        store,
+        ActiveSessionControl::new(),
+    );
+
+    let info_cfg = st.build_info_config();
+    assert_eq!(
+        info_cfg.features & crate::AIRPLAY_FEATURE_MFI_SAP_V1,
+        0,
+        "mfi_sap_bit26=false must clear bit 26 in GET /info features"
+    );
+    // Core CarPlay HAP bits remain intact (CAR bit 32, CARPLAY_CONTROL bit 37, HK_PAIRING bit 38).
+    assert_ne!(info_cfg.features & (1 << 32), 0);
+    assert_ne!(info_cfg.features & (1 << 37), 0);
+    assert_ne!(info_cfg.features & (1 << 38), 0);
+
     let _ = std::fs::remove_dir_all(&dir);
 }

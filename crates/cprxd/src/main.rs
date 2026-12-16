@@ -41,6 +41,11 @@ use std::sync::{Arc, Mutex};
 /// solely when opted in.
 pub const AIRPLAY_FEATURE_AUDIO_AAC_LC: u64 = 1 << 20;
 
+/// Bit 26 (`AUDIO_AES_128_MFI_SAP_V1`) in AirPlay `features`: triggers `POST /auth-setup` MFi-SAP
+/// on reconnect. Enabled by default (`CPRX_MFI_SAP_BIT26=1`); set `CPRX_MFI_SAP_BIT26=0` for A/B
+/// benchmarking of HAP-only reconnect latency.
+pub const AIRPLAY_FEATURE_MFI_SAP_V1: u64 = 1 << 26;
+
 /// Classic Wireless CarPlay HAP 64-bit features bitmask (`0x44540380,0x61`).
 ///
 /// Deliberately omits AirPlay 2 bits `46`/`47`/`48` (which cause iOS 15 CoreUtils to require
@@ -51,20 +56,23 @@ pub const AIRPLAY_FEATURES_BASE: u64 = (1 << 7)   // SCREEN
     | (1 << 18)  // AUDIO_PCM
     | AIRPLAY_FEATURE_AUDIO_AAC_LC
     | (1 << 22)  // AUDIO_UNENCRYPTED
-    | (1 << 26)  // AUDIO_AES_128_MFI_SAP_V1
+    | AIRPLAY_FEATURE_MFI_SAP_V1
     | (1 << 30)  // UNIFIED_BONJOUR
     | (1 << 32)  // CAR
     | (1 << 37)  // CARPLAY_CONTROL
     | (1 << 38); // HK_PAIRING_AND_ENCRYPT
 
-/// Returns the AirPlay `features` bitmask matching `advertise_aac_lc` so TXT records and
-/// `GET /info` never advertise `AUDIO_AAC_LC` while `stream_type=102` is disabled.
-pub const fn airplay_features_for_config(advertise_aac_lc: bool) -> u64 {
-    if advertise_aac_lc {
-        AIRPLAY_FEATURES_BASE
-    } else {
-        AIRPLAY_FEATURES_BASE & !AIRPLAY_FEATURE_AUDIO_AAC_LC
+/// Returns the AirPlay `features` bitmask matching `advertise_aac_lc` and `mfi_sap_bit26` so mDNS
+/// TXT records and `GET /info` stay in strict lockstep.
+pub const fn airplay_features_for_config(advertise_aac_lc: bool, mfi_sap_bit26: bool) -> u64 {
+    let mut feats = AIRPLAY_FEATURES_BASE;
+    if !advertise_aac_lc {
+        feats &= !AIRPLAY_FEATURE_AUDIO_AAC_LC;
     }
+    if !mfi_sap_bit26 {
+        feats &= !AIRPLAY_FEATURE_MFI_SAP_V1;
+    }
+    feats
 }
 
 static SHUTDOWN: AtomicBool = AtomicBool::new(false);
@@ -304,7 +312,7 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} bluez_dbus={} iface={} hci={} channel={} ssid={:?} rtsp_port={} geom={}x{} disp_feat=0x{:x} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} alsa_dev={} aac_lc={} bose_nav_split={} bt_agent={} bt_disc={}",
+        "version={} neon={} bluez_dbus={} iface={} hci={} channel={} ssid={:?} rtsp_port={} geom={}x{} disp_feat=0x{:x} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} alsa_dev={} aac_lc={} mfi_sap_bit26={} bose_nav_split={} bt_agent={} bt_disc={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg!(all(target_os = "linux", feature = "bluez-dbus")),
@@ -323,6 +331,7 @@ fn main() -> ExitCode {
         cfg.ev_stop_wait,
         cfg.alsa_dev,
         cfg.advertise_aac_lc,
+        cfg.mfi_sap_bit26,
         cfg.bose_nav_split,
         cfg.bt_manage_agent,
         cfg.bt_manage_discoverable
@@ -517,7 +526,7 @@ fn main() -> ExitCode {
             host_label: "cprxd".into(),
             port: cfg.rtsp_port,
             device_id_mac: wifi_mac_upper,
-            features: airplay_features_for_config(cfg.advertise_aac_lc),
+            features: airplay_features_for_config(cfg.advertise_aac_lc, cfg.mfi_sap_bit26),
             flags: 0x04,
             model: "CarPlay".into(),
             srcvers: "320.20".into(),

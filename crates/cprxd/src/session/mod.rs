@@ -322,6 +322,8 @@ pub struct SharedRuntimeState {
     pub audio_mixer: Mutex<Option<AudioMixerHandle>>,
     pub audio_streams: Mutex<Vec<RtpAudioStreamHandle>>,
     pub session_ctl: ActiveSessionControl,
+    #[cfg(test)]
+    pub(super) mock_session_active: AtomicBool,
     pub session_gen: AtomicU32,
     pub continuity_out: ContinuityOutbox,
     pub store: Arc<Mutex<PairingStore>>,
@@ -395,6 +397,8 @@ impl SharedRuntimeState {
             audio_mixer: Mutex::new(None),
             audio_streams: Mutex::new(Vec::new()),
             session_ctl,
+            #[cfg(test)]
+            mock_session_active: AtomicBool::new(false),
             session_gen: AtomicU32::new(0),
             continuity_out: ContinuityOutbox::new(),
             store,
@@ -1567,6 +1571,39 @@ impl SharedRuntimeState {
         }
     }
 
+    fn is_session_active(&self) -> bool {
+        #[cfg(test)]
+        if self.mock_session_active.load(Ordering::Acquire) {
+            return true;
+        }
+        self.session_ctl.is_active()
+    }
+
+    /// Applies `BT_COEX: state=0` (`wifi_priority=true`) for `my_gen` immediately after
+    /// `PostCredsDetachGuard` drops — including when an RTSP session already completed
+    /// `pair_verify_ok` (`session_ctl.is_active() == true`) while `LMP_DETACH` was in flight and
+    /// deferred `enter_wifi_coex_off("pair_verify_ok")`.
+    ///
+    /// Returns `true` iff the caller should run the 8 s connect watchdog (i.e. `wifi_priority` is
+    /// now `true` under `my_gen` and no RTSP session is installed yet).
+    pub(crate) fn apply_post_creds_coex_off(&self, my_gen: u32) -> bool {
+        if self.stop.load(Ordering::SeqCst)
+            || self.bt_coex.current_gen() != my_gen
+            || self.is_post_creds_detach_in_flight()
+        {
+            return false;
+        }
+        let (run_wd, transitioned) =
+            self.bt_coex
+                .set_off_for_handoff(my_gen, "post_wifi_creds", &self.stop, || {
+                    self.is_session_active()
+                });
+        if transitioned {
+            self.emit_radio_priority(true);
+        }
+        run_wd
+    }
+
     /// Scheduled right after BT iAP2 `WifiCredentialsSent`:
     /// 1) Immediately pauses BT paging 8 s + boosts mDNS discovery + arms `post_creds_rfcomm`.
     /// 2) Waits directly for `cprx-iap2-bt` to close RFCOMM (`BtStatusEvent::RfcommClosed`, bounded
@@ -1577,10 +1614,11 @@ impl SharedRuntimeState {
     ///    across RFCOMM close + `LMP_DETACH` so early `mdns_ctrl_found` / `rtsp_accept` /
     ///    `pair_verify_ok` events never prematurely cut `bt_coex_state=0` or fire a duplicate
     ///    `Device1.Disconnect()`.
-    /// 4) Only AFTER BT ACL disconnect completes, requests `wifi_priority=true` (`bt_coex_state=0` /
-    ///    `RadioPriority { wifi_priority: true }`) BEFORE Wi-Fi join / DHCP / mDNS / RTSP.
-    /// 5) Guards with an 8 s connect watchdog restoring `wifi_priority=false` if RTSP never opens
-    ///    (including if `wifi_priority` was already `true` or if thread spawn fails).
+    /// 4) Immediately AFTER `PostCredsDetachGuard` drops, applies `wifi_priority=true`
+    ///    (`bt_coex_state=0` / `RadioPriority { wifi_priority: true }`), EVEN IF RTSP already
+    ///    passed `pair_verify_ok` (`session_ctl.is_active() == true`) while detach was in flight.
+    /// 5) When no RTSP session is installed yet, guards with an 8 s connect watchdog restoring
+    ///    `wifi_priority=false` if RTSP never opens.
     #[allow(dead_code)]
     pub fn schedule_post_creds_handoff(self: &Arc<Self>, peer_mac: Option<String>) {
         // Fresh BT iAP2 WifiCredentialsSent clears any prior DisconnectSession / pairing suppression,
@@ -1652,13 +1690,15 @@ impl SharedRuntimeState {
                     || {
                         st.stop.load(Ordering::SeqCst)
                             || st.bt_coex.current_gen() != my_gen
-                            || st.session_ctl.is_active()
+                            || st.is_session_active()
                     },
                 );
-                if st.stop.load(Ordering::SeqCst)
-                    || st.bt_coex.current_gen() != my_gen
-                    || st.session_ctl.is_active()
-                {
+                if st.stop.load(Ordering::SeqCst) || st.bt_coex.current_gen() != my_gen {
+                    return;
+                }
+                if st.is_session_active() {
+                    drop(detach_guard);
+                    let _ = st.apply_post_creds_coex_off(my_gen);
                     return;
                 }
                 // Synchronously finish BT ACL disconnect (`LMP_DETACH`) BEFORE dropping BT coex!
@@ -1667,35 +1707,21 @@ impl SharedRuntimeState {
                     cprx_iap2::bluez::POST_WIFI_DISCONNECT_WAIT,
                 );
                 drop(detach_guard);
-                if st.stop.load(Ordering::SeqCst)
-                    || st.bt_coex.current_gen() != my_gen
-                    || st.session_ctl.is_active()
-                {
-                    return;
-                }
-                let (run_wd, transitioned) =
-                    st.bt_coex
-                        .set_off_for_handoff(my_gen, "post_wifi_creds", &st.stop, || {
-                            st.session_ctl.is_active()
-                        });
-                if transitioned {
-                    st.emit_radio_priority(true);
-                }
-                if !run_wd {
+                if !st.apply_post_creds_coex_off(my_gen) {
                     return;
                 }
                 for _ in 0..40 {
                     thread::sleep(Duration::from_millis(200));
                     if st.stop.load(Ordering::SeqCst)
                         || st.bt_coex.current_gen() != my_gen
-                        || st.session_ctl.is_active()
+                        || st.is_session_active()
                     {
                         return;
                     }
                 }
                 if st
                     .bt_coex
-                    .restore_if_gen(my_gen, "connect_watchdog", || st.session_ctl.is_active())
+                    .restore_if_gen(my_gen, "connect_watchdog", || st.is_session_active())
                 {
                     log::inc_coex_watchdog();
                     st.emit_radio_priority(false);

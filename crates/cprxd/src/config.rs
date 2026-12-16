@@ -122,6 +122,7 @@ pub struct EnvConfig {
     pub screen_rcvbuf: u32,
     pub mic_tx_sndbuf: u32,
     pub advertise_aac_lc: bool,
+    pub mfi_sap_bit26: bool,
     pub bose_nav_split: bool,
     pub max_fps: u8,
     pub hid_mt: bool,
@@ -167,6 +168,7 @@ impl fmt::Debug for EnvConfig {
             .field("ev_ac_vo", &self.ev_ac_vo)
             .field("touch_resample", &self.touch_resample)
             .field("advertise_aac_lc", &self.advertise_aac_lc)
+            .field("mfi_sap_bit26", &self.mfi_sap_bit26)
             .field("bose_nav_split", &self.bose_nav_split)
             .field("bt_manage_agent", &self.bt_manage_agent)
             .field("bt_manage_discoverable", &self.bt_manage_discoverable)
@@ -181,11 +183,17 @@ fn env_var(name: &str) -> Option<String> {
 }
 
 fn parse_bool_str(val: &str, default: bool) -> bool {
-    match val {
+    match val.trim() {
         "1" | "true" | "TRUE" | "yes" | "on" => true,
         "0" | "false" | "FALSE" | "no" | "off" => false,
         _ => default,
     }
+}
+
+/// Parses `CPRX_MFI_SAP_BIT26` (`"0"`/`"false"` clears AirPlay feature bit 26
+/// `AUDIO_AES_128_MFI_SAP_V1`; default `true` preserves bit 26).
+pub fn parse_mfi_sap_bit26(val: Option<&str>) -> bool {
+    val.map(|v| parse_bool_str(v, true)).unwrap_or(true)
 }
 
 fn parse_bool_env(name: &str, default: bool) -> bool {
@@ -370,6 +378,8 @@ impl EnvConfig {
             // Default false so iOS uses proven stream_type=100 L16 PCM media audio until
             // MainHighAudio (stream_type=102) wire negotiation is explicitly enabled/verified.
             advertise_aac_lc: parse_bool_env("CPRX_ADVERTISE_AAC_LC", false),
+            // Default true (bit 26 SET); `"0"`/`"false"` clears AUDIO_AES_128_MFI_SAP_V1 for A/B testing.
+            mfi_sap_bit26: parse_mfi_sap_bit26(env_var("CPRX_MFI_SAP_BIT26").as_deref()),
             bose_nav_split: parse_bool_env("CPRX_BOSE_SPLIT", false),
             max_fps,
             hid_mt: parse_bool_env("CPRX_HID_MT", true),
@@ -616,6 +626,21 @@ mod tests {
         assert_eq!(parse_display_features("0x10000"), None);
         assert_eq!(parse_display_features("bogus"), None);
         assert_eq!(parse_display_features(""), None);
+    }
+
+    #[test]
+    fn parse_mfi_sap_bit26_defaults_true_and_clears_on_false_or_zero() {
+        assert!(parse_mfi_sap_bit26(None));
+        assert!(parse_mfi_sap_bit26(Some("")));
+        assert!(parse_mfi_sap_bit26(Some("1")));
+        assert!(parse_mfi_sap_bit26(Some("true")));
+        assert!(parse_mfi_sap_bit26(Some("TRUE")));
+        assert!(parse_mfi_sap_bit26(Some("bogus")));
+        assert!(!parse_mfi_sap_bit26(Some("0")));
+        assert!(!parse_mfi_sap_bit26(Some("false")));
+        assert!(!parse_mfi_sap_bit26(Some("FALSE")));
+        assert!(!parse_mfi_sap_bit26(Some(" off ")));
+        assert!(EnvConfig::from_env().mfi_sap_bit26);
     }
 
     #[test]

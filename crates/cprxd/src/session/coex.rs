@@ -205,9 +205,13 @@ impl BtCoexController {
     }
 
     /// Sets `wifi_priority=true` under `expected_gen`. Returns `(run_watchdog, transitioned)`:
-    /// - `run_watchdog == true` whenever `wifi_priority` is now `true` under `expected_gen`
-    ///   (including if it was already `true`), so an overlapping handoff never orphans the 8 s watchdog.
-    /// - `transitioned == true` ONLY on an actual `false -> true` edge (triggers `RadioPriority`).
+    /// - `run_watchdog == true` whenever `wifi_priority` is now `true` under `expected_gen` AND
+    ///   no RTSP session is installed yet (`!is_active()`), so an overlapping handoff never orphans
+    ///   the 8 s connect watchdog while an already-authenticated session relies on `on_session_ended`
+    ///   to restore coex.
+    /// - `transitioned == true` ONLY on an actual `false -> true` edge (triggers `RadioPriority`),
+    ///   including when an RTSP session already passed `pair_verify_ok` (`is_active() == true`)
+    ///   while `PostCredsDetachGuard` deferred `enter_wifi_coex_off`.
     pub(super) fn set_off_for_handoff(
         &self,
         expected_gen: u32,
@@ -216,15 +220,12 @@ impl BtCoexController {
         is_active: impl FnOnce() -> bool,
     ) -> (bool, bool) {
         let mut st = self.inner.lock().unwrap_or_else(|p| p.into_inner());
-        if stop.load(Ordering::SeqCst)
-            || st.is_pairing_active()
-            || st.gen_id != expected_gen
-            || is_active()
-        {
+        if stop.load(Ordering::SeqCst) || st.is_pairing_active() || st.gen_id != expected_gen {
             return (false, false);
         }
+        let active = is_active();
         if st.wifi_priority {
-            return (true, false);
+            return (!active, false);
         }
         st.wifi_priority = true;
         let mode_tag = st.apply_sysfs(true);
@@ -232,7 +233,7 @@ impl BtCoexController {
             "BT_COEX",
             "state=0 wifi_priority=true reason={reason} mode={mode_tag}"
         );
-        (true, true)
+        (!active, true)
     }
 
     /// Immediately sets `wifi_priority=true` ONLY on an actual `false -> true` transition (never
@@ -398,6 +399,18 @@ mod tests {
         assert!(!ctl.restore_if_gen(g1, "stale_wd", || false));
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
         assert!(ctl.restore_if_gen(g2, "connect_watchdog", || false));
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
+
+        // 1b) Active authenticated RTSP session (`is_active == true`) during post-creds handoff
+        //     still transitions `wifi_priority` 1->0 immediately (with run_wd=false since
+        //     `on_session_ended` owns restoration once session_ctl is installed).
+        let g_act = ctl.allocate_handoff_gen();
+        assert_eq!(
+            ctl.set_off_for_handoff(g_act, "post_wifi_creds", &stop, || true),
+            (false, true)
+        );
+        assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "0\n");
+        assert!(ctl.restore_unconditional("test_active_end"));
         assert_eq!(std::fs::read_to_string(&coex_path).unwrap(), "1\n");
 
         // 2) Stale-gen watchdog after enter_session_live (or when is_active=true) is a no-op

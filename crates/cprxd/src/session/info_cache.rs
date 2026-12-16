@@ -55,7 +55,10 @@ impl SharedRuntimeState {
         AccessoryInfoConfig {
             device_id_mac: wifi_mac,
             bt_mac,
-            features: airplay_features_for_config(self.cfg.advertise_aac_lc),
+            features: airplay_features_for_config(
+                self.cfg.advertise_aac_lc,
+                self.cfg.mfi_sap_bit26,
+            ),
             status_flags: 0x04,
             model: "CarPlay".into(),
             name: self.cfg.bt_alias.clone(),

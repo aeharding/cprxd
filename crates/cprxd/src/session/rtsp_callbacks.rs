@@ -198,11 +198,14 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_rtsp_accepted(&self, peer: &str) {
         log::emit_boot_stage("rtsp_accept", Some(peer));
+        // Always pause outbound `/ctrl-int/1/connect` invites while an RTSP handshake is active
+        // (even when `should_defer_preauth_rtsp_radio_switch()` defers BT coex/paging changes);
+        // `on_rtsp_closed(false)` immediately clears the pause if a pre-auth probe closes.
+        self.state.pause_ctrl_inviter(Duration::from_secs(4));
         if (self.state.has_eligible_paired_controllers() || self.state.is_pair_setup_allowed())
             && !self.state.should_defer_preauth_rtsp_radio_switch()
         {
             self.state.pause_bt_paging(Duration::from_secs(12));
-            self.state.pause_ctrl_inviter(Duration::from_secs(4));
             self.state.enter_wifi_coex_off("rtsp_accept");
         }
     }

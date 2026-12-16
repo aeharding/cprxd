@@ -13,12 +13,14 @@ use std::time::{Duration, Instant};
 const RFCOMM_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Grace after `WifiCredentialsSent` once the peer has ACKed `0x5703` so iOS `carkitd`
 /// finishes absorbing credentials before RFCOMM closes and BT ACL disconnects.
-pub const POST_WIFI_CREDS_ACKED_CLOSE_DELAY: Duration = Duration::from_millis(220);
+pub const POST_WIFI_CREDS_ACKED_CLOSE_DELAY: Duration = Duration::from_millis(80);
 /// Hard upper bound to close RFCOMM after `WifiCredentialsSent` even if the final link ACK is lost.
 pub const POST_WIFI_CREDS_MAX_CLOSE_DELAY: Duration = Duration::from_millis(450);
 /// Safety cap for the post-`WifiCredentialsSent` handoff thread awaiting RFCOMM close before
 /// calling BlueZ `Device1.Disconnect()` (slightly above `POST_WIFI_CREDS_MAX_CLOSE_DELAY`).
 pub const POST_WIFI_CREDS_CLOSE_WAIT_CAP: Duration = Duration::from_millis(550);
+/// Cadence for re-sending the 6-byte `IAP2_DETECT` probe while waiting for the peer to echo it.
+pub const IAP2_DETECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
 
 /// Returns `true` when the bootstrap RFCOMM channel should close cleanly after `WifiCredentialsSent`.
 pub fn should_close_after_wifi_creds(elapsed: Duration, unacked_count: usize) -> bool {
@@ -197,9 +199,9 @@ where
             }
         }
 
-        // Retry iAP2 detect every 200 ms if peer hasn't echoed yet (fast cold-boot attach)
+        // Retry iAP2 detect every 100 ms if peer hasn't echoed yet (fast cold-boot attach)
         if link.phase() == LinkPhase::Detecting
-            && last_detect.elapsed() >= Duration::from_millis(200)
+            && last_detect.elapsed() >= IAP2_DETECT_RETRY_INTERVAL
         {
             let det = link.start_detect();
             write_all_fd(fd, &det, &stop).map_err(|e| format!("retry iAP2 detect: {e}"))?;
@@ -210,7 +212,7 @@ where
             write_all_fd(fd, &resend, &stop).map_err(|e| format!("RFCOMM resend: {e}"))?;
         }
 
-        // Close RFCOMM promptly once iOS ACKs `0x5703` (220 ms acked / 450 ms hard cap) so the
+        // Close RFCOMM promptly once iOS ACKs `0x5703` (80 ms acked / 450 ms hard cap) so the
         // subsequent synchronous BT ACL `Device1.Disconnect()` finishes `LMP_DETACH` cleanly while
         // `bt_coex_state=1` is still enabled.
         if let Some(t) = wifi_sent_at
@@ -229,14 +231,14 @@ mod tests {
 
     #[test]
     fn post_wifi_creds_rfcomm_close_waits_for_ack_and_bounds_timeout() {
-        // Before 220 ms: stay open even if ACKed so iOS absorbs 0x5703 cleanly.
-        assert!(!should_close_after_wifi_creds(
-            Duration::from_millis(100),
-            0
-        ));
-        // At 220 ms with ACK received: close promptly before synchronous BT ACL disconnect.
-        assert!(should_close_after_wifi_creds(Duration::from_millis(220), 0));
-        // At 250 ms with unacked frame still in flight: wait until cap.
+        assert_eq!(POST_WIFI_CREDS_ACKED_CLOSE_DELAY, Duration::from_millis(80));
+        assert_eq!(POST_WIFI_CREDS_MAX_CLOSE_DELAY, Duration::from_millis(450));
+        assert_eq!(IAP2_DETECT_RETRY_INTERVAL, Duration::from_millis(100));
+        // Before 80 ms: stay open even if ACKed so iOS absorbs 0x5703 cleanly.
+        assert!(!should_close_after_wifi_creds(Duration::from_millis(50), 0));
+        // At 80 ms with ACK received: close promptly before synchronous BT ACL disconnect.
+        assert!(should_close_after_wifi_creds(Duration::from_millis(80), 0));
+        // At 250 ms with unacked frame still in flight: wait until 450 ms cap.
         assert!(!should_close_after_wifi_creds(
             Duration::from_millis(250),
             1

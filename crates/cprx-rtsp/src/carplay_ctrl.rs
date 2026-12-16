@@ -41,40 +41,99 @@ pub fn build_connect_invite_http(port: u16, receiver_mac: [u8; 6]) -> Vec<u8> {
     .into_bytes()
 }
 
+/// Bounded per-address TCP connect timeout for local 1-hop AP `_carplay-ctrl._tcp` invites.
+/// Healthy AP links complete SYN-ACK in 2–25 ms; 350 ms avoids blocking 1,000+ ms on a stalled
+/// `fe80::` neighbor entry before failing over to IPv4.
+pub const CTRL_CONNECT_TIMEOUT: Duration = Duration::from_millis(350);
+
+/// Cooldown after an HTTP `200 OK` `/ctrl-int/1/connect` invite on the same `(instance, port)`
+/// so follow-up mDNS packets adding extra addresses do not fire duplicate invites while iOS is
+/// opening the RTSP connection.
+pub const INVITE_OK_COOLDOWN: Duration = Duration::from_millis(2500);
+
+const MAX_TRACKED_FAILED_IPS: usize = 16;
+
+fn classify_usable_addr(ip: IpAddr, port: u16, if_index: u32) -> Option<(u8, SocketAddr)> {
+    match ip {
+        IpAddr::V6(v6) => {
+            if (v6.segments()[0] & 0xFFC0) == 0xFE80 {
+                Some((0, SocketAddr::V6(SocketAddrV6::new(v6, port, 0, if_index))))
+            } else if v6.is_loopback() {
+                Some((1, SocketAddr::V6(SocketAddrV6::new(v6, port, 0, 0))))
+            } else {
+                None
+            }
+        }
+        IpAddr::V4(v4) => Some((2, SocketAddr::new(IpAddr::V4(v4), port))),
+    }
+}
+
+/// Orders resolved peer IP addresses while preserving sticky `preferred_ip` (last `200 OK`),
+/// sticky `demoted_ips` (previously timed-out/failed candidates pushed strictly behind fresh
+/// candidates), and omitting `unreachable_ips` (`ENETUNREACH`/`EHOSTUNREACH` on this port).
+///
+/// Within each tier (fresh vs demoted), prefers IPv6 `fe80::` link-local, then IPv6 loopback
+/// (tests), then IPv4, and drops non-link-local global/ULA IPv6 addresses.
+pub fn ordered_peer_addrs(
+    peer: &CarPlayCtrlPeer,
+    if_index: u32,
+    preferred_ip: Option<IpAddr>,
+    demoted_ips: &[IpAddr],
+    unreachable_ips: &[IpAddr],
+) -> Vec<SocketAddr> {
+    let mut seen: Vec<IpAddr> = Vec::with_capacity(peer.addrs.len());
+    let mut preferred = Vec::new();
+    let mut fresh_ll = Vec::new();
+    let mut fresh_lo = Vec::new();
+    let mut fresh_v4 = Vec::new();
+    let mut demoted_ll = Vec::new();
+    let mut demoted_lo = Vec::new();
+    let mut demoted_v4 = Vec::new();
+
+    for &ip in &peer.addrs {
+        if seen.contains(&ip) || unreachable_ips.contains(&ip) {
+            continue;
+        }
+        seen.push(ip);
+        let Some((family_rank, sa)) = classify_usable_addr(ip, peer.port, if_index) else {
+            continue;
+        };
+        let is_demoted = demoted_ips.contains(&ip);
+        if preferred_ip == Some(ip) && !is_demoted {
+            preferred.push(sa);
+            continue;
+        }
+        match (is_demoted, family_rank) {
+            (false, 0) => fresh_ll.push(sa),
+            (false, 1) => fresh_lo.push(sa),
+            (false, _) => fresh_v4.push(sa),
+            (true, 0) => demoted_ll.push(sa),
+            (true, 1) => demoted_lo.push(sa),
+            (true, _) => demoted_v4.push(sa),
+        }
+    }
+
+    let mut out = Vec::with_capacity(seen.len());
+    out.extend(preferred);
+    out.extend(fresh_ll);
+    out.extend(fresh_lo);
+    out.extend(fresh_v4);
+    out.extend(demoted_ll);
+    out.extend(demoted_lo);
+    out.extend(demoted_v4);
+    out
+}
+
 /// Orders resolved peer IP addresses by connect speed: IPv6 `fe80::` link-local first,
 /// then IPv6 loopback (tests), then IPv4. Drops non-link-local global/ULA IPv6 addresses
 /// (which can leak from a phone's home-LAN cache and always fail with `ENETUNREACH`).
 pub fn prioritized_peer_addrs(peer: &CarPlayCtrlPeer, if_index: u32) -> Vec<SocketAddr> {
-    let mut link_local = Vec::new();
-    let mut loopback_v6 = Vec::new();
-    let mut v4_list = Vec::new();
-
-    for &ip in &peer.addrs {
-        match ip {
-            IpAddr::V6(v6) => {
-                if (v6.segments()[0] & 0xFFC0) == 0xFE80 {
-                    link_local.push(SocketAddr::V6(SocketAddrV6::new(
-                        v6, peer.port, 0, if_index,
-                    )));
-                } else if v6.is_loopback() {
-                    loopback_v6.push(SocketAddr::V6(SocketAddrV6::new(v6, peer.port, 0, 0)));
-                }
-            }
-            IpAddr::V4(v4) => {
-                v4_list.push(SocketAddr::new(IpAddr::V4(v4), peer.port));
-            }
-        }
-    }
-
-    link_local.extend(loopback_v6);
-    link_local.extend(v4_list);
-    link_local
+    ordered_peer_addrs(peer, if_index, None, &[], &[])
 }
 
 struct InviteErr {
     message: String,
     unreachable: bool,
-    timed_out: bool,
 }
 
 fn send_connect_invite_classified(
@@ -82,22 +141,19 @@ fn send_connect_invite_classified(
     port: u16,
     receiver_mac: [u8; 6],
 ) -> Result<String, InviteErr> {
-    let mut stream =
-        TcpStream::connect_timeout(&addr, Duration::from_millis(1000)).map_err(|e| {
-            let unreachable = matches!(
-                e.kind(),
-                std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
-            ) || matches!(
-                e.raw_os_error(),
-                Some(libc::ENETUNREACH | libc::EHOSTUNREACH)
-            );
-            let timed_out = e.kind() == std::io::ErrorKind::TimedOut;
-            InviteErr {
-                message: format!("connect {addr}: {e}"),
-                unreachable,
-                timed_out,
-            }
-        })?;
+    let mut stream = TcpStream::connect_timeout(&addr, CTRL_CONNECT_TIMEOUT).map_err(|e| {
+        let unreachable = matches!(
+            e.kind(),
+            std::io::ErrorKind::NetworkUnreachable | std::io::ErrorKind::HostUnreachable
+        ) || matches!(
+            e.raw_os_error(),
+            Some(libc::ENETUNREACH | libc::EHOSTUNREACH)
+        );
+        InviteErr {
+            message: format!("connect {addr}: {e}"),
+            unreachable,
+        }
+    })?;
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
@@ -106,7 +162,6 @@ fn send_connect_invite_classified(
     stream.write_all(&req).map_err(|e| InviteErr {
         message: format!("write invite {addr}: {e}"),
         unreachable: false,
-        timed_out: e.kind() == std::io::ErrorKind::TimedOut,
     })?;
     let _ = stream.flush();
 
@@ -136,8 +191,8 @@ fn send_connect_invite_classified(
     Ok(first_line)
 }
 
-/// Performs one synchronous `GET /ctrl-int/1/connect` HTTP invite to `addr` (1 s connect,
-/// 1.5 s read timeout, returning immediately once `\r\n\r\n` arrives without waiting for EOF).
+/// Performs one synchronous `GET /ctrl-int/1/connect` HTTP invite to `addr` (`CTRL_CONNECT_TIMEOUT`
+/// connect, 1.5 s read timeout, returning immediately once `\r\n\r\n` arrives without waiting for EOF).
 /// Returns the first HTTP status line on success.
 pub fn send_connect_invite(
     addr: SocketAddr,
@@ -164,6 +219,140 @@ struct PeerRecord {
     last_seen: Instant,
     next_try: Instant,
     consecutive_errors: u8,
+    preferred_ip: Option<IpAddr>,
+    demoted_ips: Vec<IpAddr>,
+    unreachable_ips: Vec<IpAddr>,
+    last_invite_ok_at: Option<Instant>,
+}
+
+fn push_bounded_unique(list: &mut Vec<IpAddr>, ip: IpAddr) {
+    if !list.contains(&ip) {
+        if list.len() >= MAX_TRACKED_FAILED_IPS {
+            list.remove(0);
+        }
+        list.push(ip);
+    }
+}
+
+struct AttemptOutcome<'a> {
+    attempted_port: u16,
+    succeeded_ip: Option<IpAddr>,
+    got_200: bool,
+    unreachable_ips: &'a [IpAddr],
+    failed_ips: &'a [IpAddr],
+    aborted_by_state: bool,
+    now: Instant,
+}
+
+impl PeerRecord {
+    fn new(peer: CarPlayCtrlPeer, now: Instant) -> Self {
+        Self {
+            peer,
+            last_seen: now,
+            next_try: now,
+            consecutive_errors: 0,
+            preferred_ip: None,
+            demoted_ips: Vec::new(),
+            unreachable_ips: Vec::new(),
+            last_invite_ok_at: None,
+        }
+    }
+
+    fn candidates(&self, if_index: u32) -> Vec<SocketAddr> {
+        ordered_peer_addrs(
+            &self.peer,
+            if_index,
+            self.preferred_ip,
+            &self.demoted_ips,
+            &self.unreachable_ips,
+        )
+    }
+
+    fn on_refresh(&mut self, peer: CarPlayCtrlPeer, now: Instant) {
+        self.last_seen = now;
+        if self.peer.port != peer.port {
+            // Fresh SRV port = brand-new `_carplay-ctrl._tcp` listener; reset per-port history.
+            self.peer = peer;
+            self.preferred_ip = None;
+            self.demoted_ips.clear();
+            self.unreachable_ips.clear();
+            self.last_invite_ok_at = None;
+            self.consecutive_errors = 0;
+            self.next_try = now;
+            return;
+        }
+        let has_fresh_non_demoted = peer.addrs.iter().any(|ip| {
+            classify_usable_addr(*ip, peer.port, 0).is_some()
+                && !self.peer.addrs.contains(ip)
+                && !self.demoted_ips.contains(ip)
+                && !self.unreachable_ips.contains(ip)
+        });
+        self.peer = peer;
+        if !self.unreachable_ips.is_empty() {
+            self.peer
+                .addrs
+                .retain(|ip| !self.unreachable_ips.contains(ip));
+        }
+        let recently_invited_ok = self
+            .last_invite_ok_at
+            .is_some_and(|t| now.saturating_duration_since(t) < INVITE_OK_COOLDOWN);
+        if has_fresh_non_demoted && !recently_invited_ok {
+            // Newly discovered working candidate (e.g. DHCP IPv4 arriving after `fe80::` timed out):
+            // wake immediately while preserving `demoted_ips` so the fresh candidate is tried first!
+            self.next_try = now;
+            self.consecutive_errors = 0;
+        }
+    }
+
+    /// Applies the outcome of one invite pass for `outcome.attempted_port`. Returns `true` if this
+    /// peer has no remaining usable addresses and should be evicted from the map.
+    fn record_attempt_outcome(&mut self, outcome: AttemptOutcome<'_>) -> bool {
+        if self.peer.port != outcome.attempted_port {
+            return false;
+        }
+        for &ip in outcome.unreachable_ips {
+            push_bounded_unique(&mut self.unreachable_ips, ip);
+            if self.preferred_ip == Some(ip) {
+                self.preferred_ip = None;
+            }
+        }
+        if !outcome.unreachable_ips.is_empty() {
+            self.peer
+                .addrs
+                .retain(|ip| !outcome.unreachable_ips.contains(ip));
+        }
+        for &ip in outcome.failed_ips {
+            push_bounded_unique(&mut self.demoted_ips, ip);
+            if self.preferred_ip == Some(ip) {
+                self.preferred_ip = None;
+            }
+        }
+        if let Some(ok_ip) = outcome.succeeded_ip {
+            self.preferred_ip = Some(ok_ip);
+            self.demoted_ips.retain(|&ip| ip != ok_ip);
+            self.unreachable_ips.retain(|&ip| ip != ok_ip);
+            if let Some(pos) = self.peer.addrs.iter().position(|&ip| ip == ok_ip) {
+                let ip = self.peer.addrs.remove(pos);
+                self.peer.addrs.insert(0, ip);
+            }
+        }
+
+        if self.peer.addrs.is_empty() {
+            return true;
+        }
+        if outcome.got_200 {
+            self.consecutive_errors = 0;
+            self.last_invite_ok_at = Some(outcome.now);
+            self.next_try = outcome.now + INVITE_OK_COOLDOWN;
+        } else if outcome.aborted_by_state {
+            self.next_try = outcome.now + Duration::from_millis(200);
+        } else {
+            let delay = invite_error_backoff(self.consecutive_errors);
+            self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+            self.next_try = outcome.now + delay;
+        }
+        false
+    }
 }
 
 /// Thread-safe handle feeding discovered `_carplay-ctrl._tcp` peers into the background inviter.
@@ -198,13 +387,14 @@ impl CarPlayCtrlInviter {
         let _ = thread::Builder::new()
             .name("cprx-cp-ctrl".into())
             .spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let paused = pause_t
-                        .lock()
+                let is_paused = |p: &Mutex<Option<Instant>>| {
+                    p.lock()
                         .ok()
                         .and_then(|g| *g)
-                        .is_some_and(|until| Instant::now() < until);
-                    if session_ctl.is_active() || should_suppress() || paused {
+                        .is_some_and(|until| Instant::now() < until)
+                };
+                while !stop.load(Ordering::Relaxed) {
+                    if session_ctl.is_active() || should_suppress() || is_paused(&pause_t) {
                         let (lock, cv) = &*peers_t;
                         if let Ok(g) = lock.lock() {
                             let _ = cv.wait_timeout(g, Duration::from_millis(100));
@@ -212,8 +402,13 @@ impl CarPlayCtrlInviter {
                         continue;
                     }
 
+                    let (cur_mac, cur_if_index) = iface_t
+                        .lock()
+                        .map(|g| *g)
+                        .unwrap_or((receiver_mac, if_index));
+
                     // Select any peer due for an invite attempt (prune peers unseen > 60 s)
-                    let due_peer: Option<(String, CarPlayCtrlPeer)> = {
+                    let due_peer: Option<(String, String, u16, Vec<SocketAddr>)> = {
                         let (lock, cv) = &*peers_t;
                         let Ok(mut map) = lock.lock() else {
                             break;
@@ -222,44 +417,40 @@ impl CarPlayCtrlInviter {
                         map.retain(|_, rec| now.duration_since(rec.last_seen) < Duration::from_secs(60));
                         let found_key = map
                             .iter()
-                            .find(|(_, rec)| !rec.peer.addrs.is_empty() && now >= rec.next_try)
+                            .find(|(_, rec)| {
+                                now >= rec.next_try && !rec.candidates(cur_if_index).is_empty()
+                            })
                             .map(|(k, _)| k.clone());
                         if let Some(k) = found_key {
                             let rec = map.get_mut(&k).unwrap();
                             rec.next_try = now + Duration::from_millis(1200);
-                            Some((k, rec.peer.clone()))
+                            let candidates = rec.candidates(cur_if_index);
+                            Some((k, rec.peer.instance.clone(), rec.peer.port, candidates))
                         } else {
                             let _ = cv.wait_timeout(map, Duration::from_millis(50));
                             None
                         }
                     };
 
-                    if let Some((key, peer)) = due_peer {
-                        let paused_now = pause_t
-                            .lock()
-                            .ok()
-                            .and_then(|g| *g)
-                            .is_some_and(|until| Instant::now() < until);
-                        if session_ctl.is_active() || should_suppress() || paused_now {
+                    if let Some((key, peer_instance, peer_port, candidates)) = due_peer {
+                        if session_ctl.is_active() || should_suppress() || is_paused(&pause_t) {
                             continue;
                         }
-                        let (cur_mac, cur_if_index) = iface_t
-                            .lock()
-                            .map(|g| *g)
-                            .unwrap_or((receiver_mac, if_index));
-                        let candidates = prioritized_peer_addrs(&peer, cur_if_index);
                         let mut got_200 = false;
                         let mut succeeded_ip: Option<IpAddr> = None;
                         let mut unreachable_ips: Vec<IpAddr> = Vec::new();
-                        let mut timed_out_ips: Vec<IpAddr> = Vec::new();
+                        let mut failed_ips: Vec<IpAddr> = Vec::new();
+                        let mut aborted_by_state = false;
                         for addr in candidates {
                             if stop.load(Ordering::Relaxed)
                                 || session_ctl.is_active()
                                 || should_suppress()
+                                || is_paused(&pause_t)
                             {
+                                aborted_by_state = true;
                                 break;
                             }
-                            match send_connect_invite_classified(addr, peer.port, cur_mac) {
+                            match send_connect_invite_classified(addr, peer_port, cur_mac) {
                                 Ok(status) => {
                                     if status.contains("200") {
                                         got_200 = true;
@@ -267,7 +458,7 @@ impl CarPlayCtrlInviter {
                                     }
                                     on_log(&format!(
                                         "CARPLAY_CTRL_INVITE: peer={} addr={} dev_id={} status=\"{}\"",
-                                        peer.instance,
+                                        peer_instance,
                                         addr,
                                         mac_bytes_to_u48_decimal(cur_mac),
                                         status
@@ -277,64 +468,29 @@ impl CarPlayCtrlInviter {
                                 Err(err) => {
                                     if err.unreachable {
                                         unreachable_ips.push(addr.ip());
-                                    } else if err.timed_out {
-                                        timed_out_ips.push(addr.ip());
+                                    } else {
+                                        failed_ips.push(addr.ip());
                                     }
                                     on_log(&format!(
                                         "CARPLAY_CTRL_INVITE_ERR: peer={} addr={} err={}",
-                                        peer.instance, addr, err.message
+                                        peer_instance, addr, err.message
                                     ));
                                 }
                             }
                         }
                         let (lock, _) = &*peers_t;
                         if let Ok(mut map) = lock.lock() {
-                            let mut remove_key = false;
-                            if let Some(rec) = map.get_mut(&key) {
-                                // Only prune failed candidates if this peer record wasn't already
-                                // replaced by a fresher SRV port announcement mid-connect.
-                                if rec.peer.port == peer.port {
-                                    if !unreachable_ips.is_empty() {
-                                        rec.peer.addrs.retain(|ip| !unreachable_ips.contains(ip));
-                                    }
-                                    if let Some(ok_ip) = succeeded_ip {
-                                        if !timed_out_ips.is_empty() {
-                                            rec.peer.addrs.retain(|ip| {
-                                                *ip == ok_ip || !timed_out_ips.contains(ip)
-                                            });
-                                        }
-                                        if let Some(pos) =
-                                            rec.peer.addrs.iter().position(|&ip| ip == ok_ip)
-                                        {
-                                            let ip = rec.peer.addrs.remove(pos);
-                                            rec.peer.addrs.insert(0, ip);
-                                        }
-                                    } else if !timed_out_ips.is_empty() && rec.peer.addrs.len() > 1
-                                    {
-                                        let mut kept = Vec::with_capacity(rec.peer.addrs.len());
-                                        let mut demoted = Vec::new();
-                                        for &ip in &rec.peer.addrs {
-                                            if timed_out_ips.contains(&ip) {
-                                                demoted.push(ip);
-                                            } else {
-                                                kept.push(ip);
-                                            }
-                                        }
-                                        kept.extend(demoted);
-                                        rec.peer.addrs = kept;
-                                    }
-                                }
-                                if rec.peer.addrs.is_empty() {
-                                    remove_key = true;
-                                } else if got_200 {
-                                    rec.consecutive_errors = 0;
-                                } else {
-                                    let delay = invite_error_backoff(rec.consecutive_errors);
-                                    rec.consecutive_errors =
-                                        rec.consecutive_errors.saturating_add(1);
-                                    rec.next_try = Instant::now() + delay;
-                                }
-                            }
+                            let remove_key = map.get_mut(&key).is_some_and(|rec| {
+                                rec.record_attempt_outcome(AttemptOutcome {
+                                    attempted_port: peer_port,
+                                    succeeded_ip,
+                                    got_200,
+                                    unreachable_ips: &unreachable_ips,
+                                    failed_ips: &failed_ips,
+                                    aborted_by_state,
+                                    now: Instant::now(),
+                                })
+                            });
                             if remove_key {
                                 map.remove(&key);
                             }
@@ -380,6 +536,15 @@ impl CarPlayCtrlInviter {
         }
     }
 
+    /// Returns `true` while an explicit handshake pause (`pause_for`) is active.
+    pub fn is_paused(&self) -> bool {
+        self.pause_until
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .is_some_and(|until| Instant::now() < until)
+    }
+
     /// Clears any temporary handshake pause and wakes the inviter immediately.
     pub fn clear_pause(&self) {
         if let Ok(mut g) = self.pause_until.lock() {
@@ -400,25 +565,9 @@ impl CarPlayCtrlInviter {
         if let Ok(mut map) = lock.lock() {
             let now = Instant::now();
             match map.get_mut(&peer.instance) {
-                Some(rec) => {
-                    let changed = rec.peer.port != peer.port || rec.peer.addrs != peer.addrs;
-                    rec.peer = peer;
-                    rec.last_seen = now;
-                    if changed {
-                        rec.next_try = now;
-                        rec.consecutive_errors = 0;
-                    }
-                }
+                Some(rec) => rec.on_refresh(peer, now),
                 None => {
-                    map.insert(
-                        peer.instance.clone(),
-                        PeerRecord {
-                            peer,
-                            last_seen: now,
-                            next_try: now,
-                            consecutive_errors: 0,
-                        },
-                    );
+                    map.insert(peer.instance.clone(), PeerRecord::new(peer, now));
                 }
             }
             cv.notify_one();
@@ -668,6 +817,205 @@ mod tests {
         assert!(
             hits.load(Ordering::SeqCst) >= 1,
             "inviter must immediately invite when fresh SRV port & live addr arrive"
+        );
+
+        stop.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn sticky_demotion_preferred_ip_and_cooldown_survive_mdns_refreshes() {
+        assert_eq!(CTRL_CONNECT_TIMEOUT, Duration::from_millis(350));
+        assert!(CTRL_CONNECT_TIMEOUT <= Duration::from_millis(400));
+
+        let fe80 = IpAddr::V6(Ipv6Addr::new(
+            0xfe80, 0, 0, 0, 0x04ee, 0x2e10, 0xf22c, 0xc03e,
+        ));
+        let v4 = IpAddr::V4(Ipv4Addr::new(192, 168, 100, 103));
+        let stale_lan = IpAddr::V4(Ipv4Addr::new(10, 94, 20, 103));
+        let t0 = Instant::now();
+
+        // 1) Initial announcement with only fe80:: -> fe80:: times out and is demoted.
+        let mut rec = PeerRecord::new(
+            CarPlayCtrlPeer {
+                instance: "iPhone._carplay-ctrl._tcp.local".into(),
+                bt_id: None,
+                port: 51422,
+                addrs: vec![fe80],
+            },
+            t0,
+        );
+        assert_eq!(rec.candidates(2).len(), 1);
+        assert!(rec.candidates(2)[0].is_ipv6());
+
+        let remove = rec.record_attempt_outcome(AttemptOutcome {
+            attempted_port: 51422,
+            succeeded_ip: None,
+            got_200: false,
+            unreachable_ips: &[],
+            failed_ips: &[fe80],
+            aborted_by_state: false,
+            now: t0 + Duration::from_millis(350),
+        });
+        assert!(!remove);
+        assert_eq!(rec.demoted_ips, vec![fe80]);
+        assert_eq!(rec.consecutive_errors, 1);
+
+        // 2) Follow-up mDNS packet adds DHCP IPv4 alongside the timed-out fe80:: ->
+        //    wakes immediately (next_try == now) AND orders IPv4 strictly ahead of demoted fe80::!
+        let t1 = t0 + Duration::from_millis(400);
+        rec.on_refresh(
+            CarPlayCtrlPeer {
+                instance: "iPhone._carplay-ctrl._tcp.local".into(),
+                bt_id: None,
+                port: 51422,
+                addrs: vec![fe80, v4],
+            },
+            t1,
+        );
+        assert_eq!(rec.next_try, t1);
+        assert_eq!(rec.consecutive_errors, 0);
+        let cands = rec.candidates(2);
+        assert_eq!(cands.len(), 2);
+        assert_eq!(cands[0], SocketAddr::new(v4, 51422));
+        assert_eq!(
+            cands[1],
+            SocketAddr::V6(SocketAddrV6::new(
+                Ipv6Addr::new(0xfe80, 0, 0, 0, 0x04ee, 0x2e10, 0xf22c, 0xc03e),
+                51422,
+                0,
+                2
+            ))
+        );
+
+        // 3) IPv4 succeeds (200 OK) while stale_lan was unreachable -> IPv4 pinned first,
+        //    fe80:: remains demoted, and INVITE_OK_COOLDOWN suppresses immediate re-invites.
+        let t2 = t1 + Duration::from_millis(15);
+        assert!(!rec.record_attempt_outcome(AttemptOutcome {
+            attempted_port: 51422,
+            succeeded_ip: Some(v4),
+            got_200: true,
+            unreachable_ips: &[stale_lan],
+            failed_ips: &[],
+            aborted_by_state: false,
+            now: t2,
+        }));
+        assert_eq!(rec.preferred_ip, Some(v4));
+        assert_eq!(rec.next_try, t2 + INVITE_OK_COOLDOWN);
+
+        // 4) Follow-up mDNS refresh within INVITE_OK_COOLDOWN re-announcing [fe80, v4, stale_lan]
+        //    MUST NOT reset next_try, MUST NOT promote fe80::, and MUST drop stale_lan!
+        let t3 = t2 + Duration::from_millis(50);
+        rec.on_refresh(
+            CarPlayCtrlPeer {
+                instance: "iPhone._carplay-ctrl._tcp.local".into(),
+                bt_id: None,
+                port: 51422,
+                addrs: vec![fe80, v4, stale_lan],
+            },
+            t3,
+        );
+        assert_eq!(rec.next_try, t2 + INVITE_OK_COOLDOWN);
+        let cands_after = rec.candidates(2);
+        assert_eq!(cands_after.len(), 2);
+        assert_eq!(cands_after[0], SocketAddr::new(v4, 51422));
+        assert!(cands_after[1].is_ipv6());
+
+        // 5) Fresh SRV port resets demotion/cooldown/preferred history cleanly.
+        let t4 = t3 + Duration::from_millis(10);
+        rec.on_refresh(
+            CarPlayCtrlPeer {
+                instance: "iPhone._carplay-ctrl._tcp.local".into(),
+                bt_id: None,
+                port: 51999,
+                addrs: vec![v4, fe80],
+            },
+            t4,
+        );
+        assert_eq!(rec.next_try, t4);
+        assert!(rec.demoted_ips.is_empty());
+        assert!(rec.preferred_ip.is_none());
+        assert!(rec.candidates(2)[0].is_ipv6());
+    }
+
+    #[test]
+    fn ctrl_inviter_fails_over_to_ipv4_and_suppresses_duplicate_invite_after_200_ok() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicU32;
+
+        // Bind strictly IPv4 loopback so `[::1]:port` fails immediately while `127.0.0.1:port`
+        // answers 200 OK — proving fast failover + sticky demotion + zero duplicate invites.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let _srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let mut b = [0u8; 256];
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = s.read(&mut b);
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let inviter = CarPlayCtrlInviter::spawn(
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+            0,
+            ActiveSessionControl::new(),
+            Arc::clone(&stop),
+            || false,
+            |_| {},
+        );
+
+        let t_start = Instant::now();
+        inviter.on_peer(CarPlayCtrlPeer {
+            instance: "FailoverPhone._carplay-ctrl._tcp.local".into(),
+            bt_id: None,
+            port,
+            addrs: vec![
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ],
+        });
+        for _ in 0..80 {
+            if hits.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert!(
+            t_start.elapsed() < Duration::from_millis(500),
+            "IPv6 -> IPv4 failover must succeed quickly, took {:?}",
+            t_start.elapsed()
+        );
+
+        // Follow-up mDNS refreshes adding/reordering addrs on the same port right after 200 OK
+        // MUST NOT trigger a duplicate /ctrl-int/1/connect invite!
+        inviter.on_peer(CarPlayCtrlPeer {
+            instance: "FailoverPhone._carplay-ctrl._tcp.local".into(),
+            bt_id: None,
+            port,
+            addrs: vec![
+                IpAddr::V6(Ipv6Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+                IpAddr::V4(Ipv4Addr::new(127, 0, 0, 2)),
+            ],
+        });
+        thread::sleep(Duration::from_millis(220));
+        assert_eq!(
+            hits.load(Ordering::SeqCst),
+            1,
+            "mDNS refresh after 200 OK must not fire duplicate invite within cooldown"
         );
 
         stop.store(true, Ordering::SeqCst);
