@@ -125,10 +125,10 @@ pub trait HidOutputSink: Send + 'static {
     /// (strictly isolated from touch ACKs for stop-and-wait fallback mode).
     fn hid_ack_counter(&self) -> u32;
     /// Returns `true` for strict 1-in-flight stop-and-wait knob pacing (`CPRX_EV_STOP_WAIT=1`),
-    /// or `false` when Reverse Event `POST /command` is pipelined and discrete `±1` detents
-    /// should be dispatched directly without blocking on `200 OK`.
+    /// or `false` (default, matching `RtspCallbacks::ev_stop_wait()`) when Reverse Event
+    /// `POST /command` is pipelined and discrete `±1` detents should be dispatched directly.
     fn knob_stop_and_wait(&self) -> bool {
-        true
+        false
     }
     /// Returns true if the session was reset since last check (resets resampler & knob state).
     fn take_session_reset(&self) -> bool;

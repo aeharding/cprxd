@@ -525,6 +525,7 @@ pub fn spawn_reverse_event_channel(
                             inflight_rx.1.notify_all();
                         }
                         sender_rx.close();
+                        let _ = read_conn.stream().shutdown(Shutdown::Both);
                     })
             else {
                 sender_t.close();

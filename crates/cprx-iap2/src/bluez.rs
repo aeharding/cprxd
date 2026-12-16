@@ -512,6 +512,18 @@ impl PagingPauseState {
         self.handoff_mac = None;
     }
 
+    /// Clears a generic (non-post-creds) paging pause while preserving any active
+    /// post-`WifiCredentialsSent` `handoff_mac` pause (`45 s` unpaired / `20 s` paired).
+    /// Returns `true` iff no active post-creds pause remains (caller may safely re-arm pager).
+    pub fn clear_generic(&mut self, now: Instant) -> bool {
+        if self.handoff_mac(now).is_some() {
+            return false;
+        }
+        self.until = None;
+        self.handoff_mac = None;
+        true
+    }
+
     /// Evaluates an allowed `Device1.Connected=true` / `ServicesResolved=true` signal:
     /// - When a post-creds handoff pause is active for `handoff_mac` and the signal comes from
     ///   that *same* peer (or an unparseable path), preserves the pause and returns `false` so
@@ -853,8 +865,7 @@ impl DisconnectHoldState {
             return up == target;
         }
         if !self.is_paging_suppressed(now) {
-            if !in_pairing_window
-                && let Some(ref displaced) = self.displaced_after_pairing_exit
+            if let Some(ref displaced) = self.displaced_after_pairing_exit
                 && displaced == &up
             {
                 return false;
@@ -911,17 +922,13 @@ impl DisconnectHoldState {
         }
         let up = peer_mac.to_ascii_uppercase();
         if in_pairing_window || self.is_pairing_hold_active(now) {
-            if let Some(other_sup) = self.suppressed_mac.take()
-                && other_sup != up
-            {
-                self.displaced_after_pairing_exit = Some(other_sup);
-                self.pairing_hold_until = None;
-                self.user_disconnected = false;
-                self.connect_target = None;
-                self.pinned_paging_target = None;
-            } else {
-                self.clear();
-            }
+            let displaced = self.suppressed_mac.take().filter(|m| m != &up).or_else(|| {
+                self.displaced_after_pairing_exit
+                    .take()
+                    .filter(|m| m != &up)
+            });
+            self.clear();
+            self.displaced_after_pairing_exit = displaced;
             return true;
         }
         if let Some(target) = self.active_connect_target(now) {
@@ -1198,6 +1205,7 @@ pub mod dbus_impl {
         /// bounded pairing hold while preserving any pre-existing indefinite user-disconnect hold
         /// and keeping any pairing-displaced peer out of background paging until explicitly reconnected.
         pub fn exit_pairing_mode(&self) {
+            let now = Instant::now();
             if let Ok(mut p) = self.explicit_pairing_until.lock() {
                 *p = None;
             }
@@ -1209,14 +1217,17 @@ pub mod dbus_impl {
                     h.is_user_disconnected()
                 })
                 .unwrap_or(false);
-            if let Ok(mut p) = self.pause_paging.lock() {
-                p.clear();
-            }
-            if !still_user_disconnected
+            let cleared_pause = self
+                .pause_paging
+                .lock()
+                .map(|mut p| p.clear_generic(now))
+                .unwrap_or(true);
+            if cleared_pause
+                && !still_user_disconnected
                 && !self.wifi_carplay_active.load(Ordering::Relaxed)
                 && let Ok(mut pg) = self.pager.lock()
             {
-                pg.reset_and_arm(Instant::now(), Duration::from_millis(300));
+                pg.reset_and_arm(now, Duration::from_millis(300));
             }
         }
 
@@ -1293,11 +1304,13 @@ pub mod dbus_impl {
             }
         }
 
-        /// Immediately clears any temporary outbound BT paging pause (e.g. after rejecting an
-        /// unauthorized or suppressed RTSP peer so targeted BT paging resumes without a stall).
+        /// Clears any generic outbound BT paging pause (e.g. after rejecting an unauthorized or
+        /// suppressed RTSP peer so targeted BT paging resumes without a stall), while preserving
+        /// any active post-`WifiCredentialsSent` `handoff_mac` pause so a stray displaced-peer
+        /// probe can never wipe iOS's `"Use CarPlay?"` protection window.
         pub fn clear_paging_pause(&self) {
             if let Ok(mut g) = self.pause_paging.lock() {
-                g.clear();
+                let _ = g.clear_generic(Instant::now());
             }
         }
 
@@ -1483,6 +1496,9 @@ pub mod dbus_impl {
             }
             if let Ok(mut p) = self.explicit_pairing_until.lock() {
                 *p = None;
+            }
+            if let Ok(mut p) = self.pause_paging.lock() {
+                p.clear();
             }
             if let Ok(mut h) = self.disconnect_hold.lock() {
                 h.clear_all_pairings();
@@ -3609,6 +3625,56 @@ mod tests {
     }
 
     #[test]
+    fn real_hardware_pairing_device_connected_then_inbound_rfcomm_preserves_displaced_phone_and_pins_target()
+     {
+        let mut hold = DisconnectHoldState::default();
+        let t0 = Instant::now();
+        let phone_a = "02:AA:BB:CC:DD:01";
+        let phone_b = "02:AA:BB:CC:DD:02";
+
+        // 1) Pair New Phone while Phone A is active -> arm_pairing(Phone A).
+        hold.arm_pairing(Some(phone_a), t0, Duration::from_secs(180));
+
+        // 2) Phone B emits Device1.Connected while in_pairing_window == true:
+        //    MUST allow Phone B while moving Phone A into `displaced_after_pairing_exit`.
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(hold.on_device_connected(phone_b, t1, true));
+        assert_eq!(hold.suppressed_mac(), Some(phone_a));
+
+        // 3) Stray Device1.Connected from displaced Phone A while in_pairing_window is STILL true:
+        //    MUST be rejected (P1-1 Gap A)!
+        assert!(!hold.on_device_connected(phone_a, t1 + Duration::from_millis(50), true));
+
+        // 4) Phone B opens inbound RFCOMM ch 19 (`Profile1.NewConnection`) while in_pairing_window
+        //    is STILL true: MUST accept Phone B AND preserve Phone A in displaced suppression (P1-1 Gap B)!
+        let t2 = t1 + Duration::from_millis(200);
+        assert!(hold.on_inbound_profile_connection(phone_b, t2, true));
+        assert_eq!(hold.suppressed_mac(), Some(phone_a));
+        assert!(!hold.on_device_connected(phone_a, t2, false));
+        assert!(!hold.on_inbound_profile_connection(phone_a, t2, false));
+
+        // 5) Phone B finishes iAP2 WifiCredentialsSent -> clear_for_handoff(Some(Phone B))
+        //    MUST keep Phone A suppressed AND pin Phone B as target!
+        let t3 = t2 + Duration::from_secs(1);
+        hold.clear_for_handoff(Some(phone_b), t3, BT_CONNECT_TARGET_WINDOW);
+        assert_eq!(hold.suppressed_mac(), Some(phone_a));
+        assert_eq!(hold.pinned_paging_target(), Some(phone_b));
+        assert_eq!(hold.active_connect_target(t3), Some(phone_b));
+        assert_eq!(
+            hold.filter_paging_candidates(vec![phone_a.into(), phone_b.into()], t3),
+            vec![phone_b.to_string()]
+        );
+
+        // 6) Same-phone re-pairing inside pairing window STILL clears Phone A cleanly!
+        let mut same_hold = DisconnectHoldState::default();
+        same_hold.arm_pairing(Some(phone_a), t0, Duration::from_secs(180));
+        same_hold.clear_pairing();
+        assert_eq!(same_hold.suppressed_mac(), Some(phone_a));
+        assert!(same_hold.on_inbound_profile_connection(phone_a, t1, true));
+        assert_eq!(same_hold.suppressed_mac(), None);
+    }
+
+    #[test]
     fn post_creds_paging_pause_survives_same_mac_device_connected_and_short_generic_pause() {
         let mut pause = PagingPauseState::default();
         let t0 = Instant::now();
@@ -3633,7 +3699,16 @@ mod tests {
             Some(phone_b)
         );
 
-        // 3) Same-MAC Device1.Connected / ServicesResolved (and unparseable None path) MUST NOT
+        // 3) `clear_generic()` (used by `exit_pairing_mode()` and displaced-peer RTSP rejection)
+        //    MUST preserve an active post-creds pause and return `false` (P1-2)!
+        assert!(!pause.clear_generic(t0 + Duration::from_secs(8)));
+        assert!(pause.is_paused(t0 + Duration::from_secs(44)));
+        assert_eq!(
+            pause.handoff_mac(t0 + Duration::from_secs(44)),
+            Some(phone_b)
+        );
+
+        // 4) Same-MAC Device1.Connected / ServicesResolved (and unparseable None path) MUST NOT
         //    wipe the post-creds pause or wake the pager!
         assert!(!pause.should_wake_on_device_connected(
             Some("02:aa:bb:cc:dd:02"),
@@ -3642,15 +3717,25 @@ mod tests {
         assert!(!pause.should_wake_on_device_connected(None, t0 + Duration::from_secs(12)));
         assert!(pause.is_paused(t0 + Duration::from_secs(44)));
 
-        // 4) Distinct allowed phone wakes cleanly and clears the pause.
+        // 5) Distinct allowed phone wakes cleanly and clears the pause.
         assert!(pause.should_wake_on_device_connected(Some(phone_c), t0 + Duration::from_secs(15)));
         assert!(!pause.is_paused(t0 + Duration::from_secs(15)));
 
-        // 5) Paired 20 s pause: preserved across same-MAC signal until expiry, cleared on `clear()`.
+        // 6) Generic non-handoff pause IS cleared by `clear_generic()`, returning `true`.
+        let t_gen = t0 + Duration::from_secs(50);
+        pause.pause_generic(t_gen, Duration::from_secs(12));
+        assert!(pause.is_paused(t_gen + Duration::from_secs(5)));
+        assert!(pause.clear_generic(t_gen + Duration::from_secs(5)));
+        assert!(!pause.is_paused(t_gen + Duration::from_secs(5)));
+
+        // 7) Paired 20 s pause: preserved across same-MAC signal & clear_generic until expiry,
+        //    cleared immediately on explicit `clear()` (`ConnectSession` / Wi-Fi live).
         let t1 = t0 + Duration::from_secs(60);
         pause.pause_for_post_creds(Some(phone_b), t1, Duration::from_secs(20));
+        assert!(!pause.clear_generic(t1 + Duration::from_secs(5)));
         assert!(!pause.should_wake_on_device_connected(Some(phone_b), t1 + Duration::from_secs(8)));
         assert!(pause.is_paused(t1 + Duration::from_secs(19)));
+        assert!(pause.clear_generic(t1 + Duration::from_secs(20)));
         assert!(pause.should_wake_on_device_connected(Some(phone_b), t1 + Duration::from_secs(20)));
         pause.pause_for_post_creds(Some(phone_b), t1, Duration::from_secs(20));
         pause.clear();

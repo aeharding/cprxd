@@ -1701,7 +1701,8 @@ impl SharedRuntimeState {
     }
 
     /// Scheduled right after BT iAP2 `WifiCredentialsSent`:
-    /// 1) Immediately pauses BT paging 8 s + boosts mDNS discovery + arms `post_creds_rfcomm`.
+    /// 1) Immediately pauses BT paging (`45 s` unpaired / `20 s` paired, guarded against same-MAC
+    ///    `Device1.Connected` reset) + boosts mDNS discovery + arms `post_creds_rfcomm`.
     /// 2) Waits directly for `cprx-iap2-bt` to close RFCOMM (`BtStatusEvent::RfcommClosed`, bounded
     ///    by `POST_WIFI_CREDS_CLOSE_WAIT_CAP = 550 ms`), eliminating blind sleep coupling.
     /// 3) Synchronously disconnects BT ACL and waits up to `POST_WIFI_DISCONNECT_WAIT` (`3,000 ms`,
@@ -1713,8 +1714,8 @@ impl SharedRuntimeState {
     /// 4) Immediately AFTER `PostCredsDetachGuard` drops, applies `wifi_priority=true`
     ///    (`bt_coex_state=0` / `RadioPriority { wifi_priority: true }`), EVEN IF RTSP already
     ///    passed `pair_verify_ok` (`session_ctl.is_active() == true`) while detach was in flight.
-    /// 5) When no RTSP session is installed yet, guards with an 8 s connect watchdog restoring
-    ///    `wifi_priority=false` if RTSP never opens.
+    /// 5) When no RTSP session is installed yet, guards with a `10 s` connect watchdog restoring
+    ///    `wifi_priority=false` calmly if RTSP never opens (without waking BT paging).
     #[allow(dead_code)]
     pub fn schedule_post_creds_handoff(self: &Arc<Self>, peer_mac: Option<String>) {
         // Fresh BT iAP2 WifiCredentialsSent clears any prior DisconnectSession / pairing suppression,
