@@ -143,7 +143,7 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 11. **`alt_audio_state`** — `{ "active": bool }` (spoken navigation / alert classifier edge).
 12. **`radio_priority`** — `{"v":1,"ts_ms":1200,"event":{"type":"radio_priority","wifi_priority":true}}`  
     Emitted on every logical Wi-Fi/BT radio priority transition — **including when `--bt-coex-path=none`** — preserving sub-9 s cold-boot Wi-Fi handoff when an external supervisor owns sysfs:
-    - `wifi_priority: true`: `+280 ms` after BT iAP2 `WifiCredentialsSent`, `mdns_ctrl_found`, `rtsp_accept`, `session_live`, or `set_pairing_mode(false)` while live.
+    - `wifi_priority: true`: after BT iAP2 `WifiCredentialsSent` RFCOMM close + synchronous BT ACL `LMP_DETACH` (`<= 2,500 ms`), on `mdns_ctrl_found` / `rtsp_accept` / `pair_verify_ok` (deferred while a `post_wifi_creds` detach is in flight), `session_live`, or `set_pairing_mode(false)` while live.
     - `wifi_priority: false`: `8 s` connect watchdog expiry, `set_pairing_mode(true)` / BlueZ `Adapter1.Discoverable`, `disconnect_session`, `forget_device`, `clear_pairings`, `session_ended`, or daemon `shutdown`.
 13. **`diag_dump`** — `{"v":1,"ts_ms":1300,"event":{"type":"diag_dump","uptime_ms":...,"errors":0,"audio_trims":0,"coex_watchdogs":0,"sessions_connected":1,"ring_bytes":...,"truncated":false,"lines":[...]}}`  
     Bounded tail snapshot of the 64 KiB flight recorder (`<= 10 KiB` raw payload so NDJSON stays safely under the `16 KiB` line cap).
