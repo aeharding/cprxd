@@ -2893,3 +2893,146 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn send_hid_and_disconnect_session_emit_always_on_life_logs() {
+    use super::hid_sink::{dispatch_continuity_hid, format_send_hid_detail};
+    use crate::config::AcHomeMode;
+    use crate::ipc::CarPlayHidAction;
+    use cprx_rtsp::events::ReverseEventSender;
+
+    log::set_verbose(false);
+
+    // 1. Exact formatting for all 8 CarPlayHidAction variants.
+    assert_eq!(
+        format_send_hid_detail(CarPlayHidAction::AcHomePulse, true),
+        "action=acHomePulse sent=true"
+    );
+    assert_eq!(
+        format_send_hid_detail(CarPlayHidAction::AcBack { pressed: true }, true),
+        "action=acBack sent=true pressed=true"
+    );
+    assert_eq!(
+        format_send_hid_detail(CarPlayHidAction::AcBack { pressed: false }, false),
+        "action=acBack sent=false pressed=false"
+    );
+    assert_eq!(
+        format_send_hid_detail(CarPlayHidAction::SiriVoicePulse, true),
+        "action=siriVoicePulse sent=true"
+    );
+    assert_eq!(
+        format_send_hid_detail(CarPlayHidAction::PlayPausePulse, true),
+        "action=playPausePulse sent=true"
+    );
+    assert_eq!(
+        format_send_hid_detail(CarPlayHidAction::NextTrackPulse, true),
+        "action=nextTrackPulse sent=true"
+    );
+    assert_eq!(
+        format_send_hid_detail(CarPlayHidAction::PrevTrackPulse, true),
+        "action=prevTrackPulse sent=true"
+    );
+    assert_eq!(
+        format_send_hid_detail(CarPlayHidAction::CallAnswerPulse, true),
+        "action=callAnswerPulse sent=true"
+    );
+    assert_eq!(
+        format_send_hid_detail(CarPlayHidAction::CallHangupPulse, false),
+        "action=callHangupPulse sent=false"
+    );
+
+    // 2. Active vs closed ReverseEventSender synchronous AcBack dispatch + None dispatch.
+    let tx = ReverseEventSender::new();
+    assert!(dispatch_continuity_hid(
+        Some(tx.clone()),
+        CarPlayHidAction::AcBack { pressed: true },
+        AcHomeMode::SoftHome,
+        (40, 440),
+        true,
+    ));
+    tx.close();
+    assert!(!dispatch_continuity_hid(
+        Some(tx),
+        CarPlayHidAction::AcBack { pressed: false },
+        AcHomeMode::SoftHome,
+        (40, 440),
+        true,
+    ));
+    assert!(!dispatch_continuity_hid(
+        None,
+        CarPlayHidAction::PlayPausePulse,
+        AcHomeMode::SoftHome,
+        (40, 440),
+        true,
+    ));
+
+    // 3. ContinuityCommand::SendHid (no active session) and DisconnectSession always-on LIFE logs.
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-w17d-hid-log-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    let store = Arc::new(Mutex::new(
+        PairingStore::load_or_init(&cfg.homekit_path).unwrap(),
+    ));
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::clone(&stop),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        store,
+        ActiveSessionControl::new(),
+    );
+
+    st.handle_continuity_command(ContinuityCommand::SendHid {
+        action: CarPlayHidAction::SiriVoicePulse,
+    });
+    st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+        clear_bt_last: false,
+        bt_mac: None,
+    });
+
+    let diag = log::snapshot_diag(0, 0);
+    assert!(
+        diag.lines
+            .iter()
+            .any(|l| l.contains("SEND_HID: action=acBack sent=true pressed=true")),
+        "missing open AcBack SEND_HID LIFE log"
+    );
+    assert!(
+        diag.lines
+            .iter()
+            .any(|l| l.contains("SEND_HID: action=acBack sent=false pressed=false")),
+        "missing closed AcBack SEND_HID LIFE log"
+    );
+    assert!(
+        diag.lines
+            .iter()
+            .any(|l| l.contains("SEND_HID: action=playPausePulse sent=false")),
+        "missing no-session PlayPausePulse SEND_HID LIFE log"
+    );
+    assert!(
+        diag.lines
+            .iter()
+            .any(|l| l.contains("SEND_HID: action=siriVoicePulse sent=false")),
+        "missing ContinuityCommand::SendHid SiriVoicePulse SEND_HID LIFE log"
+    );
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("DISCONNECT_SESSION: reason=ipc_command clear_bt_last=false bt_mac=None")
+        }),
+        "missing DISCONNECT_SESSION LIFE log on ACC-OFF/IPC disconnect"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}

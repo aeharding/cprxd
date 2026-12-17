@@ -152,11 +152,8 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             state.request_keyframe();
         }
         ContinuityCommand::SendHid { action } => {
-            let Some(tx) = state.session_ctl.event_sender() else {
-                return;
-            };
             dispatch_continuity_hid(
-                tx,
+                state.session_ctl.event_sender(),
                 action,
                 state.cfg.ac_home_mode,
                 state.cfg.soft_home_xy,
