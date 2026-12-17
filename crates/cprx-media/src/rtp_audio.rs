@@ -14,7 +14,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6, UdpSocket};
 use std::os::unix::io::{AsRawFd, FromRawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -74,16 +74,99 @@ pub struct RtpAudioStreamConfig {
     pub mic_tx_sndbuf: u32,
 }
 
+/// Computes peak absolute PCM amplitude (`0..=32768`, handling `i16::MIN` without overflow).
+#[inline]
+pub fn peak_abs_i16(samples: &[i16]) -> u16 {
+    let mut peak = 0u16;
+    for &s in samples {
+        let a = s.unsigned_abs();
+        if a > peak {
+            peak = a;
+        }
+    }
+    peak
+}
+
+/// Snapshot of per-stream RTP audio RX packet/frame/error counters emitted on `CARPLAY_CLOSE_AUDIO`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RtpAudioStatsSnapshot {
+    pub rx_packets: u32,
+    pub rx_frames: u32,
+    pub decrypt_errs: u32,
+    pub decode_errs: u32,
+    pub max_peak_i16: u16,
+}
+
+/// Single-writer 32-bit atomic counters updated by the RTP RX thread (zero 64-bit atomics).
+#[derive(Default)]
+struct RtpAudioStats {
+    rx_packets: AtomicU32,
+    rx_frames: AtomicU32,
+    decrypt_errs: AtomicU32,
+    decode_errs: AtomicU32,
+    max_peak_i16: AtomicU32,
+}
+
+impl RtpAudioStats {
+    #[inline]
+    fn record_decoded(&self, frames: usize, peak: u16) -> u32 {
+        let add_frames = u32::try_from(frames).unwrap_or(u32::MAX);
+        let total_frames = self
+            .rx_frames
+            .load(Ordering::Relaxed)
+            .saturating_add(add_frames);
+        self.rx_frames.store(total_frames, Ordering::Relaxed);
+        let peak_u32 = u32::from(peak);
+        if peak_u32 > self.max_peak_i16.load(Ordering::Relaxed) {
+            self.max_peak_i16.store(peak_u32, Ordering::Relaxed);
+        }
+        // Release store on `rx_packets` publishes updated `rx_frames` & `max_peak_i16` on ARMv7.
+        let pkts = self.rx_packets.load(Ordering::Relaxed).saturating_add(1);
+        self.rx_packets.store(pkts, Ordering::Release);
+        pkts
+    }
+
+    #[inline]
+    fn inc_decrypt_err(&self) {
+        let next = self.decrypt_errs.load(Ordering::Relaxed).saturating_add(1);
+        self.decrypt_errs.store(next, Ordering::Release);
+    }
+
+    #[inline]
+    fn inc_decode_err(&self) {
+        let next = self.decode_errs.load(Ordering::Relaxed).saturating_add(1);
+        self.decode_errs.store(next, Ordering::Release);
+    }
+
+    fn snapshot(&self) -> RtpAudioStatsSnapshot {
+        // Acquire load of `rx_packets` pairs with `record_decoded`'s Release store.
+        let rx_packets = self.rx_packets.load(Ordering::Acquire);
+        RtpAudioStatsSnapshot {
+            rx_packets,
+            rx_frames: self.rx_frames.load(Ordering::Relaxed),
+            decrypt_errs: self.decrypt_errs.load(Ordering::Acquire),
+            decode_errs: self.decode_errs.load(Ordering::Acquire),
+            max_peak_i16: self.max_peak_i16.load(Ordering::Relaxed).min(32_768) as u16,
+        }
+    }
+}
+
 /// Active handle for an open RTP audio stream (downlink RX + optional uplink mic TX).
 pub struct RtpAudioStreamHandle {
     pub stream_type: u8,
     pub lane: MixerLane,
     stop: Arc<AtomicBool>,
+    stats: Arc<RtpAudioStats>,
 }
 
 impl RtpAudioStreamHandle {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+    }
+
+    /// Returns cumulative downlink RX packet, decoded-frame, peak amplitude, and error counters.
+    pub fn stats_snapshot(&self) -> RtpAudioStatsSnapshot {
+        self.stats.snapshot()
     }
 }
 
@@ -262,12 +345,14 @@ where
     let (lane, _is_voice) = classify_stream_lane(cfg.stream_type, cfg.input, &cfg.audio_type);
     let keys = derive_data_stream_keys(&cfg.shared_secret, cfg.stream_connection_id);
     let stop = Arc::new(AtomicBool::new(false));
+    let stats = Arc::new(RtpAudioStats::default());
     let log_cb = Arc::new(on_log);
 
     mixer.on_stream_opened(lane);
 
     // 1. Spawn Downlink RTP RX thread
     let stop_rx = Arc::clone(&stop);
+    let stats_rx = Arc::clone(&stats);
     let mixer_rx = mixer.clone();
     let log_rx = Arc::clone(&log_cb);
     let spf = cfg.spf;
@@ -291,8 +376,10 @@ where
             let mut pcm_48k: Vec<i16> = Vec::with_capacity(8192);
             let mut last_seq: Option<u16> = None;
             let mut rx_logged = false;
+            let mut signal_logged = false;
             let mut decrypt_err_lim = AudioRxErrLimiter::new(AUDIO_RX_ERR_LOG_INTERVAL);
             let mut decode_err_lim = AudioRxErrLimiter::new(AUDIO_RX_ERR_LOG_INTERVAL);
+            let ch_div = usize::from(spec.channels.max(1));
 
             while !stop_rx.load(Ordering::Relaxed) {
                 let n = match sock.recv(&mut pkt_buf) {
@@ -318,6 +405,7 @@ where
                 let Some((_pt, seq, _ts, payload)) =
                     decrypt_rtp_in_place(&rx_key, &mut pkt_buf[..n])
                 else {
+                    stats_rx.inc_decrypt_err();
                     if let Some(suppressed) = decrypt_err_lim.record(Instant::now()) {
                         let hdr0 = pkt_buf.first().copied().unwrap_or(0);
                         let hdr1 = pkt_buf.get(1).copied().unwrap_or(0);
@@ -348,14 +436,26 @@ where
 
                 match decoder.decode(payload, &mut pcm_raw) {
                     Ok(()) if !pcm_raw.is_empty() => {
+                        let pkt_peak = peak_abs_i16(&pcm_raw);
+                        let rx_pkts = stats_rx.record_decoded(pcm_raw.len() / ch_div, pkt_peak);
                         if !rx_logged {
                             rx_logged = true;
+                            if pkt_peak > 0 {
+                                signal_logged = true;
+                            }
                             log_rx(&format!(
-                                "CARPLAY_AUDIO_RX_ACTIVE: stream_type={stype} codec={:?} rate={} ch={} samples={} lane={:?}",
+                                "CARPLAY_AUDIO_RX_ACTIVE: stream_type={stype} codec={:?} rate={} ch={} samples={} peak_i16={} lane={:?}",
                                 spec.codec,
                                 spec.sample_rate,
                                 spec.channels,
                                 pcm_raw.len(),
+                                pkt_peak,
+                                lane
+                            ));
+                        } else if !signal_logged && pkt_peak > 0 {
+                            signal_logged = true;
+                            log_rx(&format!(
+                                "CARPLAY_AUDIO_RX_SIGNAL: stream_type={stype} peak_i16={pkt_peak} after_pkts={rx_pkts} lane={:?}",
                                 lane
                             ));
                         }
@@ -364,6 +464,7 @@ where
                     }
                     Ok(()) => {}
                     Err(e) => {
+                        stats_rx.inc_decode_err();
                         if let Some(suppressed) = decode_err_lim.record(Instant::now()) {
                             log_rx(&format!(
                                 "AUDIO_RX_ERR: stream_type={stype} kind=decode codec={:?} payload_len={} err={e} suppressed={suppressed}",
@@ -425,6 +526,7 @@ where
             stream_type: stype,
             lane,
             stop,
+            stats,
         },
     ))
 }
@@ -789,6 +891,140 @@ mod tests {
             got.iter()
                 .any(|l| l.contains("AUDIO_RX_ERR: stream_type=102 kind=decode")),
             "expected decode AUDIO_RX_ERR log, got: {got:?}"
+        );
+        let snap = handle.stats_snapshot();
+        assert_eq!(snap.decrypt_errs, 1);
+        assert_eq!(snap.decode_errs, 1);
+        assert_eq!(snap.rx_packets, 0);
+        assert_eq!(snap.rx_frames, 0);
+    }
+
+    #[test]
+    fn rtp_audio_stream_logs_peak_i16_signal_and_tracks_close_totals() {
+        use crate::alsa::StereoPlaybackSink;
+        use crate::codecs::encode_i16_to_l16_be;
+        use crate::mixer::{AudioMixerHandle, MixerCallbacks};
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex;
+
+        assert_eq!(peak_abs_i16(&[]), 0);
+        assert_eq!(peak_abs_i16(&[0, 0, -500, 1200]), 1200);
+        assert_eq!(peak_abs_i16(&[i16::MIN, 100]), 32_768);
+
+        struct DummySink;
+        impl StereoPlaybackSink for DummySink {
+            fn ensure_open(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn is_open(&self) -> bool {
+                false
+            }
+            fn write_frames(&mut self, buf: &[i16]) -> io::Result<usize> {
+                Ok(buf.len() / 2)
+            }
+            fn delay_frames(&self) -> Option<isize> {
+                Some(0)
+            }
+            fn drop_and_prepare(&mut self) {}
+            fn close(&mut self) {}
+        }
+        struct DummyCb;
+        impl MixerCallbacks for DummyCb {
+            fn on_alt_audio_state(&self, _active: bool) {}
+            fn on_nav_split_state(&self, _active: bool) {}
+            fn on_audio_error(&self, _msg: &str) {}
+        }
+
+        let mixer_stop = Arc::new(AtomicBool::new(false));
+        let mixer =
+            AudioMixerHandle::spawn(false, DummySink, Arc::new(DummyCb), Arc::clone(&mixer_stop));
+        let secret = [0x55u8; 32];
+        let conn_id = 77u64;
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_c = Arc::clone(&logs);
+
+        let cfg = RtpAudioStreamConfig {
+            stream_type: 100,
+            stream_connection_id: conn_id,
+            audio_format: 1 << 15, // L16 BE 48 kHz stereo
+            audio_type: "media".into(),
+            input: false,
+            spf: 0,
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_scope_id: 0,
+            peer_data_port: None,
+            shared_secret: secret,
+            alsa_dev: "null".into(),
+            mic_tx_sndbuf: 32_768,
+        };
+        let (port, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
+            logs_c.lock().unwrap().push(msg.to_string());
+        })
+        .expect("spawn rtp L16 stream");
+
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx_key = derive_data_stream_keys(&secret, conn_id).server_read_key;
+
+        // 1) Lead-in digital silence packet (8 stereo frames = 16 samples)
+        let mut wire = Vec::new();
+        let mut pkt = Vec::new();
+        encode_i16_to_l16_be(&[0i16; 16], &mut wire);
+        encrypt_rtp_packet(&rx_key, 100, true, 1, 0, 1, 0, &wire, &mut pkt);
+        tx.send_to(&pkt, ("127.0.0.1", port)).unwrap();
+
+        // 2) First non-silent music packet (peak = 18432)
+        let mut samples2 = [0i16; 16];
+        samples2[3] = -18_432;
+        encode_i16_to_l16_be(&samples2, &mut wire);
+        encrypt_rtp_packet(&rx_key, 100, false, 2, 8, 1, 1, &wire, &mut pkt);
+        tx.send_to(&pkt, ("127.0.0.1", port)).unwrap();
+
+        // 3) Louder packet (peak = 25000) -> updates max_peak_i16 without duplicate SIGNAL log
+        let mut samples3 = [0i16; 16];
+        samples3[4] = 25_000;
+        encode_i16_to_l16_be(&samples3, &mut wire);
+        encrypt_rtp_packet(&rx_key, 100, false, 3, 16, 1, 2, &wire, &mut pkt);
+        tx.send_to(&pkt, ("127.0.0.1", port)).unwrap();
+
+        for _ in 0..40 {
+            if handle.stats_snapshot().rx_packets >= 3 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        handle.stop();
+        mixer_stop.store(true, Ordering::SeqCst);
+
+        let snap = handle.stats_snapshot();
+        assert_eq!(snap.rx_packets, 3);
+        assert_eq!(snap.rx_frames, 24);
+        assert_eq!(snap.max_peak_i16, 25_000);
+        assert_eq!(snap.decrypt_errs, 0);
+        assert_eq!(snap.decode_errs, 0);
+
+        let got = logs.lock().unwrap();
+        assert!(
+            got.iter().any(|l| {
+                l.contains("CARPLAY_AUDIO_RX_ACTIVE: stream_type=100")
+                    && l.contains("samples=16")
+                    && l.contains("peak_i16=0")
+            }),
+            "expected CARPLAY_AUDIO_RX_ACTIVE with peak_i16=0, got: {got:?}"
+        );
+        let signal_logs: Vec<_> = got
+            .iter()
+            .filter(|l| l.contains("CARPLAY_AUDIO_RX_SIGNAL:"))
+            .collect();
+        assert_eq!(
+            signal_logs.len(),
+            1,
+            "expected exactly one CARPLAY_AUDIO_RX_SIGNAL log, got: {got:?}"
+        );
+        assert!(
+            signal_logs[0].contains("peak_i16=18432") && signal_logs[0].contains("after_pkts=2"),
+            "unexpected CARPLAY_AUDIO_RX_SIGNAL line: {:?}",
+            signal_logs[0]
         );
     }
 }

@@ -2676,3 +2676,181 @@ fn wave14_post_creds_pause_durations_120s_target_affinity_and_session_state_peer
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
+    use crate::ipc::{
+        Entity, ModeChangeRequest, ModeTransferType, ResourceConstraint, ResourceTransfer,
+        SpeechMode, SpeechState,
+    };
+    use cprx_media::alsa::StereoPlaybackSink;
+    use cprx_media::mixer::{AudioMixerHandle, MixerCallbacks};
+    use cprx_rtsp::server::{AudioStreamSetup, WireModesState};
+    use std::net::Ipv4Addr;
+
+    struct NullSink;
+    impl StereoPlaybackSink for NullSink {
+        fn ensure_open(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+        fn is_open(&self) -> bool {
+            false
+        }
+        fn write_frames(&mut self, buf: &[i16]) -> std::io::Result<usize> {
+            Ok(buf.len() / 2)
+        }
+        fn delay_frames(&self) -> Option<isize> {
+            Some(0)
+        }
+        fn drop_and_prepare(&mut self) {}
+        fn close(&mut self) {}
+    }
+    struct NullMixerCb;
+    impl MixerCallbacks for NullMixerCb {
+        fn on_alt_audio_state(&self, _active: bool) {}
+        fn on_nav_split_state(&self, _active: bool) {}
+        fn on_audio_error(&self, _msg: &str) {}
+    }
+
+    let dir = std::env::temp_dir().join(format!(
+        "cprx-w15-modes-audio-diag-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.run_dir = dir.clone();
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    cfg.wifi_iap2 = false;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let store = Arc::new(Mutex::new(
+        PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap(),
+    ));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::clone(&stop),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        store,
+        ActiveSessionControl::new(),
+    );
+    let mixer = AudioMixerHandle::spawn(false, NullSink, Arc::new(NullMixerCb), Arc::clone(&stop));
+    st.set_audio_mixer(mixer);
+    let cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+
+    // Quiet mode (default): Modes transitions, SETUP warnings, and CARPLAY_CLOSE_AUDIO totals
+    // must all record loudly in the always-on flight recorder.
+    log::set_verbose(false);
+    let initial = WireModesState::initial();
+    assert_eq!(
+        format_wire_modes_summary(&initial),
+        "screen=ctrl(perm=ctrl) main_audio=acc(perm=acc) speech=none(-1) call=none tbt=none"
+    );
+    assert!(st.record_modes_transition(&initial));
+    // Identical repeat must be suppressed (zero spam)
+    assert!(!st.record_modes_transition(&initial));
+
+    // Actual transition (Controller takes MainAudio + Siri Speaking) must trigger transition log
+    let mut active_audio = initial.clone();
+    active_audio.main_audio_entity = 1;
+    active_audio.main_audio_permanent = 1;
+    active_audio.speech_entity = 1;
+    active_audio.speech_mode = 1;
+    cb.on_modes_changed(&active_audio);
+    assert!(!st.record_modes_transition(&active_audio));
+
+    // Next session resets logged mode baseline cleanly
+    st.clear_logged_modes();
+    assert!(st.record_modes_transition(&active_audio));
+
+    // Outbound host ChangeModes request summary formatting
+    let req = ModeChangeRequest {
+        screen: Some(ResourceTransfer {
+            transfer: ModeTransferType::Take,
+            entity: Entity::Accessory,
+            reason: None,
+            take_constraint: Some(ResourceConstraint::Anytime),
+            borrow_constraint: Some(ResourceConstraint::Anytime),
+        }),
+        main_audio: Some(ResourceTransfer {
+            transfer: ModeTransferType::Borrow,
+            entity: Entity::Accessory,
+            reason: None,
+            take_constraint: None,
+            borrow_constraint: None,
+        }),
+        speech: Some(Some(SpeechState {
+            entity: Entity::Controller,
+            mode: SpeechMode::Recognizing,
+        })),
+        phone_call: Some(Some(Entity::Controller)),
+        turn_by_turn: Some(None),
+    };
+    assert_eq!(
+        format_mode_change_request_summary(&req),
+        "screen=take:acc main_audio=borrow:acc speech=ctrl:recognizing call=ctrl tbt=clear"
+    );
+    assert_eq!(
+        format_mode_change_request_summary(&ModeChangeRequest::default()),
+        "empty"
+    );
+
+    // Open + teardown an L16 audio stream and verify CARPLAY_CLOSE_AUDIO logs rx totals!
+    let _port = cb
+        .on_setup_audio(AudioStreamSetup {
+            stream_type: 100,
+            stream_connection_id: 9001,
+            audio_format: 1 << 15,
+            audio_type: "media".into(),
+            audio_latency_ms: 50,
+            input: false,
+            spf: 0,
+            ct: None,
+            audio_buffer_size: None,
+            raw_keys: vec!["audioFormat".into(), "type".into()],
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_scope_id: 0,
+            peer_data_port: None,
+            peer_control_port: None,
+            shared_secret: [0x33; 32],
+        })
+        .expect("setup audio stream 100");
+    cb.on_teardown_audio(100);
+
+    // Warn callback must route to always-on ERROR/flight ring even with CPRX_VERBOSE=0
+    let marker = format!("SETUP_AUDIO_FAILED: test_marker_{}", log::mono_us());
+    cb.on_log_warn(&marker);
+    let diag = log::snapshot_diag(0, 0);
+    assert!(
+        diag.lines.iter().any(|l| l.contains(&marker)),
+        "on_log_warn must record in always-on flight recorder when verbose=false"
+    );
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("MODES_CHANGED: dir=ios")
+                && l.contains("main_audio=ctrl(perm=ctrl)")
+                && l.contains("speech=ctrl(1)")
+        }),
+        "on_modes_changed transition must record MODES_CHANGED in always-on flight recorder"
+    );
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("CARPLAY_CLOSE_AUDIO: stream_type=100")
+                && l.contains("rx_pkts=0")
+                && l.contains("rx_frames=0")
+                && l.contains("max_peak_i16=0")
+        }),
+        "on_teardown_audio must record CARPLAY_CLOSE_AUDIO rx totals in always-on flight recorder"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -3,7 +3,7 @@
 
 use super::bt_map::{BtControllerMap, map_path_for_homekit};
 use super::hid_sink::dispatch_continuity_hid;
-use super::{DEFAULT_PAIRING_MODE_TIMEOUT, SharedRuntimeState};
+use super::{DEFAULT_PAIRING_MODE_TIMEOUT, SharedRuntimeState, format_mode_change_request_summary};
 use crate::ipc::{
     ContinuityCommand, ContinuityEvent, ControlServer, Entity, GpsDgramServer, ModeTransferType,
     ResourceConstraint, SpeechMode,
@@ -119,6 +119,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 Some(Entity::Controller) => 1,
                 Some(Entity::Accessory) => 2,
             };
+            let summary = format_mode_change_request_summary(&request);
             let screen = request.screen.map(map_tr);
             if matches!(screen, Some((1 | 3, _, _))) {
                 // Host taking or borrowing MainScreen (e.g. Home/Settings or Reverse camera)
@@ -139,6 +140,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 ),
             });
             let pl = build_change_modes_plist(screen, audio, tbt, call, speech);
+            cprx_life!("CHANGE_MODES_TX", "dir=host {summary}");
             tx.send_command("changeModes", pl, EventPriority::Control);
         }
         ContinuityCommand::RequestUi { url } => {

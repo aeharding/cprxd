@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `cprx-rtsp` server callbacks bridging RTSP lifecycle, Screen/Audio streams, Modes, and Wi-Fi iAP2.
 
-use super::SharedRuntimeState;
+use super::{SharedRuntimeState, format_wire_modes_summary};
 use crate::ipc::{
     CallDirection, CallStatus, CarPlayCallState, CarPlayManeuverType, CarPlayRouteGuidance,
     CarPlayRouteState, ContinuityEvent, DistanceUnits, Entity, HidInputMode, ModeStateSnapshot,
@@ -261,6 +261,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if let Ok(mut g) = self.state.live_device_name.lock() {
             *g = device_name.clone();
         }
+        self.state.clear_logged_modes();
         self.state.mark_hid_session_reset();
         self.state.location_active.store(false, Ordering::SeqCst);
         if let Ok(mut g) = self.state.location_mask.lock() {
@@ -354,6 +355,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if let Ok(mut g) = self.state.live_device_name.lock() {
             *g = None;
         }
+        self.state.clear_logged_modes();
         self.state.clear_active_session_peer();
         let was_loc_active = self.state.location_active.swap(false, Ordering::SeqCst);
         if let Ok(mut g) = self.state.location_mask.lock() {
@@ -363,10 +365,25 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.pll.reset();
         self.state.reset_hid_session_flags();
         self.state.mark_hid_session_reset();
-        if let Ok(mut g) = self.state.audio_streams.lock() {
-            for h in g.drain(..) {
-                h.stop();
-            }
+        let drained_streams: Vec<_> = self
+            .state
+            .audio_streams
+            .lock()
+            .map(|mut g| g.drain(..).collect())
+            .unwrap_or_default();
+        for h in drained_streams {
+            h.stop();
+            let s = h.stats_snapshot();
+            cprx_life!(
+                "CARPLAY_CLOSE_AUDIO",
+                "stream_type={} rx_pkts={} rx_frames={} max_peak_i16={} decrypt_errs={} decode_errs={}",
+                h.stream_type,
+                s.rx_packets,
+                s.rx_frames,
+                s.max_peak_i16,
+                s.decrypt_errs,
+                s.decode_errs
+            );
         }
         if let Some(m) = self.state.audio_mixer() {
             m.reset_session();
@@ -551,20 +568,28 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_teardown_audio(&self, stream_type: u8) {
+        let mut closed_stats = Vec::new();
         if let Ok(mut g) = self.state.audio_streams.lock() {
-            let mut removed = false;
             g.retain(|h| {
                 if h.stream_type == stream_type {
                     h.stop();
-                    removed = true;
+                    closed_stats.push(h.stats_snapshot());
                     false
                 } else {
                     true
                 }
             });
-            if removed {
-                cprx_life!("CARPLAY_CLOSE_AUDIO", "stream_type={stream_type}");
-            }
+        }
+        for s in closed_stats {
+            cprx_life!(
+                "CARPLAY_CLOSE_AUDIO",
+                "stream_type={stream_type} rx_pkts={} rx_frames={} max_peak_i16={} decrypt_errs={} decode_errs={}",
+                s.rx_packets,
+                s.rx_frames,
+                s.max_peak_i16,
+                s.decrypt_errs,
+                s.decode_errs
+            );
         }
     }
 
@@ -596,6 +621,9 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_modes_changed(&self, m: &WireModesState) {
+        if self.state.record_modes_transition(m) {
+            cprx_life!("MODES_CHANGED", "dir=ios {}", format_wire_modes_summary(m));
+        }
         // Preempt AltAudioState whenever Siri speech or PhoneCall mode is active (§11.2)
         let siri_or_call = m.speech_entity != 0 || m.phone_call_entity != 0;
         if let Some(mixer) = self.state.audio_mixer() {
@@ -794,6 +822,10 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_log_info(&self, msg: &str) {
         cprx_info!("{msg}");
+    }
+
+    fn on_log_warn(&self, msg: &str) {
+        cprx_err!("{msg}");
     }
 }
 

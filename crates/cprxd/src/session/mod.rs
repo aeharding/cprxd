@@ -22,7 +22,10 @@ use self::hid_sink::{HID_WARN_LOG_INTERVAL, HidLogLimits};
 use self::location::{LocationForwarder, format_nmea_kinds};
 use self::phone_time::PhoneTimeTracker;
 use crate::config::EnvConfig;
-use crate::ipc::{ContinuityCommand, ContinuityEvent, PhoneTimeSample, TimeObservationSource};
+use crate::ipc::{
+    ContinuityCommand, ContinuityEvent, Entity, ModeChangeRequest, ModeTransferType,
+    PhoneTimeSample, ResourceTransfer, SpeechMode, TimeObservationSource,
+};
 use crate::log;
 use crate::oem_icons::ValidatedOemIcon;
 use crate::{cprx_err, cprx_life};
@@ -38,7 +41,7 @@ use cprx_media::screen::ScreenStreamHandle;
 use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
 use cprx_rtsp::mdns::CarPlayCtrlPeer;
 use cprx_rtsp::rtsp_wire::normalize_ip;
-use cprx_rtsp::server::ActiveSessionControl;
+use cprx_rtsp::server::{ActiveSessionControl, WireModesState};
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -313,6 +316,81 @@ pub struct MdnsCtrlHandoffAction {
     pub bt_acl_disconnect_dispatched: Option<Option<String>>,
 }
 
+fn wire_entity_str(v: u8) -> &'static str {
+    match v {
+        1 => "ctrl",
+        2 => "acc",
+        _ => "none",
+    }
+}
+
+fn ipc_entity_str(e: Entity) -> &'static str {
+    match e {
+        Entity::Controller => "ctrl",
+        Entity::Accessory => "acc",
+    }
+}
+
+fn format_resource_transfer(tr: ResourceTransfer) -> String {
+    let verb = match tr.transfer {
+        ModeTransferType::Take => "take",
+        ModeTransferType::Borrow => "borrow",
+        ModeTransferType::Unborrow => "unborrow",
+    };
+    format!("{verb}:{}", ipc_entity_str(tr.entity))
+}
+
+/// Formats a compact single-line summary of inbound `WireModesState` ownership for `LIFE` logging.
+pub(super) fn format_wire_modes_summary(m: &WireModesState) -> String {
+    format!(
+        "screen={}(perm={}) main_audio={}(perm={}) speech={}({}) call={} tbt={}",
+        wire_entity_str(m.screen_entity),
+        wire_entity_str(m.screen_permanent),
+        wire_entity_str(m.main_audio_entity),
+        wire_entity_str(m.main_audio_permanent),
+        wire_entity_str(m.speech_entity),
+        m.speech_mode,
+        wire_entity_str(m.phone_call_entity),
+        wire_entity_str(m.turn_by_turn_entity),
+    )
+}
+
+/// Formats a compact single-line summary of an outbound host `ContinuityCommand::ChangeModes`.
+pub(super) fn format_mode_change_request_summary(req: &ModeChangeRequest) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(s) = req.screen {
+        parts.push(format!("screen={}", format_resource_transfer(s)));
+    }
+    if let Some(a) = req.main_audio {
+        parts.push(format!("main_audio={}", format_resource_transfer(a)));
+    }
+    if let Some(sp) = req.speech {
+        match sp {
+            Some(s) => {
+                let mode = match s.mode {
+                    SpeechMode::Speaking => "speaking",
+                    SpeechMode::Recognizing => "recognizing",
+                };
+                parts.push(format!("speech={}:{mode}", ipc_entity_str(s.entity)));
+            }
+            None => parts.push("speech=clear".to_string()),
+        }
+    }
+    if let Some(call) = req.phone_call {
+        let v = call.map(ipc_entity_str).unwrap_or("clear");
+        parts.push(format!("call={v}"));
+    }
+    if let Some(tbt) = req.turn_by_turn {
+        let v = tbt.map(ipc_entity_str).unwrap_or("clear");
+        parts.push(format!("tbt={v}"));
+    }
+    if parts.is_empty() {
+        "empty".to_string()
+    } else {
+        parts.join(" ")
+    }
+}
+
 pub struct SharedRuntimeState {
     pub cfg: EnvConfig,
     #[allow(dead_code)]
@@ -363,6 +441,7 @@ pub struct SharedRuntimeState {
     active_session_peer: Mutex<Option<(String, IpAddr)>>,
     last_suppress_log: Mutex<Option<Instant>>,
     live_device_name: Mutex<Option<String>>,
+    last_logged_modes: Mutex<Option<WireModesState>>,
     phone_time: Mutex<PhoneTimeTracker>,
     mfi_provider: Mutex<Option<Arc<dyn cprx_mfi::MfiProvider>>>,
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
@@ -439,6 +518,7 @@ impl SharedRuntimeState {
             active_session_peer: Mutex::new(None),
             last_suppress_log: Mutex::new(None),
             live_device_name: Mutex::new(None),
+            last_logged_modes: Mutex::new(None),
             phone_time: Mutex::new(PhoneTimeTracker::default()),
             mfi_provider: Mutex::new(None),
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
@@ -449,6 +529,26 @@ impl SharedRuntimeState {
     pub fn set_mfi_provider(&self, mfi: Arc<dyn cprx_mfi::MfiProvider>) {
         if let Ok(mut g) = self.mfi_provider.lock() {
             *g = Some(mfi);
+        }
+    }
+
+    /// Records an inbound `WireModesState` snapshot and returns `true` iff it represents a new
+    /// session baseline or an actual mode transition (prevents duplicate `LIFE` log spam).
+    pub(super) fn record_modes_transition(&self, modes: &WireModesState) -> bool {
+        if let Ok(mut g) = self.last_logged_modes.lock() {
+            if g.as_ref() == Some(modes) {
+                return false;
+            }
+            *g = Some(modes.clone());
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn clear_logged_modes(&self) {
+        if let Ok(mut g) = self.last_logged_modes.lock() {
+            *g = None;
         }
     }
 

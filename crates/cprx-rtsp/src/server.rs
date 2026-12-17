@@ -62,7 +62,7 @@ pub struct AudioStreamSetup {
     pub shared_secret: [u8; 32],
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WireModesState {
     pub screen_entity: u8,
     pub screen_permanent: u8,
@@ -286,6 +286,10 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn on_disable_bluetooth(&self, device_id: &str);
     fn on_wifi_iap2_event(&self, event: Iap2Event);
     fn on_log_info(&self, msg: &str);
+    /// Always-on warning/failure diagnostic callback (visible even when `CPRX_VERBOSE=0`).
+    fn on_log_warn(&self, msg: &str) {
+        self.on_log_info(msg);
+    }
 }
 
 /// Active session handle for external commands (Continuity `DisconnectSession`, `SendLocation`, etc.).
@@ -1204,10 +1208,12 @@ fn handle_setup(
 
             match stype {
                 110 => {
+                    let raw_keys = extract_sanitized_plist_keys(s);
+                    let all_keys = raw_keys.join(",");
                     let screen_setup = ScreenStreamSetup {
                         stream_connection_id: conn_id_u64,
                         latency_ms: s.get("latencyMs").and_then(Plist::as_u64),
-                        raw_keys: extract_sanitized_plist_keys(s),
+                        raw_keys,
                         shared_secret: secret,
                     };
                     match cb.on_setup_screen(screen_setup) {
@@ -1218,20 +1224,26 @@ fn handle_setup(
                                 ("streamConnectionID", conn_id_val),
                             ]));
                         }
-                        Err(e) => cb.on_log_info(&format!("SETUP screen(110) failed: {e}")),
+                        Err(e) => cb.on_log_warn(&format!(
+                            "SETUP_SCREEN_FAILED: stream_type=110 all_keys={all_keys} err={e}"
+                        )),
                     }
                 }
                 100..=102 => {
                     let raw_keys = extract_sanitized_plist_keys(s);
+                    let all_keys = raw_keys.join(",");
+                    let audio_format = s.get("audioFormat").and_then(Plist::as_u64).unwrap_or(0);
+                    let audio_type = s
+                        .get("audioType")
+                        .and_then(Plist::as_str)
+                        .unwrap_or("default")
+                        .to_string();
+                    let ct = s.get("ct").and_then(Plist::as_u64);
                     let setup = AudioStreamSetup {
                         stream_type: stype,
                         stream_connection_id: conn_id_u64,
-                        audio_format: s.get("audioFormat").and_then(Plist::as_u64).unwrap_or(0),
-                        audio_type: s
-                            .get("audioType")
-                            .and_then(Plist::as_str)
-                            .unwrap_or("default")
-                            .to_string(),
+                        audio_format,
+                        audio_type: audio_type.clone(),
                         audio_latency_ms: s
                             .get("audioLatencyMs")
                             .or_else(|| s.get("latencyMs"))
@@ -1239,7 +1251,7 @@ fn handle_setup(
                             .unwrap_or(50),
                         input: s.get("input").and_then(Plist::as_bool).unwrap_or(false),
                         spf: s.get("spf").and_then(Plist::as_u64).unwrap_or(0) as u32,
-                        ct: s.get("ct").and_then(Plist::as_u64),
+                        ct,
                         audio_buffer_size: s.get("audioBufferSize").and_then(Plist::as_u64),
                         raw_keys,
                         peer_ip,
@@ -1259,10 +1271,19 @@ fn handle_setup(
                                 ("streamConnectionID", conn_id_val),
                             ]));
                         }
-                        Err(e) => cb.on_log_info(&format!("SETUP audio({stype}) failed: {e}")),
+                        Err(e) => cb.on_log_warn(&format!(
+                            "SETUP_AUDIO_FAILED: stream_type={stype} audio_type={audio_type:?} format=0x{audio_format:x} ct={ct:?} all_keys={all_keys} err={e}"
+                        )),
                     }
                 }
-                _ => {}
+                other => {
+                    let all_keys = extract_sanitized_plist_keys(s).join(",");
+                    let audio_format = s.get("audioFormat").and_then(Plist::as_u64).unwrap_or(0);
+                    let ct = s.get("ct").and_then(Plist::as_u64);
+                    cb.on_log_warn(&format!(
+                        "SETUP_STREAM_UNKNOWN: stream_type={other} format=0x{audio_format:x} ct={ct:?} all_keys={all_keys}"
+                    ));
+                }
             }
         }
         return Plist::dict(vec![("streams", Plist::Array(resp_streams))]);
@@ -1811,5 +1832,132 @@ mod tests {
             0
         );
         assert_eq!(ctl.send_wifi_iap2_csm(&csm), Ok(()));
+    }
+
+    #[test]
+    fn handle_setup_logs_audio_failure_and_unknown_stream_type_via_warn_callback() {
+        use std::net::Ipv4Addr;
+
+        struct WarnCaptureCb {
+            infos: Mutex<Vec<String>>,
+            warns: Mutex<Vec<String>>,
+        }
+        impl RtspCallbacks for WarnCaptureCb {
+            fn info_config(&self) -> AccessoryInfoConfig {
+                unreachable!()
+            }
+            fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig> {
+                None
+            }
+            fn ev_ac_vo(&self) -> bool {
+                true
+            }
+            fn oem_return_take_screen(&self) -> bool {
+                false
+            }
+            fn on_pair_verify_failed(&self, _reason: &str) {}
+            fn on_rtsp_setup_start(&self, _device_name: Option<&str>) {}
+            fn on_session_live(&self, _device_name: Option<String>, _tx: ReverseEventSender) {}
+            fn on_session_ended(&self, _reason: &str) {}
+            fn on_setup_screen(&self, _setup: ScreenStreamSetup) -> io::Result<u16> {
+                Err(io::Error::other("vpu busy"))
+            }
+            fn on_teardown_screen(&self) {}
+            fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16> {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("unsupported audioFormat bitmask 0x{:x}", setup.audio_format),
+                ))
+            }
+            fn on_teardown_audio(&self, _stream_type: u8) {}
+            fn on_flush_audio(&self) {}
+            fn on_duck_audio(&self, _v: f64, _d: f64) {}
+            fn on_unduck_audio(&self, _v: f64, _d: f64) {}
+            fn on_modes_changed(&self, _m: &WireModesState) {}
+            fn on_oem_return_icon(&self, _m: &WireModesState) {}
+            fn on_hid_set_input_mode(&self, _uuid: &str, _mode: u8) {}
+            fn on_disable_bluetooth(&self, _id: &str) {}
+            fn on_wifi_iap2_event(&self, _ev: Iap2Event) {}
+            fn on_log_info(&self, msg: &str) {
+                self.infos.lock().unwrap().push(msg.to_string());
+            }
+            fn on_log_warn(&self, msg: &str) {
+                self.warns.lock().unwrap().push(msg.to_string());
+            }
+        }
+
+        let cap = Arc::new(WarnCaptureCb {
+            infos: Mutex::new(Vec::new()),
+            warns: Mutex::new(Vec::new()),
+        });
+        let cb: Arc<dyn RtspCallbacks> = cap.clone();
+        let req = Plist::dict(vec![(
+            "streams",
+            Plist::Array(vec![
+                Plist::dict(vec![
+                    ("type", Plist::UInt(100)),
+                    ("streamConnectionID", Plist::UInt(11)),
+                    ("audioFormat", Plist::UInt(0)),
+                    ("audioType", Plist::String("media".into())),
+                    ("ct", Plist::UInt(2)),
+                ]),
+                Plist::dict(vec![
+                    ("type", Plist::UInt(96)),
+                    ("streamConnectionID", Plist::UInt(12)),
+                    ("audioFormat", Plist::UInt(0x8000)),
+                    ("ct", Plist::UInt(1)),
+                ]),
+            ]),
+        )]);
+
+        let mut dev_name = None;
+        let mut event_tx = None;
+        let ctl = ActiveSessionControl::new();
+        let stop = Arc::new(SessionStopSignal::new());
+        let liveness = Arc::new(SessionLiveness::new(Instant::now()));
+
+        let resp = handle_setup(
+            &req,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            [0x22; 32],
+            &mut dev_name,
+            &mut event_tx,
+            &ctl,
+            &stop,
+            &liveness,
+            &cb,
+        );
+        assert!(
+            resp.get("streams")
+                .and_then(Plist::as_array)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            cap.infos.lock().unwrap().is_empty(),
+            "SETUP audio failures must NOT be hidden in suppressed INFO"
+        );
+        let warns = cap.warns.lock().unwrap();
+        assert!(
+            warns.iter().any(|w| {
+                w.contains("SETUP_AUDIO_FAILED:")
+                    && w.contains("stream_type=100")
+                    && w.contains("format=0x0")
+                    && w.contains("ct=Some(2)")
+                    && w.contains("all_keys=audioFormat,audioType,ct,streamConnectionID,type")
+            }),
+            "expected SETUP_AUDIO_FAILED warn with full metadata, got: {warns:?}"
+        );
+        assert!(
+            warns.iter().any(|w| {
+                w.contains("SETUP_STREAM_UNKNOWN:")
+                    && w.contains("stream_type=96")
+                    && w.contains("format=0x8000")
+                    && w.contains("ct=Some(1)")
+                    && w.contains("all_keys=audioFormat,ct,streamConnectionID,type")
+            }),
+            "expected SETUP_STREAM_UNKNOWN warn with full metadata, got: {warns:?}"
+        );
     }
 }
