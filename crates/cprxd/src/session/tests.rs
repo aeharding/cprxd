@@ -857,7 +857,8 @@ fn oem_icons_monotonic_gen_invalidates_info_cache_and_logs_empty_ready_err() {
     cfg.homekit_path = dir.join("homekit.bin");
     cfg.bt_cache_path = dir.join("bt-last.txt");
     cfg.oem_icon_dir = dir.join("empty-assets");
-    assert!(!cfg.advertise_aac_lc, "AAC-LC 102 must default off");
+    assert!(cfg.advertise_aac_lc, "AAC-LC 102 must default on");
+    assert!(!cfg.touch_resample, "touch_resample must default off");
     assert!(cfg.mfi_sap_bit26, "MFi-SAP bit 26 must default on");
     assert_eq!(
         airplay_features_for_config(false, true) & crate::AIRPLAY_FEATURE_AUDIO_AAC_LC,
@@ -898,7 +899,7 @@ fn oem_icons_monotonic_gen_invalidates_info_cache_and_logs_empty_ready_err() {
     };
     assert!(rtsp_cb.hid_ack_wake().is_some());
 
-    // 1) GET /info with 0 icons must log OEM_ICONS_EMPTY loudly and omit stream_type=102
+    // 1) GET /info with 0 icons must log OEM_ICONS_EMPTY loudly and include stream_type=102 by default
     let empty_info = rtsp_cb.info_bplist_bytes();
     let dec_empty = bplist::decode(&empty_info).expect("decode empty-icon /info");
     assert!(dec_empty.get("oemIcons").is_none());
@@ -906,7 +907,12 @@ fn oem_icons_monotonic_gen_invalidates_info_cache_and_logs_empty_ready_err() {
         .get("audioFormats")
         .and_then(cprx_rtsp::bplist::Plist::as_array)
         .unwrap();
-    assert_eq!(fmts.len(), 8);
+    assert_eq!(fmts.len(), 9);
+    assert!(
+        fmts.iter()
+            .any(|f| f.get("type").and_then(cprx_rtsp::bplist::Plist::as_u64) == Some(102)),
+        "default GET /info must include MainHighAudio stream_type=102"
+    );
 
     // 2) SetOemIcons with 1 valid icon + 1 missing icon logs both OEM_ICON_ERR & OEM_ICONS_READY
     let icon_a = dir.join("icon-a-120.png");
@@ -2803,8 +2809,9 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
         "empty"
     );
 
-    // Open + teardown an L16 audio stream and verify CARPLAY_CLOSE_AUDIO logs rx totals!
-    let _port = cb
+    // Open + teardown an L16 (100) stream AND a MainHighAudio (102) stream and verify
+    // controlPort allocation & CARPLAY_CLOSE_AUDIO rx totals!
+    let ports_100 = cb
         .on_setup_audio(AudioStreamSetup {
             stream_type: 100,
             stream_connection_id: 9001,
@@ -2823,7 +2830,39 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
             shared_secret: [0x33; 32],
         })
         .expect("setup audio stream 100");
+    assert_eq!(ports_100.control_port, None);
     cb.on_teardown_audio(100);
+
+    let ports_102 = cb
+        .on_setup_audio(AudioStreamSetup {
+            stream_type: 102,
+            stream_connection_id: 9002,
+            audio_format: 1 << 22,
+            audio_type: "media".into(),
+            audio_latency_ms: 1000,
+            input: false,
+            spf: 1024,
+            ct: None,
+            audio_buffer_size: None,
+            raw_keys: vec![
+                "audioFormat".into(),
+                "audioType".into(),
+                "controlPort".into(),
+                "spf".into(),
+                "type".into(),
+            ],
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_scope_id: 0,
+            peer_data_port: None,
+            peer_control_port: Some(57249),
+            shared_secret: [0x33; 32],
+        })
+        .expect("setup MainHighAudio stream 102");
+    assert!(
+        ports_102.control_port.is_some(),
+        "MainHighAudio 102 must bind and return UDP controlPort"
+    );
+    cb.on_teardown_audio(102);
 
     // Warn callback must route to always-on ERROR/flight ring even with CPRX_VERBOSE=0
     let marker = format!("SETUP_AUDIO_FAILED: test_marker_{}", log::mono_us());

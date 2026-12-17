@@ -7,7 +7,9 @@ use crate::codecs::{
     AudioCodecKind, AudioFormatSpec, DownlinkDecoder, Stereo48kResampler, UplinkEncoder,
     downsample_48k_to_mono,
 };
-use crate::mixer::{AudioMixerHandle, MixerLane, classify_stream_lane};
+use crate::mixer::{
+    AudioMixerHandle, MAIN_HIGH_PREFILL_FRAMES, MixerLane, PREFILL_FRAMES, classify_stream_lane,
+};
 use cprx_hap::aead;
 use cprx_hap::hkdf::derive_data_stream_keys;
 use std::io;
@@ -22,6 +24,9 @@ pub const RTP_HEADER_LEN: usize = 12;
 pub const RTP_TAG_LEN: usize = 16;
 pub const RTP_NONCE_TAIL_LEN: usize = 8;
 pub const RTP_MIN_ENC_PACKET_LEN: usize = RTP_HEADER_LEN + RTP_TAG_LEN + RTP_NONCE_TAIL_LEN; // 36 B
+pub const RTCP_PT_AUDIO_SYNC: u8 = 0xD4;
+pub const RTCP_PT_RETRANSMIT_REQ: u8 = 0xD5;
+pub const RTCP_PT_RETRANSMIT_RESP: u8 = 0xD6;
 pub const MIC_MAX_FRAME_AGE_MS: u64 = 160;
 pub const L16_MAX_UPLINK_FRAMES: usize = 352;
 pub const AUDIO_RX_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
@@ -69,9 +74,28 @@ pub struct RtpAudioStreamConfig {
     pub peer_ip: IpAddr,
     pub peer_scope_id: u32,
     pub peer_data_port: Option<u16>,
+    pub peer_control_port: Option<u16>,
     pub shared_secret: [u8; 32],
     pub alsa_dev: String,
     pub mic_tx_sndbuf: u32,
+}
+
+/// Bound local UDP ports allocated for an AirPlay RTP audio stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RtpAudioPorts {
+    pub data_port: u16,
+    pub control_port: Option<u16>,
+}
+
+/// Formats up to `max_bytes` of `bytes` as lowercase hex for bounded wire-forensics logging.
+pub fn format_hex_prefix(bytes: &[u8], max_bytes: usize) -> String {
+    use std::fmt::Write as _;
+    let take = bytes.len().min(max_bytes);
+    let mut out = String::with_capacity(take * 2);
+    for &b in &bytes[..take] {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
 }
 
 /// Computes peak absolute PCM amplitude (`0..=32768`, handling `i16::MIN` without overflow).
@@ -92,6 +116,7 @@ pub fn peak_abs_i16(samples: &[i16]) -> u16 {
 pub struct RtpAudioStatsSnapshot {
     pub rx_packets: u32,
     pub rx_frames: u32,
+    pub ctrl_rx_packets: u32,
     pub decrypt_errs: u32,
     pub decode_errs: u32,
     pub max_peak_i16: u16,
@@ -102,6 +127,7 @@ pub struct RtpAudioStatsSnapshot {
 struct RtpAudioStats {
     rx_packets: AtomicU32,
     rx_frames: AtomicU32,
+    ctrl_rx_packets: AtomicU32,
     decrypt_errs: AtomicU32,
     decode_errs: AtomicU32,
     max_peak_i16: AtomicU32,
@@ -127,6 +153,15 @@ impl RtpAudioStats {
     }
 
     #[inline]
+    fn inc_ctrl_rx(&self) {
+        let next = self
+            .ctrl_rx_packets
+            .load(Ordering::Relaxed)
+            .saturating_add(1);
+        self.ctrl_rx_packets.store(next, Ordering::Release);
+    }
+
+    #[inline]
     fn inc_decrypt_err(&self) {
         let next = self.decrypt_errs.load(Ordering::Relaxed).saturating_add(1);
         self.decrypt_errs.store(next, Ordering::Release);
@@ -144,6 +179,7 @@ impl RtpAudioStats {
         RtpAudioStatsSnapshot {
             rx_packets,
             rx_frames: self.rx_frames.load(Ordering::Relaxed),
+            ctrl_rx_packets: self.ctrl_rx_packets.load(Ordering::Acquire),
             decrypt_errs: self.decrypt_errs.load(Ordering::Acquire),
             decode_errs: self.decode_errs.load(Ordering::Acquire),
             max_peak_i16: self.max_peak_i16.load(Ordering::Relaxed).min(32_768) as u16,
@@ -309,13 +345,14 @@ fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
     UdpSocket::bind("0.0.0.0:0")
 }
 
-/// Spawns an AirPlay RTP Audio UDP receiver (+ duplex uplink mic transmitter when `cfg.input`).
-/// Returns `(local_udp_data_port, RtpAudioStreamHandle)`.
+/// Spawns an AirPlay RTP Audio UDP receiver (+ optional RTCP `controlPort` multiplexed in the
+/// same RX thread + duplex uplink mic transmitter when `cfg.input`).
+/// Returns `(RtpAudioPorts, RtpAudioStreamHandle)`.
 pub fn spawn_rtp_audio_stream<FLog>(
     cfg: RtpAudioStreamConfig,
     mixer: AudioMixerHandle,
     on_log: FLog,
-) -> io::Result<(u16, RtpAudioStreamHandle)>
+) -> io::Result<(RtpAudioPorts, RtpAudioStreamHandle)>
 where
     FLog: Fn(&str) + Send + Sync + 'static,
 {
@@ -330,6 +367,19 @@ where
     let local_port = sock.local_addr()?.port();
     let sock_is_v6 = sock.local_addr().map(|a| a.is_ipv6()).unwrap_or(false);
     sock.set_read_timeout(Some(Duration::from_millis(50)))?;
+
+    // Bind a dedicated dual-stack UDP RTCP `controlPort` whenever iOS negotiates `MainHighAudio`
+    // (`stream_type == 102`) or advertises `peer_control_port` so RTCP AudioSync (`0xD4`) and
+    // Retransmit Response (`0xD6`) packets are handled cleanly inside the same RX thread with
+    // zero extra threads and zero ICMP `ECONNREFUSED`.
+    let (ctrl_sock, ctrl_port) = if cfg.stream_type == 102 || cfg.peer_control_port.is_some() {
+        let cs = bind_dual_stack_udp()?;
+        let cp = cs.local_addr()?.port();
+        cs.set_nonblocking(true)?;
+        (Some(cs), Some(cp))
+    } else {
+        (None, None)
+    };
 
     // Clone the exact SETUP `dataPort` UDP socket for duplex uplink Mic TX so source port matches
     // the advertised AirPlay `dataPort` (strict iOS 18/26 source-port check + 1 fewer FD).
@@ -348,9 +398,14 @@ where
     let stats = Arc::new(RtpAudioStats::default());
     let log_cb = Arc::new(on_log);
 
-    mixer.on_stream_opened(lane);
+    let media_prefill = (lane == MixerLane::Media).then_some(if cfg.stream_type == 102 {
+        MAIN_HIGH_PREFILL_FRAMES
+    } else {
+        PREFILL_FRAMES
+    });
+    mixer.on_stream_opened_with_prefill(lane, media_prefill);
 
-    // 1. Spawn Downlink RTP RX thread
+    // 1. Spawn Downlink RTP RX (+ optional RTCP controlPort) single-thread `poll(2)` worker
     let stop_rx = Arc::clone(&stop);
     let stats_rx = Arc::clone(&stats);
     let mixer_rx = mixer.clone();
@@ -372,55 +427,36 @@ where
             };
             let mut resampler = Stereo48kResampler::new(spec.sample_rate, spec.channels);
             let mut pkt_buf = [0u8; 8192];
+            let mut ctrl_buf = [0u8; 8192];
             let mut pcm_raw: Vec<i16> = Vec::with_capacity(4096);
             let mut pcm_48k: Vec<i16> = Vec::with_capacity(8192);
             let mut last_seq: Option<u16> = None;
             let mut rx_logged = false;
             let mut signal_logged = false;
+            let mut ctrl_rx_logged = false;
             let mut decrypt_err_lim = AudioRxErrLimiter::new(AUDIO_RX_ERR_LOG_INTERVAL);
             let mut decode_err_lim = AudioRxErrLimiter::new(AUDIO_RX_ERR_LOG_INTERVAL);
             let ch_div = usize::from(spec.channels.max(1));
 
-            while !stop_rx.load(Ordering::Relaxed) {
-                let n = match sock.recv(&mut pkt_buf) {
-                    Ok(n) => n,
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
-                        ) =>
-                    {
-                        continue;
-                    }
-                    Err(e) => {
-                        if !stop_rx.load(Ordering::Relaxed) {
-                            log_rx(&format!(
-                                "AUDIO_RX_ERR: stream_type={stype} kind=recv err={e}"
-                            ));
-                        }
-                        break;
-                    }
-                };
-
-                let Some((_pt, seq, _ts, payload)) =
-                    decrypt_rtp_in_place(&rx_key, &mut pkt_buf[..n])
-                else {
+            let mut process_rtp = |raw_pkt: &mut [u8]| {
+                let n = raw_pkt.len();
+                let Some((_pt, seq, _ts, payload)) = decrypt_rtp_in_place(&rx_key, raw_pkt) else {
                     stats_rx.inc_decrypt_err();
                     if let Some(suppressed) = decrypt_err_lim.record(Instant::now()) {
-                        let hdr0 = pkt_buf.first().copied().unwrap_or(0);
-                        let hdr1 = pkt_buf.get(1).copied().unwrap_or(0);
+                        let hdr0 = raw_pkt.first().copied().unwrap_or(0);
+                        let hdr1 = raw_pkt.get(1).copied().unwrap_or(0);
                         log_rx(&format!(
                             "AUDIO_RX_ERR: stream_type={stype} kind=decrypt pkt_len={n} hdr0=0x{hdr0:02x} pt=0x{:02x} suppressed={suppressed}",
                             hdr1 & 0x7F
                         ));
                     }
-                    continue;
+                    return;
                 };
 
                 // Drop stale/duplicate/out-of-order RTP packets without corrupting `last_seq`
                 // so a late `prev - 1` never triggers spurious Opus PLC on the next packet!
                 let Some(missing) = rtp_seq_advance(last_seq, seq) else {
-                    continue;
+                    return;
                 };
                 last_seq = Some(seq);
 
@@ -466,11 +502,94 @@ where
                     Err(e) => {
                         stats_rx.inc_decode_err();
                         if let Some(suppressed) = decode_err_lim.record(Instant::now()) {
+                            let hex_prefix = format_hex_prefix(payload, 16);
                             log_rx(&format!(
-                                "AUDIO_RX_ERR: stream_type={stype} kind=decode codec={:?} payload_len={} err={e} suppressed={suppressed}",
+                                "AUDIO_RX_ERR: stream_type={stype} kind=decode codec={:?} payload_len={} hex_prefix={hex_prefix} err={e} suppressed={suppressed}",
                                 spec.codec,
                                 payload.len()
                             ));
+                        }
+                    }
+                }
+            };
+
+            while !stop_rx.load(Ordering::Relaxed) {
+                let mut pfds = [
+                    libc::pollfd {
+                        fd: sock.as_raw_fd(),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                    libc::pollfd {
+                        fd: ctrl_sock.as_ref().map(|s| s.as_raw_fd()).unwrap_or(-1),
+                        events: libc::POLLIN,
+                        revents: 0,
+                    },
+                ];
+                let nfds: libc::nfds_t = if ctrl_sock.is_some() { 2 } else { 1 };
+                let prc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, 50) };
+                if prc <= 0 {
+                    continue;
+                }
+
+                // Drain RTCP controlPort packets (AudioSync 0xD4 / RetransmitResp 0xD6) non-blocking
+                if let Some(ref cs) = ctrl_sock
+                    && (pfds[1].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+                {
+                    for _ in 0..16 {
+                        match cs.recv(&mut ctrl_buf) {
+                            Ok(n) if n > 0 => {
+                                stats_rx.inc_ctrl_rx();
+                                let hdr0 = ctrl_buf[0];
+                                let pt = ctrl_buf.get(1).copied().unwrap_or(0);
+                                if !ctrl_rx_logged {
+                                    ctrl_rx_logged = true;
+                                    log_rx(&format!(
+                                        "CARPLAY_AUDIO_CTRL_RX: stream_type={stype} len={n} hdr0=0x{hdr0:02x} pt=0x{pt:02x}"
+                                    ));
+                                }
+                                // AirPlay RTCP Retransmit Response (PT=0xD6) encapsulates the
+                                // original encrypted RTP packet immediately after the 4 B header.
+                                if n >= 4 + RTP_MIN_ENC_PACKET_LEN
+                                    && (hdr0 >> 6) == 2
+                                    && pt == RTCP_PT_RETRANSMIT_RESP
+                                {
+                                    process_rtp(&mut ctrl_buf[4..n]);
+                                }
+                            }
+                            Ok(_) => break,
+                            Err(e)
+                                if matches!(
+                                    e.kind(),
+                                    io::ErrorKind::WouldBlock
+                                        | io::ErrorKind::TimedOut
+                                        | io::ErrorKind::Interrupted
+                                ) =>
+                            {
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }
+
+                if (pfds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0 {
+                    match sock.recv(&mut pkt_buf) {
+                        Ok(n) => process_rtp(&mut pkt_buf[..n]),
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock
+                                    | io::ErrorKind::TimedOut
+                                    | io::ErrorKind::Interrupted
+                            ) => {}
+                        Err(e) => {
+                            if !stop_rx.load(Ordering::Relaxed) {
+                                log_rx(&format!(
+                                    "AUDIO_RX_ERR: stream_type={stype} kind=recv err={e}"
+                                ));
+                            }
+                            break;
                         }
                     }
                 }
@@ -521,7 +640,10 @@ where
     }
 
     Ok((
-        local_port,
+        RtpAudioPorts {
+            data_port: local_port,
+            control_port: ctrl_port,
+        },
         RtpAudioStreamHandle {
             stream_type: stype,
             lane,
@@ -837,14 +959,20 @@ mod tests {
             peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             peer_scope_id: 0,
             peer_data_port: None,
+            peer_control_port: None,
             shared_secret: secret,
             alsa_dev: "null".into(),
             mic_tx_sndbuf: 32_768,
         };
-        let (port, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
+        let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
             logs_c.lock().unwrap().push(msg.to_string());
         })
         .expect("spawn rtp audio stream");
+        let port = ports.data_port;
+        assert!(
+            ports.control_port.is_some(),
+            "MainHighAudio stream_type=102 must always bind UDP controlPort"
+        );
 
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         // 1) Corrupt/bad-key packet triggers kind=decrypt
@@ -888,9 +1016,11 @@ mod tests {
             "expected decrypt AUDIO_RX_ERR log, got: {got:?}"
         );
         assert!(
-            got.iter()
-                .any(|l| l.contains("AUDIO_RX_ERR: stream_type=102 kind=decode")),
-            "expected decode AUDIO_RX_ERR log, got: {got:?}"
+            got.iter().any(|l| {
+                l.contains("AUDIO_RX_ERR: stream_type=102 kind=decode")
+                    && l.contains("hex_prefix=2100")
+            }),
+            "expected decode AUDIO_RX_ERR with hex_prefix=2100 log, got: {got:?}"
         );
         let snap = handle.stats_snapshot();
         assert_eq!(snap.decrypt_errs, 1);
@@ -953,14 +1083,20 @@ mod tests {
             peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
             peer_scope_id: 0,
             peer_data_port: None,
+            peer_control_port: None,
             shared_secret: secret,
             alsa_dev: "null".into(),
             mic_tx_sndbuf: 32_768,
         };
-        let (port, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
+        let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
             logs_c.lock().unwrap().push(msg.to_string());
         })
         .expect("spawn rtp L16 stream");
+        let port = ports.data_port;
+        assert_eq!(
+            ports.control_port, None,
+            "stream_type=100 without peer_control_port should not bind extra controlPort"
+        );
 
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let rx_key = derive_data_stream_keys(&secret, conn_id).server_read_key;
@@ -1025,6 +1161,131 @@ mod tests {
             signal_logs[0].contains("peak_i16=18432") && signal_logs[0].contains("after_pkts=2"),
             "unexpected CARPLAY_AUDIO_RX_SIGNAL line: {:?}",
             signal_logs[0]
+        );
+    }
+
+    #[test]
+    fn main_high_audio_102_control_port_drains_sync_0xd4_and_decodes_retransmit_0xd6() {
+        use crate::alsa::StereoPlaybackSink;
+        use crate::mixer::{AudioMixerHandle, MixerCallbacks};
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex;
+
+        struct DummySink;
+        impl StereoPlaybackSink for DummySink {
+            fn ensure_open(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn is_open(&self) -> bool {
+                false
+            }
+            fn write_frames(&mut self, buf: &[i16]) -> io::Result<usize> {
+                Ok(buf.len() / 2)
+            }
+            fn delay_frames(&self) -> Option<isize> {
+                Some(0)
+            }
+            fn drop_and_prepare(&mut self) {}
+            fn close(&mut self) {}
+        }
+        struct DummyCb;
+        impl MixerCallbacks for DummyCb {
+            fn on_alt_audio_state(&self, _active: bool) {}
+            fn on_nav_split_state(&self, _active: bool) {}
+            fn on_audio_error(&self, _msg: &str) {}
+        }
+
+        const RAW_AAC_LC_STEREO_SILENT: [u8; 6] = [0x21, 0x00, 0x00, 0x00, 0x00, 0x1C];
+
+        let mixer_stop = Arc::new(AtomicBool::new(false));
+        let mixer =
+            AudioMixerHandle::spawn(false, DummySink, Arc::new(DummyCb), Arc::clone(&mixer_stop));
+        let secret = [0x77u8; 32];
+        let conn_id = 10201u64;
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_c = Arc::clone(&logs);
+
+        let cfg = RtpAudioStreamConfig {
+            stream_type: 102,
+            stream_connection_id: conn_id,
+            audio_format: 1 << 22, // AAC-LC 44.1 kHz stereo
+            audio_type: "media".into(),
+            input: false,
+            spf: 1024,
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_scope_id: 0,
+            peer_data_port: None,
+            peer_control_port: Some(57249),
+            shared_secret: secret,
+            alsa_dev: "null".into(),
+            mic_tx_sndbuf: 32_768,
+        };
+        let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
+            logs_c.lock().unwrap().push(msg.to_string());
+        })
+        .expect("spawn MainHighAudio 102 stream");
+        let ctrl_port = ports
+            .control_port
+            .expect("MainHighAudio 102 must bind controlPort");
+        assert_ne!(ports.data_port, ctrl_port);
+
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        // 1) RTCP AudioSync (0xD4, 20 B) on controlPort -> cleanly drained, logged once, 0 decrypt_errs!
+        let mut sync_pkt = [0u8; 20];
+        sync_pkt[0] = 0x80;
+        sync_pkt[1] = RTCP_PT_AUDIO_SYNC;
+        sync_pkt[3] = 0x04;
+        tx.send_to(&sync_pkt, ("127.0.0.1", ctrl_port)).unwrap();
+
+        // 2) RTCP Retransmit Response (0xD6) carrying an encrypted AAC-LC RTP packet on controlPort!
+        let rx_key = derive_data_stream_keys(&secret, conn_id).server_read_key;
+        let mut enc_rtp = Vec::new();
+        encrypt_rtp_packet(
+            &rx_key,
+            102,
+            true,
+            1,
+            1024,
+            0x1122_3344,
+            0,
+            &RAW_AAC_LC_STEREO_SILENT,
+            &mut enc_rtp,
+        );
+        let mut rtx_pkt = Vec::with_capacity(4 + enc_rtp.len());
+        rtx_pkt.extend_from_slice(&[0x80, RTCP_PT_RETRANSMIT_RESP, 0x00, 0x00]);
+        rtx_pkt.extend_from_slice(&enc_rtp);
+        tx.send_to(&rtx_pkt, ("127.0.0.1", ctrl_port)).unwrap();
+
+        for _ in 0..40 {
+            let snap = handle.stats_snapshot();
+            if snap.ctrl_rx_packets >= 2 && snap.rx_packets >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        handle.stop();
+        mixer_stop.store(true, Ordering::SeqCst);
+
+        let snap = handle.stats_snapshot();
+        assert_eq!(snap.ctrl_rx_packets, 2);
+        assert_eq!(snap.rx_packets, 1);
+        assert_eq!(snap.rx_frames, 1024);
+        assert_eq!(snap.decrypt_errs, 0);
+        assert_eq!(snap.decode_errs, 0);
+
+        let got = logs.lock().unwrap();
+        assert!(
+            got.iter()
+                .any(|l| l.contains("CARPLAY_AUDIO_CTRL_RX: stream_type=102")
+                    && l.contains("pt=0xd4")),
+            "expected CARPLAY_AUDIO_CTRL_RX log for 0xD4 sync, got: {got:?}"
+        );
+        assert!(
+            got.iter()
+                .any(|l| l.contains("CARPLAY_AUDIO_RX_ACTIVE: stream_type=102")
+                    && l.contains("codec=AacLc")),
+            "expected CARPLAY_AUDIO_RX_ACTIVE from 0xD6 retransmit AAC-LC packet, got: {got:?}"
         );
     }
 }

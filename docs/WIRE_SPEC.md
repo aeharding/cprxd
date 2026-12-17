@@ -661,7 +661,7 @@ Exact top-level binary plist keys returned by `cprxd` for the `800×480 @ 60 Hz`
 | 4 | `100` (`MainAudio`) | `"default"` | `PCM_16K\|24K_MONO \| OPUS_16K\|24K_MONO` (`0x30000050`) | `PCM_16K\|24K_MONO \| OPUS_16K\|24K_MONO` (`0x30000050`) |
 | 5 | `100` (`MainAudio`) | `"media"` | *(omit)* | `PCM_48K\|44.1K_STEREO` (`0x8800`) |
 | 6 | `100` (`MainAudio`) | `"telephony"` | `PCM_16K\|24K\|32K_MONO \| OPUS_16K\|24K_MONO` (`0x30000150`) | `PCM_16K\|24K\|32K_MONO \| OPUS_16K\|24K_MONO` (`0x30000150`) |
-| 7 | `100` (`MainAudio`) | `"speechRecognition"` | `PCM_24K_MONO \| OPUS_24K_MONO` (`0x20000040`) | `PCM_24K_MONO \| OPUS_24K_MONO` (`0x20000040`) |
+| 7 | `100` (`MainAudio`) | `"speechRecognition"` | `PCM_16K\|24K_MONO \| OPUS_16K\|24K_MONO` (`0x30000050`) | `PCM_16K\|24K_MONO \| OPUS_16K\|24K_MONO` (`0x30000050`) |
 | 8 | `101` (`AltAudio`) | `"default"` | *(omit)* | `PCM_48K\|44.1K_STEREO \| OPUS_16K\|24K\|48K_MONO` (`0x70008800`) |
 | 9 | `102` (`MainHighAudio`) | `"media"` | *(omit)* | `AAC_LC_48K\|44.1K_STEREO` (`0x00C00000`) *(omit entry if AAC-LC disabled)* |
 
@@ -715,8 +715,8 @@ Each entry is `{ "type": <u8>, "audioType"?: "<string>", "inputLatencyMicros"?: 
    - Response: `{ "streams": [{ "type": 110, "dataPort": <u16>, "streamConnectionID": <i64> }] }`.
 3. **Audio Stream `SETUP` (`streams` array containing `{ "type": 100|101|102, "streamConnectionID": <i64>, "audioFormat": <u64>, "audioType": "<str>", "audioLatencyMs": <u64>, "input": <bool>, "spf": <u32>, "dataPort"?: <u16>, "controlPort"?: <u16> }`):**
    - `audioType` strings: `"default"`, `"alert"`, `"media"`, `"telephony"`, `"speechRecognition"`, `"compatibility"`.
-   - Bind UDP RTP data socket (and optional control socket). For duplex input (`input == true`), record iPhone's `dataPort` to transmit uplink mic RTP packets, set `SO_SNDBUF = 32768` (`CPRX_MIC_TX_SNDBUF`), and set `IP_TOS`/`IPV6_TCLASS = 0x00` (**WMM `AC_BE`**, strictly below Screen `AC_VI` and Events `AC_VO` so uplink mic traffic never starves video or touch!).
-   - Response: `{ "streams": [{ "type": <type>, "dataPort": <u16>, "streamConnectionID": <i64> }] }`.
+   - Bind UDP RTP data socket, plus a dual-stack UDP RTCP `controlPort` socket whenever `type == 102` (`MainHighAudio`) or the peer supplies `controlPort` (multiplexed in the same `cprx-aud-rx-{type}` thread via `poll(2)` to drain RTCP AudioSync `0xD4` and decode encapsulated Retransmit Response `0xD6` packets without ICMP `ECONNREFUSED`). For duplex input (`input == true`), record iPhone's `dataPort` to transmit uplink mic RTP packets, set `SO_SNDBUF = 32768` (`CPRX_MIC_TX_SNDBUF`), and set `IP_TOS`/`IPV6_TCLASS = 0x00` (**WMM `AC_BE`**, strictly below Screen `AC_VI` and Events `AC_VO` so uplink mic traffic never starves video or touch!).
+   - Response: `{ "streams": [{ "type": <type>, "dataPort": <u16>, "controlPort"?: <u16>, "streamConnectionID": <i64> }] }` (always includes `"controlPort"` for `MainHighAudio 102` or whenever the peer sent `"controlPort"`).
 
 ### 8.4 `POST /command` Wire Schema (Bidirectional)
 
@@ -771,7 +771,7 @@ The Reverse Event Channel (iPhone connects to `eventPort`, upgraded to HAP ChaCh
    - Outbound requests always preserve 3-tier priority ordering (`HID > Control > iAP2`) and in-place same-tip touch drag coalescing when backpressured at `max_inflight`.
    - Enforce a per-request response timeout (`10 s` while `>= 1` request is in flight) so a stalled peer tears down cleanly rather than deadlocking the event loop, while idle periods (`0` in-flight) never trigger false read timeouts.
 2. **WMM Access Category `AC_VO` (`CPRX_EV_AC_VO=1`, default `true`):**
-   - Set `IP_TOS = 0xC0` (DSCP CS6) on IPv4 sockets and `IPV6_TCLASS = 0xC0` on IPv6 sockets **ONLY** on the Reverse Event TCP socket!
+   - Set `IP_TOS = 0xC0` (DSCP CS6), `IPV6_TCLASS = 0xC0`, and best-effort Linux `SO_PRIORITY = 6` on Reverse Event, RTSP Control, and TimeSync sockets (and run `cprx-events`, `cprx-hid-dgram`, `cprx-screen`, and `cprx-timesync` at `nice -10`).
    - Proven on real 2.4 GHz hardware to cut touch event RTT p95 by 15% and eliminate concurrent duplex-mic stalls while keeping Screen at `AC_VI` (`0x80`) and Mic UDP at `AC_BE` (`0x00`).
 3. **One-Shot `TCP_QUICKACK` (`1 -> 0`) Discipline:**
    - Immediately after receiving an Event response (`200 OK`) — and likewise on Screen TCP frame reads — call `setsockopt(fd, IPPROTO_TCP, TCP_QUICKACK, &1)` followed by `0` on write, OR re-arm `TCP_QUICKACK = 1` on receive so Linux does not hold a 40 ms delayed ACK during interactive touch bursts!
@@ -948,7 +948,7 @@ After Pair-Verify, **only `opcode == 0` (`VideoFrame`) payloads are encrypted** 
 3. **Socket Tuning:**
    - Set `IP_TOS = 0x80` (`IPV6_TCLASS = 0x80`, **WMM `AC_VI`**).
    - Leave `SO_RCVBUF` **unlocked** by default so Linux TCP Dynamic Right-Sizing scales smoothly under 2.4 GHz burstiness (`CPRX_SCREEN_RCVBUF` overrides only when explicitly set `> 0`).
-   - Toggle one-shot `TCP_QUICKACK` (`1`) after reading frames so TCP ACKs return immediately without 40 ms delayed-ACK stalls.
+   - Toggle one-shot `TCP_QUICKACK` (`1 -> 0`) once per completed video frame so trailing-segment ACKs return immediately without 40 ms delayed-ACK stalls while restoring Linux pingpong 1:2 ACK decimation during bulk multi-segment frames.
 
 ---
 
@@ -990,7 +990,7 @@ All CarPlay audio streams (`MainAudio 100`, `AltAudio 101`, `MainHighAudio 102`,
 |---|---|---|---|
 | **L16 PCM** (RFC 3551) | Raw interleaved signed **16-bit BIG-ENDIAN** PCM samples (`L_be, R_be, ...` or mono `S_be, ...`). Zero framing header. | Downlink: `payload_bytes / (2 * channels)` frames. Uplink TX: pack up to **`352` frames/packet** (`704` B mono). | **CRITICAL:** Byte-swap (`swap_bytes()` / ARMv7 NEON `vrev16q_u8`) between wire BE and ARMv7 LE ALSA `S16_LE`! |
 | **Opus** (RFC 6716, Pure-Rust BSD-3-Clause `opus-pure`) | **1 raw Opus packet per RTP datagram** (direct TOC byte + payload; no extra wrapper header). | `20 ms` (`spf = 320` @ 16 kHz, `480` @ 24 kHz, `960` @ 48 kHz; matches `SETUP` `spf`). | Supports native PLC on lost packets (`decode(None, ...)`). Preferred by iOS 15–26 for `AltAudio`, Siri duplex, Telephony, Alerts! |
-| **AAC-LC** (ISO 14496-3, MPL-2.0 `symphonia-codec-aac`) | **1 raw AAC-LC Access Unit (`Transport::Raw`) per RTP datagram** — **NO ADTS header, NO RFC 3640 AU-header!** | `1024` frames/packet (`44.1 kHz` or `48 kHz` stereo). | Configure decoder out-of-band with 2-byte ISO 14496-3 `AudioSpecificConfig`: **`[0x11, 0x90]`** for 48 kHz stereo, **`[0x12, 0x10]`** for 44.1 kHz stereo. |
+| **AAC-LC** (ISO 14496-3, MPL-2.0 `symphonia-codec-aac`) | **Raw AAC-LC Access Unit (`Transport::Raw`)** OR **RFC 3640 `AAC-hbr` AU-header framed** RTP payload — **NO ADTS header!** | `1024` frames/packet (`44.1 kHz` or `48 kHz` stereo). | Configure decoder out-of-band with 2-byte ISO 14496-3 `AudioSpecificConfig`: **`[0x11, 0x90]`** for 48 kHz stereo, **`[0x12, 0x10]`** for 44.1 kHz stereo. `MainHighAudio (102)` binds UDP `controlPort` for RTCP AudioSync (`0xD4`) & Retransmit (`0xD6`). |
 
 **Uplink Microphone (`MainAudio 100` with `input == true`):**
 - Capture from ALSA `hw:0,0` (`48 kHz` stereo → mono downsample to negotiated `16 kHz` or `24 kHz`), encode to **Opus** (preferred) or **L16 BE PCM**, encrypt with `DataStream-Input-Encryption-Key`, set RTP `PT = 100` (`0x64`), and transmit over UDP to iPhone's `dataPort`.
@@ -1017,7 +1017,7 @@ Therefore, the receiver MUST compute `is_spoken_nav_prompt` as follows:
 
 ### 11.3 Shared 48 kHz Stereo ALSA Mixer & Bose L/R Navigation Channel Split
 
-All active downlink CarPlay streams (`MainHighAudio`, `MainAudio`, `AltAudio`) resample to **48,000 Hz, 16-bit signed LE (`S16_LE`), 2-channel stereo** and mix inside a single real-time ALSA playback thread writing to `hw:0,0` (10 ms periods, ~40 ms ring buffer, `SCHED_FIFO` or nice `-15`, opening `hw:0,0` lazily when audio is live and releasing cleanly on silence/disconnect if shared). `Media` streams prefill **`50 ms` (`2,400` frames)** before draining to absorb wireless 2.4 GHz AP jitter without ALSA underruns, while `AltPrompt` (navigation/alerts) and `Voice` (Siri/telephony) bypass prefill for **`0 ms`** instant attack. Resolved ALSA parameters are logged once per open (`ALSA_PLAYBACK_OPEN`), and `EPIPE`/`ESTRPIPE` XRUN recoveries are counted atomically (`alsa_xruns`) with rate-limited `ALSA_PLAYBACK_XRUN` error reporting.
+All active downlink CarPlay streams (`MainHighAudio`, `MainAudio`, `AltAudio`) resample to **48,000 Hz, 16-bit signed LE (`S16_LE`), 2-channel stereo** and mix inside a single real-time ALSA playback thread writing to `hw:0,0` (10 ms periods, ~40 ms hardware ring buffer, `SCHED_FIFO` or nice `-15`, opening `hw:0,0` lazily when audio is live and releasing cleanly on silence/disconnect if shared). The `Media` lane uses a **`1,500 ms` (`72,000`-frame)** ring buffer to absorb `MainHighAudio (102)` `JBL = 1000 ms` bursts with zero trims, prefilling **`100 ms` (`4,800` frames)** for `stream_type = 102` and **`50 ms` (`2,400` frames)** for `stream_type = 100` before draining, while `AltPrompt` (navigation/alerts) and `Voice` (Siri/telephony) stay tight at **`400 ms` (`19,200` frames)** and **`0 ms`** prefill for instant attack. Resolved ALSA parameters are logged once per open (`ALSA_PLAYBACK_OPEN`), and `EPIPE`/`ESTRPIPE` XRUN recoveries are counted atomically (`alsa_xruns`) with rate-limited `ALSA_PLAYBACK_XRUN` error reporting.
 
 **Media Ducking & Software Nav Gain:**
 - Apply smooth linear gain ramp (over `duckAudio.durationMs`, clamped `10..2000 ms`) to `media` streams on `duckAudio`/`unduckAudio`.

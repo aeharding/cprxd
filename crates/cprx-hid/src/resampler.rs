@@ -1122,4 +1122,70 @@ mod tests {
         );
         assert!(rs.any_streaming(50_000), "slot 1 must continue streaming");
     }
+
+    #[test]
+    fn passthrough_mode_emits_zero_latency_moves_and_preserves_pre_up_move_fling() {
+        let mut rs = TouchResampler::new(TouchResamplerConfig {
+            enabled: false,
+            ..TouchResamplerConfig::default()
+        });
+
+        // 1) Down -> immediate report, zero streaming timer wakeups
+        let down = rs.feed(
+            &[TouchContact {
+                slot: 0,
+                down: true,
+                x: 200,
+                y: 240,
+            }],
+            0,
+        );
+        assert!(down.pre_up_move.is_none());
+        assert_eq!(decode_slot_xy(&down.report.unwrap(), 0), (true, 200, 240));
+        assert!(!rs.any_streaming(0));
+
+        // 2) Mid-drag moves emit immediately (0 ms delay); identical stationary repeat deduplicates
+        let m1 = rs.feed(
+            &[TouchContact {
+                slot: 0,
+                down: true,
+                x: 230,
+                y: 240,
+            }],
+            10_000,
+        );
+        assert_eq!(decode_slot_xy(&m1.report.unwrap(), 0), (true, 230, 240));
+        assert!(!rs.any_streaming(10_000));
+
+        let dup = rs.feed(
+            &[TouchContact {
+                slot: 0,
+                down: true,
+                x: 230,
+                y: 240,
+            }],
+            15_000,
+        );
+        assert!(dup.is_empty());
+
+        // 3) Finger Up at an advanced release coordinate flushes pre_up_move before Up
+        let up = rs.feed(
+            &[TouchContact {
+                slot: 0,
+                down: false,
+                x: 265,
+                y: 240,
+            }],
+            20_000,
+        );
+        assert_eq!(
+            decode_slot_xy(&up.pre_up_move.expect("pre_up_move flush"), 0),
+            (true, 265, 240)
+        );
+        assert_eq!(
+            decode_slot_xy(&up.report.expect("up report"), 0),
+            (false, 265, 240)
+        );
+        assert!(!rs.any_streaming(20_000));
+    }
 }

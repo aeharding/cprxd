@@ -77,11 +77,6 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
     } else {
         0
     };
-    let opus_24 = if cfg.advertise_opus {
-        FMT_OPUS_24000_MONO
-    } else {
-        0
-    };
     let opus_48 = if cfg.advertise_opus {
         FMT_OPUS_48000_MONO
     } else {
@@ -134,14 +129,8 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
         Plist::dict(vec![
             ("type", Plist::UInt(100)),
             ("audioType", Plist::String("speechRecognition".into())),
-            (
-                "audioInputFormats",
-                Plist::UInt(FMT_PCM_24000_MONO | opus_24),
-            ),
-            (
-                "audioOutputFormats",
-                Plist::UInt(FMT_PCM_24000_MONO | opus_24),
-            ),
+            ("audioInputFormats", Plist::UInt(pcm_16_24 | opus_16_24)),
+            ("audioOutputFormats", Plist::UInt(pcm_16_24 | opus_16_24)),
         ]),
         Plist::dict(vec![
             ("type", Plist::UInt(101)),
@@ -503,6 +492,23 @@ mod tests {
                 );
             }
         }
+        let sr = fmts
+            .iter()
+            .find(|f| {
+                f.get("type").and_then(Plist::as_u64) == Some(100)
+                    && f.get("audioType").and_then(Plist::as_str) == Some("speechRecognition")
+            })
+            .expect("speechRecognition entry must be present");
+        let expected_sr =
+            FMT_PCM_16000_MONO | FMT_PCM_24000_MONO | FMT_OPUS_16000_MONO | FMT_OPUS_24000_MONO;
+        assert_eq!(
+            sr.get("audioInputFormats").and_then(Plist::as_u64),
+            Some(expected_sr)
+        );
+        assert_eq!(
+            sr.get("audioOutputFormats").and_then(Plist::as_u64),
+            Some(expected_sr)
+        );
         assert_eq!(
             dec.get("audioLatencies")
                 .and_then(Plist::as_array)

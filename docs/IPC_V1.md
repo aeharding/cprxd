@@ -192,7 +192,7 @@ Single-line ASCII datagrams (`<= 128` bytes, reject control characters other tha
 
 ## 5. 50 Hz → 60 Hz PWL-EMA Touch Resampler & Wait-Free Video-Frame PLL
 
-Automotive digitizers commonly sample at **50 Hz (`20 ms`)** while CarPlay renders at **60 Hz (`16.667 ms`)**. `cprxd` includes a deterministic fixed-point **PWL-EMA 4-slot resampler + Wait-Free 32-bit Seqlock Video-Frame PLL** (enabled by default, `CPRX_TOUCH_RESAMPLE=1`):
+By default (`CPRX_TOUCH_RESAMPLE=0`), `cprxd` forwards touch reports in **0 ms low-latency passthrough mode** (preserving `pre_up_move` release-velocity flush while eliminating `+12..29 ms` lookback/PLL drag lag). For 50 Hz automotive digitizers that benefit from 60 Hz interpolation, opt in via `CPRX_TOUCH_RESAMPLE=1` to enable the deterministic fixed-point **PWL-EMA 4-slot resampler + Wait-Free 32-bit Seqlock Video-Frame PLL**:
 
 - **0 ms press & drag-start latency:** Finger `Down`, first movement, and `Up` emit immediately.
 - **Velocity-preserving `Up` flush:** When a finger lifts and its velocity-consistent release coordinate advances past the last emitted `Move`, `cprxd` flushes a final `touch=1` report at the release coordinate immediately before `touch=0` so iOS gesture recognizers observe real release displacement. Single `< 25 ms` stationary lift-debounce repeats preserve velocity (only genuine `>= 25 ms` holds zero velocity), `< 2 ms` burst samples recompute velocity against the prior sample without halving speed, and the lift extrapolation window spans `<= 50 ms`.
@@ -241,7 +241,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 | `--width <px>` | `CPRX_WIDTH` | `800` | Advertised CarPlay & HID touch width (`320..=3840`) |
 | `--height <px>` | `CPRX_HEIGHT` | `480` | Advertised CarPlay & HID touch height (`240..=2160`) |
 | `--bose-split` / `--no-bose-split` | `CPRX_BOSE_SPLIT` | `false` (`0`) | 20 ms smooth L-nav / R-media-mono split during live spoken nav prompts |
-| `--advertise-aac-lc` / `--no-advertise-aac-lc` | `CPRX_ADVERTISE_AAC_LC` | `false` (`0`) | Opt-in `MainHighAudio` (`stream_type=102`) AAC-LC advertisement; when `false`, media audio uses `stream_type=100` L16 PCM |
+| `--advertise-aac-lc` / `--no-advertise-aac-lc` | `CPRX_ADVERTISE_AAC_LC` | `true` (`1`) | Advertise `MainHighAudio` (`stream_type=102`) AAC-LC (default on so iOS registers `AudioMain` + `AudioAlt` HAL devices); set `0` / `--no-advertise-aac-lc` to fall back to `stream_type=100` L16 PCM |
 | `--iface <ifname>` | `CPRX_IFACE` | `wlan0` | AP network interface for mDNS & AirPlay |
 | `--hci <hci>` | `CPRX_HCI` | `hci0` | BlueZ HCI adapter |
 | `--ssid <ssid>` | `CPRX_SSID` | `CarPlay-AP` | Wi-Fi AP SSID sent over Bluetooth iAP2 (`0x5703`) |
@@ -262,7 +262,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 ### 7.2 Additional Tuning Variables (`CPRX_*`)
 
 - **Input & Modes:** `CPRX_PRIMARY_INPUT` (`knob`|`touch`|`touchpad`, default `knob`), `CPRX_DISPLAY_FEATURES` (decimal or `0x` hex `displays[0].features` bitmask, default `10` = `0x0A` `KNOBS | HIGHFI_TOUCH`), `CPRX_KNOB_MODE` (`full`|`apple_dial`, default `full`), `CPRX_AC_HOME_MODE` (`soft_home`|`consumer`|`menu`|`request_ui`|`knob`, default `soft_home`), `CPRX_SOFT_HOME_XY`, `CPRX_HID_MT` (`1`), `CPRX_MAX_FPS` (`60`), `CPRX_RIGHT_HAND_DRIVE` (`0`), `CPRX_OEM_RETURN_TAKE_SCREEN` (`0`).
-- **Touch Resampler & Socket QoS:** `CPRX_TOUCH_RESAMPLE` (`1`), `CPRX_TOUCH_RS_LATENCY_US` (`10000`), `CPRX_TOUCH_RS_MAX_PRED_US` (`8000`), `CPRX_TOUCH_RS_PHASE_US` (`0`), `CPRX_TOUCH_COALESCE` (`1`), `CPRX_EV_AC_VO` (`1`), `CPRX_EV_STOP_WAIT` (`0` = bounded 6-in-flight pipeline; `1` = strict 1-in-flight stop-and-wait fallback), `CPRX_SCREEN_RCVBUF` (`0` = unlocked DRS), `CPRX_MIC_TX_SNDBUF` (`32768`).
+- **Touch Resampler & Socket QoS:** `CPRX_TOUCH_RESAMPLE` (`0` = 0 ms passthrough default; `1` = 60 Hz PWL-EMA resampler opt-in), `CPRX_TOUCH_RS_LATENCY_US` (`10000`), `CPRX_TOUCH_RS_MAX_PRED_US` (`8000`), `CPRX_TOUCH_RS_PHASE_US` (`0`), `CPRX_TOUCH_COALESCE` (`1`), `CPRX_EV_AC_VO` (`1`, sets `IP_TOS=0xC0` / `IPV6_TCLASS=0xC0` + best-effort Linux `SO_PRIORITY=6`), `CPRX_EV_STOP_WAIT` (`0` = bounded 6-in-flight pipeline; `1` = strict 1-in-flight stop-and-wait fallback), `CPRX_SCREEN_RCVBUF` (`0` = unlocked DRS), `CPRX_MIC_TX_SNDBUF` (`32768`).
 - **Wi-Fi / Bluetooth & AirPlay Features:** `CPRX_CHANNEL` (`6`), `CPRX_BSSID`, `CPRX_BT_MAC`, `CPRX_WIFI_IAP2` (`1`), `CPRX_IAP2_ROUTE_GUIDANCE` (`1`), `CPRX_IAP2_CALL_STATE` (`1`), `CPRX_BT_DISABLE_ON_IAP2` (`1`), `CPRX_BT_MANAGE_AGENT` (`0`), `CPRX_BT_MANAGE_DISCOVERABLE` (`0`), `CPRX_MFI_SAP_BIT26` (`1` = default bit 26 `AUDIO_AES_128_MFI_SAP_V1` set; `"0"`/`"false"` clears bit 26 in mDNS TXT & `GET /info` `features` for A/B testing).
 - **Fail-Closed Bench Opt-Ins:** `CPRX_BENCH_GPS` (exact `"1"` only) and `CPRX_BENCH_KEYS` (exact `"1"` only).
 

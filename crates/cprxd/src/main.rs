@@ -36,9 +36,9 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Feature bit `20` (`AUDIO_AAC_LC`): included only when `--advertise-aac-lc` /
-/// `CPRX_ADVERTISE_AAC_LC=1` is explicitly enabled so iOS negotiates `MainHighAudio (102)`
-/// solely when opted in.
+/// Feature bit `20` (`AUDIO_AAC_LC`): enabled by default alongside `MainHighAudio (102)` so iOS
+/// `mediaserverd` creates both `AudioMain` and `AudioAlt` CarPlay HAL devices; cleared when
+/// `--no-advertise-aac-lc` / `CPRX_ADVERTISE_AAC_LC=0` is set.
 pub const AIRPLAY_FEATURE_AUDIO_AAC_LC: u64 = 1 << 20;
 
 /// Bit 26 (`AUDIO_AES_128_MFI_SAP_V1`) in AirPlay `features`: triggers `POST /auth-setup` MFi-SAP
@@ -275,8 +275,8 @@ fn main() -> ExitCode {
                --width <px>                   Display width in pixels (320..=3840, default 800)\n\
                --height <px>                  Display height in pixels (240..=2160, default 480)\n\
                --bose-split / --no-bose-split Enable/disable 20 ms Bose L-nav / R-media split (default off)\n\
-               --advertise-aac-lc             Advertise MainHighAudio stream_type=102 AAC-LC (default off; uses PCM 100)\n\
-               --no-advertise-aac-lc          Disable MainHighAudio stream_type=102 advertisement (default)\n\
+               --advertise-aac-lc             Advertise MainHighAudio stream_type=102 AAC-LC (default on)\n\
+               --no-advertise-aac-lc          Disable MainHighAudio stream_type=102 advertisement (PCM 100 fallback)\n\
                --iface <ifname>               Wi-Fi AP interface (default wlan0)\n\
                --hci <hci>                    BlueZ HCI adapter (default hci0)\n\
                --ssid <ssid>                  Wi-Fi AP SSID advertised via iAP2 (passphrase via CPRX_PASS)\n\
@@ -330,7 +330,7 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} bluez_dbus={} iface={} hci={} channel={} ssid={:?} rtsp_port={} geom={}x{} disp_feat=0x{:x} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} alsa_dev={} aac_lc={} mfi_sap_bit26={} bose_nav_split={} bt_agent={} bt_disc={}",
+        "version={} neon={} bluez_dbus={} iface={} hci={} channel={} ssid={:?} rtsp_port={} geom={}x{} disp_feat=0x{:x} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} touch_resample={} alsa_dev={} aac_lc={} mfi_sap_bit26={} bose_nav_split={} bt_agent={} bt_disc={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg!(all(target_os = "linux", feature = "bluez-dbus")),
@@ -347,6 +347,7 @@ fn main() -> ExitCode {
         cfg.vpu_stream_sock.display(),
         cfg.primary_input,
         cfg.ev_stop_wait,
+        cfg.touch_resample,
         cfg.alsa_dev,
         cfg.advertise_aac_lc,
         cfg.mfi_sap_bit26,

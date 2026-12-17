@@ -16,7 +16,9 @@ use cprx_media::screen::{ScreenStreamConfig, spawn_screen_receiver};
 use cprx_rtsp::events::ReverseEventSender;
 use cprx_rtsp::info::AccessoryInfoConfig;
 use cprx_rtsp::rtsp_wire::SessionLivenessSnapshot;
-use cprx_rtsp::server::{AudioStreamSetup, RtspCallbacks, ScreenStreamSetup, WireModesState};
+use cprx_rtsp::server::{
+    AudioStreamPorts, AudioStreamSetup, RtspCallbacks, ScreenStreamSetup, WireModesState,
+};
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -376,10 +378,11 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             let s = h.stats_snapshot();
             cprx_life!(
                 "CARPLAY_CLOSE_AUDIO",
-                "stream_type={} rx_pkts={} rx_frames={} max_peak_i16={} decrypt_errs={} decode_errs={}",
+                "stream_type={} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={}",
                 h.stream_type,
                 s.rx_packets,
                 s.rx_frames,
+                s.ctrl_rx_packets,
                 s.max_peak_i16,
                 s.decrypt_errs,
                 s.decode_errs
@@ -512,7 +515,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         }
     }
 
-    fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16> {
+    fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<AudioStreamPorts> {
         let mixer = self
             .state
             .audio_mixer()
@@ -531,11 +534,12 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             peer_ip: setup.peer_ip,
             peer_scope_id: setup.peer_scope_id,
             peer_data_port: setup.peer_data_port,
+            peer_control_port: setup.peer_control_port,
             shared_secret: setup.shared_secret,
             alsa_dev: self.state.cfg.alsa_dev.clone(),
             mic_tx_sndbuf: self.state.cfg.mic_tx_sndbuf,
         };
-        let (port, handle) = spawn_rtp_audio_stream(rtp_cfg, mixer, |msg| {
+        let (ports, handle) = spawn_rtp_audio_stream(rtp_cfg, mixer, |msg| {
             if msg.starts_with("AUDIO_RX_ERR:") {
                 cprx_err!("{msg}");
             } else if msg.starts_with("CARPLAY_AUDIO_") || msg.starts_with("CARPLAY_MIC_") {
@@ -547,7 +551,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         let all_keys = setup.raw_keys.join(",");
         cprx_life!(
             "CARPLAY_OPEN_AUDIO",
-            "stream_type={} audio_type={} duplex={} format=0x{:x} spf={} latency_ms={} ct={:?} peer_data_port={:?} peer_ctrl_port={:?} audio_buf_sz={:?} lane={:?} data_port={} all_keys={all_keys}",
+            "stream_type={} audio_type={} duplex={} format=0x{:x} spf={} latency_ms={} ct={:?} peer_data_port={:?} peer_ctrl_port={:?} audio_buf_sz={:?} lane={:?} data_port={} ctrl_port={:?} all_keys={all_keys}",
             setup.stream_type,
             setup.audio_type,
             setup.input,
@@ -559,12 +563,16 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             setup.peer_control_port,
             setup.audio_buffer_size,
             handle.lane,
-            port
+            ports.data_port,
+            ports.control_port
         );
         if let Ok(mut g) = self.state.audio_streams.lock() {
             g.push(handle);
         }
-        Ok(port)
+        Ok(AudioStreamPorts {
+            data_port: ports.data_port,
+            control_port: ports.control_port,
+        })
     }
 
     fn on_teardown_audio(&self, stream_type: u8) {
@@ -583,9 +591,10 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         for s in closed_stats {
             cprx_life!(
                 "CARPLAY_CLOSE_AUDIO",
-                "stream_type={stream_type} rx_pkts={} rx_frames={} max_peak_i16={} decrypt_errs={} decode_errs={}",
+                "stream_type={stream_type} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={}",
                 s.rx_packets,
                 s.rx_frames,
+                s.ctrl_rx_packets,
                 s.max_peak_i16,
                 s.decrypt_errs,
                 s.decode_errs

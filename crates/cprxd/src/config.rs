@@ -386,7 +386,9 @@ impl EnvConfig {
             // so rapid Commander rotary detents stream at hardware rate; set CPRX_EV_STOP_WAIT=1
             // for strict 1-in-flight stop-and-wait fallback.
             ev_stop_wait: parse_bool_env("CPRX_EV_STOP_WAIT", false),
-            touch_resample: parse_bool_env("CPRX_TOUCH_RESAMPLE", true),
+            // Default false = 0 ms raw passthrough (preserving pre-Up fling flush without +12..29 ms
+            // lookback/PLL drag lag); set CPRX_TOUCH_RESAMPLE=1 to opt into 60 Hz PWL-EMA resampling.
+            touch_resample: parse_bool_env("CPRX_TOUCH_RESAMPLE", false),
             touch_rs_latency_us: env_var("CPRX_TOUCH_RS_LATENCY_US")
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(10_000)
@@ -406,9 +408,10 @@ impl EnvConfig {
             mic_tx_sndbuf: env_var("CPRX_MIC_TX_SNDBUF")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(32_768),
-            // Default false so iOS uses proven stream_type=100 L16 PCM media audio until
-            // MainHighAudio (stream_type=102) wire negotiation is explicitly enabled/verified.
-            advertise_aac_lc: parse_bool_env("CPRX_ADVERTISE_AAC_LC", false),
+            // Default true so iOS `mediaserverd` registers both `AudioMain` (`MainHighAudio 102`
+            // AAC-LC 44.1/48 kHz) and `AudioAlt` (`AltAudio 101` Opus) CarPlay HAL devices; set
+            // CPRX_ADVERTISE_AAC_LC=0 or `--no-advertise-aac-lc` to disable as an escape hatch.
+            advertise_aac_lc: parse_bool_env("CPRX_ADVERTISE_AAC_LC", true),
             // Default true (bit 26 SET); `"0"`/`"false"` clears AUDIO_AES_128_MFI_SAP_V1 for A/B testing.
             mfi_sap_bit26: parse_mfi_sap_bit26(env_var("CPRX_MFI_SAP_BIT26").as_deref()),
             bose_nav_split: parse_bool_env("CPRX_BOSE_SPLIT", false),
@@ -702,7 +705,8 @@ mod tests {
         assert_eq!(cfg.hid_sock, PathBuf::from("/run/cprxd/hid.sock"));
         assert_eq!(cfg.gps_sock, PathBuf::from("/run/cprxd/gps.sock"));
         assert!(!cfg.bose_nav_split);
-        assert!(!cfg.advertise_aac_lc);
+        assert!(cfg.advertise_aac_lc);
+        assert!(!cfg.touch_resample);
         assert_eq!(cfg.bt_coex_mode, BtCoexMode::Auto);
         assert_eq!((cfg.display_width, cfg.display_height), (800, 480));
         assert_eq!(cfg.display_features, 10);

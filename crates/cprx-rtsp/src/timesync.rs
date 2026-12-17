@@ -235,6 +235,12 @@ where
     thread::Builder::new()
         .name("cprx-timesync".into())
         .spawn(move || {
+            #[cfg(target_os = "linux")]
+            unsafe {
+                // Match `cprx-screen` / `cprx-events` / `cprx-hid-dgram` priority so RTCP TimeSync
+                // probes & responses are never jittered by background tasks on dual-core CPUs.
+                libc::setpriority(libc::PRIO_PROCESS, 0, -10);
+            }
             let mut burst_left = 5u8;
             let mut next_probe = Instant::now();
             let mut watchdog = TimeSyncWatchdog::new(Instant::now());
@@ -570,5 +576,24 @@ mod tests {
         };
         assert_eq!(rc, 0, "getsockopt(IPV6_TCLASS) should succeed");
         assert_eq!(tclass, 0xC0, "TimeSync UDP socket must use AC_VO (0xC0)");
+        #[cfg(target_os = "linux")]
+        {
+            let mut prio: libc::c_int = 0;
+            let mut plen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let prc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_PRIORITY,
+                    &mut prio as *mut _ as *mut libc::c_void,
+                    &mut plen,
+                )
+            };
+            assert_eq!(prc, 0, "getsockopt(SO_PRIORITY) should succeed on Linux");
+            assert_eq!(
+                prio, 6,
+                "AC_VO sockets must set SO_PRIORITY=6 alongside DSCP CS6"
+            );
+        }
     }
 }

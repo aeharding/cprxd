@@ -11,10 +11,16 @@ use std::time::{Duration, Instant};
 
 pub const MIXER_RATE_HZ: u32 = 48_000;
 pub const PERIOD_FRAMES: usize = 480; // 10 ms @ 48 kHz
-pub const MAX_RING_FRAMES: usize = 19_200; // 400 ms headroom -> 0 trims under Wi-Fi jitter
-/// 50 ms initial jitter prefill for `Media` music streams before draining (absorbs wireless AP
-/// jitter without ALSA underruns; `AltPrompt` and `Voice` bypass prefill at 0 ms instant attack).
+/// Ring capacity for tight low-latency `AltPrompt` and `Voice` lanes (`400 ms` @ 48 kHz).
+pub const MAX_RING_FRAMES: usize = 19_200;
+/// Widened ring capacity for `Media` lane (`1,500 ms` @ 48 kHz, ~288 KiB) so `MainHighAudio`
+/// (`stream_type = 102`, `JBL = 1000 ms`) initial bursts never trim song starts.
+pub const MEDIA_MAX_RING_FRAMES: usize = 72_000;
+/// 50 ms initial jitter prefill for `MainAudio (100)` PCM `Media` streams (`AltPrompt` and `Voice`
+/// always bypass prefill at 0 ms instant attack).
 pub const PREFILL_FRAMES: usize = 2_400; // 50 ms @ 48 kHz
+/// 100 ms initial jitter prefill for `MainHighAudio (102)` AAC-LC `Media` streams (`JBL = 1000 ms`).
+pub const MAIN_HIGH_PREFILL_FRAMES: usize = 4_800; // 100 ms @ 48 kHz
 pub const XRUN_LOG_INTERVAL: Duration = Duration::from_secs(5);
 pub const ALT_STALL_WATCHDOG_MS: u64 = 2_500;
 pub const ALT_AUTO_UNDUCK_GRACE_MS: u64 = 500;
@@ -66,17 +72,26 @@ pub fn classify_stream_lane(stream_type: u8, input: bool, audio_type: &str) -> (
 struct LaneRing {
     /// Interleaved `[L, R]` samples (`frames * 2`).
     samples: VecDeque<i16>,
+    max_frames: usize,
+    prefill_frames: usize,
     primed: bool,
     trim_count: u64,
 }
 
 impl LaneRing {
-    fn new() -> Self {
+    fn new(max_frames: usize, prefill_frames: usize) -> Self {
+        let initial_cap = max_frames.min(PREFILL_FRAMES * 4) * 2;
         Self {
-            samples: VecDeque::with_capacity(MAX_RING_FRAMES * 2),
+            samples: VecDeque::with_capacity(initial_cap),
+            max_frames,
+            prefill_frames: prefill_frames.min(max_frames),
             primed: false,
             trim_count: 0,
         }
+    }
+
+    fn set_prefill_frames(&mut self, prefill_frames: usize) {
+        self.prefill_frames = prefill_frames.min(self.max_frames);
     }
 
     fn push_stereo(&mut self, interleaved_lr: &[i16]) {
@@ -85,7 +100,7 @@ impl LaneRing {
             return;
         }
         let slice = &interleaved_lr[..even_len];
-        let max_samples = MAX_RING_FRAMES * 2;
+        let max_samples = self.max_frames * 2;
         if self.samples.len() + slice.len() > max_samples {
             let drop_n = ((self.samples.len() + slice.len()) - max_samples) & !1;
             let actual = drop_n.min(self.samples.len());
@@ -94,15 +109,20 @@ impl LaneRing {
                 self.trim_count += 1;
             }
         }
-        self.samples.extend(slice.iter().copied());
-        if self.samples.len() >= PREFILL_FRAMES * 2 {
+        if slice.len() > max_samples {
+            let keep_start = (slice.len() - max_samples) & !1;
+            self.samples.extend(slice[keep_start..].iter().copied());
+            self.trim_count += 1;
+        } else {
+            self.samples.extend(slice.iter().copied());
+        }
+        if self.samples.len() >= self.prefill_frames * 2 {
             self.primed = true;
         }
     }
 
     fn pop_frame(&mut self) -> Option<(i16, i16)> {
-        if !self.primed && self.samples.len() < PREFILL_FRAMES * 2 {
-            // Allow short prompts (<20ms tail) to play if any samples remain after burst
+        if !self.primed && self.samples.len() < self.prefill_frames * 2 {
             return None;
         }
         if self.samples.len() >= 2 {
@@ -131,7 +151,7 @@ impl LaneRing {
     }
 
     fn is_drainable(&self) -> bool {
-        self.samples.len() >= 2 && (self.primed || self.samples.len() >= PREFILL_FRAMES * 2)
+        self.samples.len() >= 2 && (self.primed || self.samples.len() >= self.prefill_frames * 2)
     }
 }
 
@@ -177,9 +197,9 @@ pub struct MixerEdgeEvents {
 impl MixerCore {
     pub fn new(bose_nav_split: bool) -> Self {
         Self {
-            media: LaneRing::new(),
-            alt: LaneRing::new(),
-            voice: LaneRing::new(),
+            media: LaneRing::new(MEDIA_MAX_RING_FRAMES, PREFILL_FRAMES),
+            alt: LaneRing::new(MAX_RING_FRAMES, 0),
+            voice: LaneRing::new(MAX_RING_FRAMES, 0),
             bose_nav_split,
             nav_gain_linear: 1.0,
             duck_gain: 1.0,
@@ -209,13 +229,29 @@ impl MixerCore {
     }
 
     pub fn on_stream_opened(&mut self, lane: MixerLane, now_ms: u64) -> MixerEdgeEvents {
+        self.on_stream_opened_with_prefill(lane, None, now_ms)
+    }
+
+    /// Registers an opened audio stream on `lane`, optionally overriding the `Media` lane prefill
+    /// threshold (e.g. `MAIN_HIGH_PREFILL_FRAMES` for `stream_type = 102`, `PREFILL_FRAMES` for
+    /// `stream_type = 100`; `AltPrompt` and `Voice` always remain at 0 ms instant attack).
+    pub fn on_stream_opened_with_prefill(
+        &mut self,
+        lane: MixerLane,
+        media_prefill_frames: Option<usize>,
+        now_ms: u64,
+    ) -> MixerEdgeEvents {
         match lane {
             MixerLane::AltPrompt => {
                 self.open_alt_streams += 1;
                 self.alt_closed_at_ms = None;
             }
             MixerLane::Voice => self.open_voice_streams += 1,
-            MixerLane::Media => {}
+            MixerLane::Media => {
+                if let Some(pf) = media_prefill_frames {
+                    self.media.set_prefill_frames(pf);
+                }
+            }
         }
         self.recompute_edges(now_ms)
     }
@@ -321,6 +357,7 @@ impl MixerCore {
 
     pub fn reset_session(&mut self, now_ms: u64) -> MixerEdgeEvents {
         self.flush();
+        self.media.set_prefill_frames(PREFILL_FRAMES);
         self.open_alt_streams = 0;
         self.open_voice_streams = 0;
         self.modes_siri_or_call = false;
@@ -771,8 +808,16 @@ impl AudioMixerHandle {
     }
 
     pub fn on_stream_opened(&self, lane: MixerLane) {
+        self.on_stream_opened_with_prefill(lane, None);
+    }
+
+    pub fn on_stream_opened_with_prefill(
+        &self,
+        lane: MixerLane,
+        media_prefill_frames: Option<usize>,
+    ) {
         if let Ok(mut c) = self.core.lock() {
-            let edges = c.on_stream_opened(lane, mono_ms());
+            let edges = c.on_stream_opened_with_prefill(lane, media_prefill_frames, mono_ms());
             self.wake.notify_one();
             drop(c);
             dispatch_edges(&*self.cb, edges);
@@ -1324,5 +1369,53 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         mixer.signal_wake();
+    }
+
+    #[test]
+    fn media_ring_absorbs_1000ms_main_high_burst_without_trims_and_prefills_100ms() {
+        assert_eq!(MEDIA_MAX_RING_FRAMES, 72_000);
+        assert_eq!(MAIN_HIGH_PREFILL_FRAMES, 4_800);
+        assert_eq!(MAX_RING_FRAMES, 19_200);
+
+        let mut m = MixerCore::new(false);
+        let mut out = [0i16; PERIOD_FRAMES * 2];
+        m.on_stream_opened_with_prefill(MixerLane::Media, Some(MAIN_HIGH_PREFILL_FRAMES), 100);
+
+        // At 4,799 frames (< 100 ms), MainHighAudio stays unprimed.
+        let below = vec![2_000i16; (MAIN_HIGH_PREFILL_FRAMES - 1) * 2];
+        m.push_pcm(MixerLane::Media, &below, 100);
+        assert!(!m.has_drainable_audio());
+        let (had_before, _) = m.mix_period(&mut out, 110);
+        assert!(!had_before);
+
+        // Crossing 4,800 frames primes and drains cleanly.
+        m.push_pcm(MixerLane::Media, &[2_000, -2_000], 120);
+        assert!(m.has_drainable_audio());
+        let (had_after, _) = m.mix_period(&mut out, 130);
+        assert!(had_after);
+
+        // Full 1,000 ms (48,000 frames) + 400 ms headroom burst (total <= 72,000) -> ZERO trims!
+        m.flush();
+        let burst_1000ms = vec![1_234i16; 48_000 * 2];
+        m.push_pcm(MixerLane::Media, &burst_1000ms, 200);
+        let burst_400ms = vec![5_678i16; 19_200 * 2];
+        m.push_pcm(MixerLane::Media, &burst_400ms, 210);
+        assert_eq!(
+            m.total_trim_count(),
+            0,
+            "1,400 ms MainHighAudio burst must fit within 72,000-frame Media ring with 0 trims"
+        );
+
+        // Exceeding 72,000 frames trims oldest frames cleanly without growing unbounded.
+        let overflow = vec![9_000i16; 8_000 * 2];
+        m.push_pcm(MixerLane::Media, &overflow, 220);
+        assert_eq!(m.total_trim_count(), 1);
+        assert_eq!(m.media.samples.len(), MEDIA_MAX_RING_FRAMES * 2);
+
+        // AltPrompt & Voice remain bounded at 19,200 frames (400 ms) and 0 ms prefill.
+        let alt_over = vec![1_000i16; (MAX_RING_FRAMES + 100) * 2];
+        m.push_pcm(MixerLane::AltPrompt, &alt_over, 230);
+        assert_eq!(m.alt.samples.len(), MAX_RING_FRAMES * 2);
+        assert!(m.alt.trim_count >= 1);
     }
 }

@@ -62,6 +62,14 @@ pub struct AudioStreamSetup {
     pub shared_secret: [u8; 32],
 }
 
+/// Local UDP ports returned by [`RtspCallbacks::on_setup_audio`] and encoded into the RTSP
+/// `SETUP` stream response dictionary (`dataPort`, plus `controlPort` when bound).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AudioStreamPorts {
+    pub data_port: u16,
+    pub control_port: Option<u16>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WireModesState {
     pub screen_entity: u8,
@@ -274,7 +282,7 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn on_setup_screen(&self, setup: ScreenStreamSetup) -> io::Result<u16>;
     fn on_teardown_screen(&self);
 
-    fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16>;
+    fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<AudioStreamPorts>;
     fn on_teardown_audio(&self, stream_type: u8);
     fn on_flush_audio(&self);
     fn on_duck_audio(&self, volume_db: f64, duration_ms: f64);
@@ -904,10 +912,24 @@ fn handle_rtsp_connection(
                     }
                     continue;
                 };
-                let Ok(req_pl) = bplist::decode(&req.body) else {
-                    let _ = conn
-                        .write_all_rtsp(&RtspResponse::status(400, "Bad Request", &cseq).encode());
-                    continue;
+                let req_pl = match bplist::decode(&req.body) {
+                    Ok(pl) => pl,
+                    Err(e) => {
+                        cb.on_log_warn(&format!(
+                            "RTSP_SETUP_DECODE_ERR: cseq={cseq} body_len={} err={e}",
+                            req.body.len()
+                        ));
+                        if conn
+                            .write_all_rtsp(
+                                &RtspResponse::status(400, "Bad Request", &cseq).encode(),
+                            )
+                            .is_err()
+                        {
+                            disconnect_reason = Some("write_error");
+                            break;
+                        }
+                        continue;
+                    }
                 };
                 let resp_pl = handle_setup(
                     &req_pl,
@@ -1113,7 +1135,21 @@ fn handle_rtsp_connection(
                     break;
                 }
             }
-            _ => {
+            (method, uri) => {
+                let m_safe: String = method
+                    .chars()
+                    .take(32)
+                    .map(|c| if c.is_ascii_graphic() { c } else { '_' })
+                    .collect();
+                let u_safe: String = uri
+                    .chars()
+                    .take(64)
+                    .map(|c| if c.is_ascii_graphic() { c } else { '_' })
+                    .collect();
+                cb.on_log_warn(&format!(
+                    "RTSP_METHOD_UNSUPPORTED: method={m_safe} uri={u_safe} cseq={cseq} body_len={}",
+                    req.body.len()
+                ));
                 let resp = RtspResponse::status(501, "Not Implemented", &cseq);
                 if conn.write_all_rtsp(&resp.encode()).is_err() {
                     disconnect_reason = Some("write_error");
@@ -1264,12 +1300,16 @@ fn handle_setup(
                         shared_secret: secret,
                     };
                     match cb.on_setup_audio(setup) {
-                        Ok(data_port) => {
-                            resp_streams.push(Plist::dict(vec![
+                        Ok(ports) => {
+                            let mut entry = vec![
                                 ("type", Plist::UInt(u64::from(stype))),
-                                ("dataPort", Plist::UInt(u64::from(data_port))),
-                                ("streamConnectionID", conn_id_val),
-                            ]));
+                                ("dataPort", Plist::UInt(u64::from(ports.data_port))),
+                            ];
+                            if let Some(ctrl_port) = ports.control_port {
+                                entry.push(("controlPort", Plist::UInt(u64::from(ctrl_port))));
+                            }
+                            entry.push(("streamConnectionID", conn_id_val));
+                            resp_streams.push(Plist::dict(entry));
                         }
                         Err(e) => cb.on_log_warn(&format!(
                             "SETUP_AUDIO_FAILED: stream_type={stype} audio_type={audio_type:?} format=0x{audio_format:x} ct={ct:?} all_keys={all_keys} err={e}"
@@ -1656,9 +1696,13 @@ mod tests {
                 Ok(50000)
             }
             fn on_teardown_screen(&self) {}
-            fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16> {
+            fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<AudioStreamPorts> {
+                let want_ctrl = setup.stream_type == 102 || setup.peer_control_port.is_some();
                 *self.captured_audio.lock().unwrap() = Some(setup);
-                Ok(50102)
+                Ok(AudioStreamPorts {
+                    data_port: 50102,
+                    control_port: want_ctrl.then_some(50103),
+                })
             }
             fn on_teardown_audio(&self, _stream_type: u8) {}
             fn on_flush_audio(&self) {}
@@ -1718,9 +1762,16 @@ mod tests {
             &liveness,
             &cb,
         );
+        let resp_streams = resp.get("streams").and_then(Plist::as_array).unwrap();
+        assert_eq!(resp_streams.len(), 2);
         assert_eq!(
-            resp.get("streams").and_then(Plist::as_array).unwrap().len(),
-            2
+            resp_streams[1].get("dataPort").and_then(Plist::as_u64),
+            Some(50102)
+        );
+        assert_eq!(
+            resp_streams[1].get("controlPort").and_then(Plist::as_u64),
+            Some(50103),
+            "MainHighAudio stream_type=102 SETUP response must include controlPort"
         );
         let got_scr = cap
             .captured_screen
@@ -1863,7 +1914,7 @@ mod tests {
                 Err(io::Error::other("vpu busy"))
             }
             fn on_teardown_screen(&self) {}
-            fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16> {
+            fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<AudioStreamPorts> {
                 Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     format!("unsupported audioFormat bitmask 0x{:x}", setup.audio_format),

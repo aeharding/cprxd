@@ -17,8 +17,8 @@ use cprx_rtsp::events::ReverseEventSender;
 use cprx_rtsp::info::{AccessoryInfoConfig, DISPLAY_FEATURES_DEFAULT};
 use cprx_rtsp::rtsp_wire::{RtspConn, RtspResponse, encode_rtsp_request};
 use cprx_rtsp::server::{
-    ActiveSessionControl, AudioStreamSetup, RtspCallbacks, ScreenStreamSetup, WireModesState,
-    spawn_rtsp_server,
+    ActiveSessionControl, AudioStreamPorts, AudioStreamSetup, RtspCallbacks, ScreenStreamSetup,
+    WireModesState, spawn_rtsp_server,
 };
 use cprx_rtsp::timesync::{PT_TIMESYNC_REQ, encode_timesync_response, mono_ns_to_ntp, now_mono_ns};
 use ed25519_dalek::{Signer, SigningKey};
@@ -109,8 +109,12 @@ impl RtspCallbacks for MockCallbacks {
         self.screen_teardowns.fetch_add(1, Ordering::SeqCst);
     }
 
-    fn on_setup_audio(&self, _setup: AudioStreamSetup) -> io::Result<u16> {
-        Ok(51002)
+    fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<AudioStreamPorts> {
+        let want_ctrl = setup.stream_type == 102 || setup.peer_control_port.is_some();
+        Ok(AudioStreamPorts {
+            data_port: 51002,
+            control_port: want_ctrl.then_some(51003),
+        })
     }
     fn on_teardown_audio(&self, _stream_type: u8) {
         self.audio_teardowns.fetch_add(1, Ordering::SeqCst);
@@ -1047,7 +1051,7 @@ impl RtspCallbacks for SuppressibleCallbacks {
     fn on_teardown_screen(&self) {
         self.inner.on_teardown_screen();
     }
-    fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<u16> {
+    fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<AudioStreamPorts> {
         self.inner.on_setup_audio(setup)
     }
     fn on_teardown_audio(&self, stream_type: u8) {
@@ -1377,6 +1381,194 @@ fn session_replacement_evicts_stale_streams_without_tearing_down_new_session() {
     );
     assert_eq!(cb.screen_teardowns.load(Ordering::SeqCst), 2);
     assert_eq!(cb.audio_teardowns.load(Ordering::SeqCst), 6);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
+fn rtsp_setup_102_returns_control_port_and_malformed_setup_and_501_log_warnings() {
+    struct WarnRecorderCallbacks {
+        inner: Arc<MockCallbacks>,
+        warns: Arc<Mutex<Vec<String>>>,
+    }
+    impl RtspCallbacks for WarnRecorderCallbacks {
+        fn info_config(&self) -> AccessoryInfoConfig {
+            self.inner.info_config()
+        }
+        fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig> {
+            self.inner.wifi_iap2_config()
+        }
+        fn ev_ac_vo(&self) -> bool {
+            self.inner.ev_ac_vo()
+        }
+        fn oem_return_take_screen(&self) -> bool {
+            self.inner.oem_return_take_screen()
+        }
+        fn on_pair_verify_failed(&self, reason: &str) {
+            self.inner.on_pair_verify_failed(reason);
+        }
+        fn on_rtsp_setup_start(&self, device_name: Option<&str>) {
+            self.inner.on_rtsp_setup_start(device_name);
+        }
+        fn on_session_live(&self, device_name: Option<String>, event_tx: ReverseEventSender) {
+            self.inner.on_session_live(device_name, event_tx);
+        }
+        fn on_session_ended(&self, reason: &str) {
+            self.inner.on_session_ended(reason);
+        }
+        fn on_setup_screen(&self, setup: ScreenStreamSetup) -> io::Result<u16> {
+            self.inner.on_setup_screen(setup)
+        }
+        fn on_teardown_screen(&self) {
+            self.inner.on_teardown_screen();
+        }
+        fn on_setup_audio(&self, setup: AudioStreamSetup) -> io::Result<AudioStreamPorts> {
+            self.inner.on_setup_audio(setup)
+        }
+        fn on_teardown_audio(&self, stream_type: u8) {
+            self.inner.on_teardown_audio(stream_type);
+        }
+        fn on_flush_audio(&self) {
+            self.inner.on_flush_audio();
+        }
+        fn on_duck_audio(&self, volume_db: f64, duration_ms: f64) {
+            self.inner.on_duck_audio(volume_db, duration_ms);
+        }
+        fn on_unduck_audio(&self, volume_db: f64, duration_ms: f64) {
+            self.inner.on_unduck_audio(volume_db, duration_ms);
+        }
+        fn on_modes_changed(&self, modes: &WireModesState) {
+            self.inner.on_modes_changed(modes);
+        }
+        fn on_oem_return_icon(&self, modes: &WireModesState) {
+            self.inner.on_oem_return_icon(modes);
+        }
+        fn on_hid_set_input_mode(&self, uuid: &str, mode: u8) {
+            self.inner.on_hid_set_input_mode(uuid, mode);
+        }
+        fn on_disable_bluetooth(&self, device_id: &str) {
+            self.inner.on_disable_bluetooth(device_id);
+        }
+        fn on_wifi_iap2_event(&self, event: Iap2Event) {
+            self.inner.on_wifi_iap2_event(event);
+        }
+        fn on_log_info(&self, msg: &str) {
+            self.inner.on_log_info(msg);
+        }
+        fn on_log_warn(&self, msg: &str) {
+            self.warns.lock().unwrap().push(msg.to_string());
+        }
+    }
+
+    let tmp = std::env::temp_dir().join(format!("cprx_e2e_w16_warn_{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+
+    let mut store = PairingStore::load_or_init(&tmp).unwrap();
+    let ctrl_id = "44444444-5555-4666-8777-888888888888";
+    let ctrl_sk = SigningKey::from_bytes(&[0x66u8; 32]);
+    store
+        .upsert_controller(ctrl_id.to_string(), ctrl_sk.verifying_key().to_bytes())
+        .unwrap();
+
+    let inner = Arc::new(MockCallbacks {
+        pi_uuid: store.device_id().to_string(),
+        pk_bytes: store.public_key_bytes(),
+        session_live: AtomicBool::new(false),
+        session_ended: AtomicBool::new(false),
+        screen_teardowns: AtomicU32::new(0),
+        audio_teardowns: AtomicU32::new(0),
+        oem_return_taps: AtomicU32::new(0),
+        duck_events: AtomicU32::new(0),
+        unduck_events: AtomicU32::new(0),
+        flush_events: AtomicU32::new(0),
+        last_duck_db: Mutex::new(None),
+        last_unduck_db: Mutex::new(None),
+        last_oem_modes: Mutex::new(None),
+        event_tx: Mutex::new(None),
+        last_modes: Mutex::new(None),
+        last_end_reason: Mutex::new(None),
+    });
+    let warns = Arc::new(Mutex::new(Vec::new()));
+    let cb = Arc::new(WarnRecorderCallbacks {
+        inner: Arc::clone(&inner),
+        warns: Arc::clone(&warns),
+    });
+
+    let port = free_tcp_port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let session_ctl = ActiveSessionControl::new();
+    spawn_rtsp_server(
+        port,
+        0,
+        Arc::new(Mutex::new(store)),
+        None,
+        cb,
+        session_ctl,
+        Arc::clone(&stop),
+    )
+    .unwrap();
+
+    let mut sess = pair_verify_and_record(port, ctrl_id, &ctrl_sk, 0x51).unwrap();
+
+    // 1) MainHighAudio stream_type=102 SETUP must return both dataPort and controlPort
+    let setup_102 = bplist::encode(&Plist::dict(vec![(
+        "streams",
+        Plist::Array(vec![Plist::dict(vec![
+            ("type", Plist::UInt(102)),
+            ("streamConnectionID", Plist::UInt(10202)),
+            ("audioFormat", Plist::UInt(1 << 22)),
+            ("audioType", Plist::String("media".into())),
+            ("spf", Plist::UInt(1024)),
+            ("controlPort", Plist::UInt(57249)),
+        ])]),
+    )]))
+    .unwrap();
+    sess.write_all_rtsp(&encode_rtsp_request(
+        "SETUP",
+        "rtsp://127.0.0.1/1",
+        10,
+        Some("application/x-apple-binary-plist"),
+        &setup_102,
+    ))
+    .unwrap();
+    let resp_102 = sess.read_response().unwrap().unwrap();
+    assert_eq!(resp_102.status_code, 200);
+    let pl_102 = bplist::decode(&resp_102.body).unwrap();
+    let st0 = &pl_102.get("streams").and_then(Plist::as_array).unwrap()[0];
+    assert_eq!(st0.get("type").and_then(Plist::as_u64), Some(102));
+    assert_eq!(st0.get("dataPort").and_then(Plist::as_u64), Some(51002));
+    assert_eq!(st0.get("controlPort").and_then(Plist::as_u64), Some(51003));
+
+    // 2) Corrupt SETUP body -> 400 Bad Request + loud RTSP_SETUP_DECODE_ERR warning
+    sess.write_all_rtsp(&encode_rtsp_request(
+        "SETUP",
+        "rtsp://127.0.0.1/1",
+        11,
+        Some("application/x-apple-binary-plist"),
+        b"not-a-bplist",
+    ))
+    .unwrap();
+    assert_eq!(sess.read_response().unwrap().unwrap().status_code, 400);
+
+    // 3) Unknown RTSP method -> 501 Not Implemented + loud RTSP_METHOD_UNSUPPORTED warning
+    sess.write_all_rtsp(&encode_rtsp_request("BOGUS", "/mystery", 12, None, &[]))
+        .unwrap();
+    assert_eq!(sess.read_response().unwrap().unwrap().status_code, 501);
+
+    let got_warns = warns.lock().unwrap();
+    assert!(
+        got_warns
+            .iter()
+            .any(|w| w.contains("RTSP_SETUP_DECODE_ERR:") && w.contains("body_len=12")),
+        "expected RTSP_SETUP_DECODE_ERR warning, got: {got_warns:?}"
+    );
+    assert!(
+        got_warns
+            .iter()
+            .any(|w| w.contains("RTSP_METHOD_UNSUPPORTED: method=BOGUS uri=/mystery")),
+        "expected RTSP_METHOD_UNSUPPORTED warning, got: {got_warns:?}"
+    );
 
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_file(&tmp);

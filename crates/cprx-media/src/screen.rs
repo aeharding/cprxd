@@ -401,15 +401,27 @@ fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
 }
 
 #[inline]
+/// Flushes any pending trailing TCP ACK immediately (`TCP_QUICKACK = 1`) and then restores
+/// Linux pingpong delayed-ACK mode (`TCP_QUICKACK = 0`) unconditionally so subsequent bulk
+/// multi-segment H.264 video frames keep 1:2 ACK decimation on half-duplex 2.4 GHz Wi-Fi while
+/// eliminating 40 ms trailing-segment delayed-ACK stalls.
 fn quickack(fd: RawFd) {
     #[cfg(target_os = "linux")]
     unsafe {
         let one: libc::c_int = 1;
+        let zero: libc::c_int = 0;
         libc::setsockopt(
             fd,
             libc::IPPROTO_TCP,
             libc::TCP_QUICKACK,
             &one as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_QUICKACK,
+            &zero as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
