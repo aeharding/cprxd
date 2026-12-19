@@ -2867,6 +2867,42 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
     );
     cb.on_teardown_audio(102);
 
+    // Open + teardown an AltAudio (101) Opus stream and verify `alt_underruns=0` in CARPLAY_CLOSE_AUDIO!
+    let ports_101 = cb
+        .on_setup_audio(AudioStreamSetup {
+            stream_type: 101,
+            stream_connection_id: 9003,
+            audio_format: 1 << 28,
+            audio_type: "default".into(),
+            audio_latency_ms: 80,
+            input: false,
+            spf: 0,
+            ct: None,
+            audio_buffer_size: None,
+            raw_keys: vec!["audioFormat".into(), "audioType".into(), "type".into()],
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_scope_id: 0,
+            peer_data_port: None,
+            peer_control_port: None,
+            shared_secret: [0x33; 32],
+        })
+        .expect("setup AltAudio stream 101");
+    assert_eq!(ports_101.control_port, None);
+    cb.on_teardown_audio(101);
+
+    // Verify `on_session_ended` clears cached `nav_split.hold` (`g.1 = false`) while preserving `enabled`.
+    st.handle_continuity_command(ContinuityCommand::SetNavSplit {
+        enabled: true,
+        hold: true,
+    });
+    assert_eq!(*st.nav_split.lock().unwrap(), (true, true));
+    cb.on_session_ended("test_end");
+    assert_eq!(
+        *st.nav_split.lock().unwrap(),
+        (true, false),
+        "on_session_ended must clear nav_split.hold while preserving enabled"
+    );
+
     // Warn callback must route to always-on ERROR/flight ring even with CPRX_VERBOSE=0
     let marker = format!("SETUP_AUDIO_FAILED: test_marker_{}", log::mono_us());
     cb.on_log_warn(&marker);
@@ -2891,6 +2927,12 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
                 && l.contains("max_peak_i16=0")
         }),
         "on_teardown_audio must record CARPLAY_CLOSE_AUDIO rx totals in always-on flight recorder"
+    );
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("CARPLAY_CLOSE_AUDIO: stream_type=101") && l.contains("alt_underruns=0")
+        }),
+        "AltAudio 101 teardown must record alt_underruns in CARPLAY_CLOSE_AUDIO"
     );
 
     stop.store(true, Ordering::SeqCst);

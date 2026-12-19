@@ -11,7 +11,8 @@ use crate::log;
 use crate::{cprx_err, cprx_info, cprx_life};
 use cprx_hid::wake::WakeNotifier;
 use cprx_iap2::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode, LocationMask};
-use cprx_media::rtp_audio::{RtpAudioStreamConfig, spawn_rtp_audio_stream};
+use cprx_media::mixer::MixerLane;
+use cprx_media::rtp_audio::{RtpAudioStatsSnapshot, RtpAudioStreamConfig, spawn_rtp_audio_stream};
 use cprx_media::screen::{ScreenStreamConfig, spawn_screen_receiver};
 use cprx_rtsp::events::ReverseEventSender;
 use cprx_rtsp::info::AccessoryInfoConfig;
@@ -74,6 +75,37 @@ pub(super) fn snapshot_from_wire_modes(
         phone_call: map_opt_e(m.phone_call_entity),
         speech,
         reverse_active: false,
+    }
+}
+
+fn log_close_audio(
+    stream_type: u8,
+    lane: MixerLane,
+    s: RtpAudioStatsSnapshot,
+    alt_underruns_delta: u32,
+) {
+    if stream_type == 101 || lane == MixerLane::AltPrompt {
+        cprx_life!(
+            "CARPLAY_CLOSE_AUDIO",
+            "stream_type={stream_type} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={} alt_underruns={alt_underruns_delta}",
+            s.rx_packets,
+            s.rx_frames,
+            s.ctrl_rx_packets,
+            s.max_peak_i16,
+            s.decrypt_errs,
+            s.decode_errs
+        );
+    } else {
+        cprx_life!(
+            "CARPLAY_CLOSE_AUDIO",
+            "stream_type={stream_type} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={}",
+            s.rx_packets,
+            s.rx_frames,
+            s.ctrl_rx_packets,
+            s.max_peak_i16,
+            s.decrypt_errs,
+            s.decode_errs
+        );
     }
 }
 
@@ -352,8 +384,9 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             .unwrap_or((0, 0, Default::default()));
         cprx_life!(
             "SESSION_DISCONNECTED",
-            "reason={reason} audio_trims={trims} alsa_xruns={xruns} media_underruns={} drift_ppm={} ring_ms={}",
+            "reason={reason} audio_trims={trims} alsa_xruns={xruns} media_underruns={} alt_underruns={} drift_ppm={} ring_ms={}",
             ring.media_underruns,
+            ring.alt_underruns,
             ring.media_drift_ppm,
             ring.media_ring_ms
         );
@@ -376,20 +409,21 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             .lock()
             .map(|mut g| g.drain(..).collect())
             .unwrap_or_default();
-        for h in drained_streams {
+        for h in &drained_streams {
             h.stop();
+        }
+        let alt_underruns_now = self
+            .state
+            .audio_mixer()
+            .map(|m| m.alt_underrun_count())
+            .unwrap_or(0);
+        for h in drained_streams {
             let s = h.stats_snapshot();
-            cprx_life!(
-                "CARPLAY_CLOSE_AUDIO",
-                "stream_type={} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={}",
-                h.stream_type,
-                s.rx_packets,
-                s.rx_frames,
-                s.ctrl_rx_packets,
-                s.max_peak_i16,
-                s.decrypt_errs,
-                s.decode_errs
-            );
+            let alt_delta = alt_underruns_now.saturating_sub(h.alt_underruns_start);
+            log_close_audio(h.stream_type, h.lane, s, alt_delta);
+        }
+        if let Ok(mut g) = self.state.nav_split.lock() {
+            g.1 = false;
         }
         if let Some(m) = self.state.audio_mixer() {
             m.reset_session();
@@ -579,29 +613,26 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_teardown_audio(&self, stream_type: u8) {
-        let mut closed_stats = Vec::new();
+        let mut closed_streams = Vec::new();
         if let Ok(mut g) = self.state.audio_streams.lock() {
             g.retain(|h| {
                 if h.stream_type == stream_type {
                     h.stop();
-                    closed_stats.push(h.stats_snapshot());
+                    closed_streams.push((h.lane, h.alt_underruns_start, h.stats_snapshot()));
                     false
                 } else {
                     true
                 }
             });
         }
-        for s in closed_stats {
-            cprx_life!(
-                "CARPLAY_CLOSE_AUDIO",
-                "stream_type={stream_type} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={}",
-                s.rx_packets,
-                s.rx_frames,
-                s.ctrl_rx_packets,
-                s.max_peak_i16,
-                s.decrypt_errs,
-                s.decode_errs
-            );
+        let alt_underruns_now = self
+            .state
+            .audio_mixer()
+            .map(|m| m.alt_underrun_count())
+            .unwrap_or(0);
+        for (lane, start_alt, s) in closed_streams {
+            let alt_delta = alt_underruns_now.saturating_sub(start_alt);
+            log_close_audio(stream_type, lane, s, alt_delta);
         }
     }
 

@@ -191,13 +191,19 @@ impl RtpAudioStats {
 pub struct RtpAudioStreamHandle {
     pub stream_type: u8,
     pub lane: MixerLane,
+    pub alt_underruns_start: u32,
     stop: Arc<AtomicBool>,
+    closed_notified: Arc<AtomicBool>,
+    mixer: AudioMixerHandle,
     stats: Arc<RtpAudioStats>,
 }
 
 impl RtpAudioStreamHandle {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
+        if !self.closed_notified.swap(true, Ordering::AcqRel) {
+            self.mixer.on_stream_closed(self.lane);
+        }
     }
 
     /// Returns cumulative downlink RX packet, decoded-frame, peak amplitude, and error counters.
@@ -395,8 +401,10 @@ where
     let (lane, _is_voice) = classify_stream_lane(cfg.stream_type, cfg.input, &cfg.audio_type);
     let keys = derive_data_stream_keys(&cfg.shared_secret, cfg.stream_connection_id);
     let stop = Arc::new(AtomicBool::new(false));
+    let closed_notified = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(RtpAudioStats::default());
     let log_cb = Arc::new(on_log);
+    let alt_underruns_start = mixer.alt_underrun_count();
 
     let media_prefill = (lane == MixerLane::Media).then_some(if cfg.stream_type == 102 {
         MAIN_HIGH_PREFILL_FRAMES
@@ -407,6 +415,7 @@ where
 
     // 1. Spawn Downlink RTP RX (+ optional RTCP controlPort) single-thread `poll(2)` worker
     let stop_rx = Arc::clone(&stop);
+    let closed_rx = Arc::clone(&closed_notified);
     let stats_rx = Arc::clone(&stats);
     let mixer_rx = mixer.clone();
     let log_rx = Arc::clone(&log_cb);
@@ -428,7 +437,9 @@ where
                 Ok(d) => d,
                 Err(e) => {
                     log_rx(&format!("audio rx stream {stype} decoder init failed: {e}"));
-                    mixer_rx.on_stream_closed(lane);
+                    if !closed_rx.swap(true, Ordering::AcqRel) {
+                        mixer_rx.on_stream_closed(lane);
+                    }
                     return;
                 }
             };
@@ -603,10 +614,14 @@ where
                 }
             }
 
-            mixer_rx.on_stream_closed(lane);
+            if !closed_rx.swap(true, Ordering::AcqRel) {
+                mixer_rx.on_stream_closed(lane);
+            }
         })
     {
-        mixer.on_stream_closed(lane);
+        if !closed_notified.swap(true, Ordering::AcqRel) {
+            mixer.on_stream_closed(lane);
+        }
         return Err(e);
     }
 
@@ -655,7 +670,10 @@ where
         RtpAudioStreamHandle {
             stream_type: stype,
             lane,
+            alt_underruns_start,
             stop,
+            closed_notified,
+            mixer,
             stats,
         },
     ))

@@ -13,26 +13,42 @@ pub const MIXER_RATE_HZ: u32 = 48_000;
 pub const PERIOD_FRAMES: usize = 480; // 10 ms @ 48 kHz
 /// Ring capacity for tight low-latency `AltPrompt` and `Voice` lanes (`400 ms` @ 48 kHz).
 pub const MAX_RING_FRAMES: usize = 19_200;
-/// Widened ring capacity for `Media` lane (`1,500 ms` @ 48 kHz, ~288 KiB) so `MainHighAudio`
-/// (`stream_type = 102`, `JBL = 1000 ms`) initial bursts never trim song starts.
-pub const MEDIA_MAX_RING_FRAMES: usize = 72_000;
-/// 50 ms initial jitter prefill for `MainAudio (100)` PCM `Media` streams (`AltPrompt` and `Voice`
-/// always bypass prefill at 0 ms instant attack).
-pub const PREFILL_FRAMES: usize = 2_400; // 50 ms @ 48 kHz
-/// 100 ms initial jitter prefill for `MainHighAudio (102)` AAC-LC `Media` streams (`JBL = 1000 ms`).
-pub const MAIN_HIGH_PREFILL_FRAMES: usize = 4_800; // 100 ms @ 48 kHz
-/// Steady-state target `Media` ring depth for `MainAudio (100)` PCM streams (`60 ms @ 48 kHz`).
-pub const MEDIA_TARGET_FRAMES: usize = 2_880;
-/// Steady-state target `Media` ring depth for `MainHighAudio (102)` AAC-LC streams (`120 ms @ 48 kHz`).
-pub const MAIN_HIGH_TARGET_FRAMES: usize = 5_760;
-/// Half-width of the zero-resampling deadband (`±20 ms`) around target `Media` ring depth.
-pub const MEDIA_DRIFT_DEADBAND_FRAMES: f64 = 960.0;
-/// Maximum inaudible micro-resampling rate nudge (`±2,500 ppm` = `±0.25%` ≈ `±4.3 cents`).
-pub const MEDIA_DRIFT_MAX_PPM: f64 = 2_500.0;
-/// Depth deviation beyond deadband (`100 ms`) that reaches full-scale `±2,500 ppm`.
+/// Widened ring capacity for `Media` lane (`2,000 ms` @ 48 kHz, ~384 KiB) so `MainHighAudio`
+/// (`stream_type = 102`, `JBL = 1000 ms`) `550 ms` prefill + `450 ms` bursts have `1,000 ms`
+/// headroom with zero trims.
+pub const MEDIA_MAX_RING_FRAMES: usize = 96_000;
+/// 70 ms initial jitter prefill for `MainAudio (100)` PCM `Media` streams (`100 ms` target,
+/// `±40 ms` deadband).
+pub const PREFILL_FRAMES: usize = 3_360; // 70 ms @ 48 kHz
+/// 550 ms initial jitter prefill for `MainHighAudio (102)` AAC-LC `Media` streams
+/// (`JBL = 1000 ms`), absorbing iOS `420–450 ms` burst/quiet cycles with `>= 100 ms` margin.
+pub const MAIN_HIGH_PREFILL_FRAMES: usize = 26_400; // 550 ms @ 48 kHz
+/// 40 ms jitter prefill for `AltPrompt (101)` spoken nav/alerts (half of negotiated `80 ms`
+/// `latency_ms`, absorbing 2 delayed 20 ms Opus packets with zero audible lag).
+pub const ALT_PREFILL_FRAMES: usize = 1_920; // 40 ms @ 48 kHz
+/// Flush timeout for short `< 40 ms` `AltPrompt` alert chimes if no follow-up packet arrives
+/// while the stream remains open.
+pub const ALT_SHORT_CHIME_FLUSH_MS: u64 = 40;
+/// Steady-state target `Media` ring depth for `MainAudio (100)` PCM streams (`100 ms @ 48 kHz`).
+pub const MEDIA_TARGET_FRAMES: usize = 4_800;
+/// Steady-state target `Media` ring depth for `MainHighAudio (102)` AAC-LC streams (`600 ms @ 48 kHz`).
+pub const MAIN_HIGH_TARGET_FRAMES: usize = 28_800;
+/// Half-width of the zero-resampling deadband (`±40 ms` -> `60..140 ms`) for `MainAudio (100)`.
+pub const MEDIA_DRIFT_DEADBAND_FRAMES: f64 = 1_920.0;
+/// Half-width of the zero-resampling deadband (`±250 ms` -> `350..850 ms`) for `MainHighAudio (102)`
+/// so `420 ms` sawtooth bursts stay bit-exact `1.0000x` (`drift_ppm = 0`).
+pub const MAIN_HIGH_DRIFT_DEADBAND_FRAMES: f64 = 12_000.0;
+/// Maximum inaudible micro-resampling rate nudge (`±1,000 ppm` = `±0.10%` ≈ `±1.7 cents`).
+pub const MEDIA_DRIFT_MAX_PPM: f64 = 1_000.0;
+/// Depth deviation beyond deadband (`100 ms`) that reaches full-scale `±1,000 ppm` (`10 ppm/ms`,
+/// critically overdamped with `tau ≈ 5 s` EMA).
 pub const MEDIA_DRIFT_FULL_SCALE_FRAMES: f64 = 4_800.0;
-/// EMA smoothing factor (`tau ≈ 500 ms` at 10 ms period cadence) filtering Wi-Fi/packet arrival jitter.
-pub const MEDIA_DEPTH_EMA_ALPHA: f64 = 0.02;
+/// Slow EMA smoothing factor (`tau ≈ 5 s` at 10 ms period cadence) filtering 420 ms burst sawtooths
+/// while tracking genuine multi-minute crystal drift smoothly.
+pub const MEDIA_DEPTH_EMA_ALPHA: f64 = 0.002;
+/// Linear gain threshold (`<= -40 dB`) below which `duckAudio` is treated as a deep/full mute
+/// that must still be applied in software even when external hardware L/R split handles Ch 1 ducking.
+pub const HARDWARE_SPLIT_MUTE_DUCK_THRESHOLD: f32 = 0.01;
 /// Periodic `AUDIO_RING_STATS` telemetry cadence while a `Media` stream is open.
 pub const RING_STATS_LOG_INTERVAL: Duration = Duration::from_secs(30);
 /// Minimum interval between immediate `AUDIO_RING_STATS` alerts when underruns or trims increment.
@@ -269,10 +285,12 @@ impl MediaDriftResampler {
     }
 }
 
-/// Snapshot of `Media` lane ring depth, proportional clock-drift tracking, underruns, and trims.
+/// Snapshot of `Media` ring depth, proportional clock-drift tracking, underruns, trims, and
+/// `AltPrompt` mid-stream underrun telemetry.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct AudioRingStats {
     pub media_open: bool,
+    pub alt_open: bool,
     pub media_ring_ms: u32,
     pub media_min_ms: u32,
     pub media_max_ms: u32,
@@ -280,6 +298,7 @@ pub struct AudioRingStats {
     pub media_drift_ppm: i32,
     pub media_underruns: u32,
     pub media_trims: u32,
+    pub alt_underruns: u32,
 }
 
 #[inline]
@@ -296,6 +315,7 @@ pub struct MixerCore {
     // Adaptive Media clock-drift control & underrun telemetry (never touches AltPrompt/Voice!)
     open_media_streams: u32,
     media_target_frames: usize,
+    media_deadband_frames: f64,
     media_resampler: MediaDriftResampler,
     media_depth_ema: f64,
     media_ema_init: bool,
@@ -304,12 +324,19 @@ pub struct MixerCore {
     media_win_min_frames: Option<usize>,
     media_win_max_frames: usize,
 
+    // AltPrompt jitter-buffer underrun & short-chime flush state
+    alt_underruns: u32,
+    alt_forced_flush: bool,
+
     bose_nav_split: bool,
     nav_gain_linear: f32,
 
-    // Smooth media ducking ramp
+    // Smooth media ducking ramp (`duck_target` tracks wire AirPlay target; `applied_duck_target`
+    // reflects hardware-split polite-duck bypass when `bose_nav_split` handles Ch 1 ducking).
     duck_gain: f32,
     duck_target: f32,
+    applied_duck_target: f32,
+    duck_ramp_frames: f32,
     duck_step_per_frame: f32,
 
     // AltAudioState tracking (§11.2)
@@ -342,10 +369,11 @@ impl MixerCore {
     pub fn new(bose_nav_split: bool) -> Self {
         Self {
             media: LaneRing::new(MEDIA_MAX_RING_FRAMES, PREFILL_FRAMES),
-            alt: LaneRing::new(MAX_RING_FRAMES, 0),
+            alt: LaneRing::new(MAX_RING_FRAMES, ALT_PREFILL_FRAMES),
             voice: LaneRing::new(MAX_RING_FRAMES, 0),
             open_media_streams: 0,
             media_target_frames: MEDIA_TARGET_FRAMES,
+            media_deadband_frames: MEDIA_DRIFT_DEADBAND_FRAMES,
             media_resampler: MediaDriftResampler::default(),
             media_depth_ema: 0.0,
             media_ema_init: false,
@@ -353,10 +381,14 @@ impl MixerCore {
             media_underruns: 0,
             media_win_min_frames: None,
             media_win_max_frames: 0,
+            alt_underruns: 0,
+            alt_forced_flush: false,
             bose_nav_split,
             nav_gain_linear: 1.0,
             duck_gain: 1.0,
             duck_target: 1.0,
+            applied_duck_target: 1.0,
+            duck_ramp_frames: NAV_SPLIT_RAMP_FRAMES,
             duck_step_per_frame: 0.0,
             open_alt_streams: 0,
             open_voice_streams: 0,
@@ -411,7 +443,8 @@ impl MixerCore {
 
     /// Registers an opened audio stream on `lane`, optionally overriding the `Media` lane prefill
     /// threshold (e.g. `MAIN_HIGH_PREFILL_FRAMES` for `stream_type = 102`, `PREFILL_FRAMES` for
-    /// `stream_type = 100`; `AltPrompt` and `Voice` always remain at 0 ms instant attack).
+    /// `stream_type = 100`; `AltPrompt` uses `ALT_PREFILL_FRAMES` = 40 ms jitter buffer, and
+    /// `Voice` remains at 0 ms instant attack).
     pub fn on_stream_opened_with_prefill(
         &mut self,
         lane: MixerLane,
@@ -422,6 +455,7 @@ impl MixerCore {
             MixerLane::AltPrompt => {
                 self.open_alt_streams += 1;
                 self.alt_closed_at_ms = None;
+                self.alt_forced_flush = false;
             }
             MixerLane::Voice => self.open_voice_streams += 1,
             MixerLane::Media => {
@@ -434,11 +468,13 @@ impl MixerCore {
                 }
                 if let Some(pf) = media_prefill_frames {
                     self.media.set_prefill_frames(pf);
-                    self.media_target_frames = if pf >= MAIN_HIGH_PREFILL_FRAMES {
-                        MAIN_HIGH_TARGET_FRAMES
+                    if pf >= MAIN_HIGH_PREFILL_FRAMES {
+                        self.media_target_frames = MAIN_HIGH_TARGET_FRAMES;
+                        self.media_deadband_frames = MAIN_HIGH_DRIFT_DEADBAND_FRAMES;
                     } else {
-                        MEDIA_TARGET_FRAMES
-                    };
+                        self.media_target_frames = MEDIA_TARGET_FRAMES;
+                        self.media_deadband_frames = MEDIA_DRIFT_DEADBAND_FRAMES;
+                    }
                 }
             }
         }
@@ -449,9 +485,14 @@ impl MixerCore {
         match lane {
             MixerLane::AltPrompt => {
                 self.open_alt_streams = self.open_alt_streams.saturating_sub(1);
-                if self.open_alt_streams == 0 && self.alt.is_empty() {
-                    self.last_alt_pkt_ms = None;
-                    self.alt_closed_at_ms = Some(now_ms);
+                if self.open_alt_streams == 0 {
+                    // Force-prime any short (< 40 ms) chime or final prompt syllable on close so
+                    // it always plays out completely.
+                    self.alt.force_prime_if_nonempty();
+                    if self.alt.is_empty() {
+                        self.last_alt_pkt_ms = None;
+                        self.alt_closed_at_ms = Some(now_ms);
+                    }
                 }
             }
             MixerLane::Voice => {
@@ -527,6 +568,10 @@ impl MixerCore {
         let dur_ms = safe_dur.clamp(10.0, 2_000.0) as f32;
         let frames = ((MIXER_RATE_HZ as f32) * dur_ms / 1000.0).max(1.0);
         self.duck_target = target;
+        self.duck_ramp_frames = frames;
+        // Force `mix_period()` to recompute `duck_step_per_frame` against the updated duration
+        // and active hardware-split polite-duck bypass state.
+        self.applied_duck_target = f32::NAN;
         self.duck_step_per_frame = (target - self.duck_gain) / frames;
     }
 
@@ -537,6 +582,7 @@ impl MixerCore {
         self.media_ema_init = false;
         self.media_drift_ppm = 0;
         self.alt.clear();
+        self.alt_forced_flush = false;
         self.voice.clear();
     }
 
@@ -552,6 +598,7 @@ impl MixerCore {
             self.media_drift_ppm = 0;
         } else {
             self.alt.clear();
+            self.alt_forced_flush = false;
         }
         self.alt.is_empty() && self.voice.is_empty()
     }
@@ -560,6 +607,7 @@ impl MixerCore {
         self.flush();
         self.media.set_prefill_frames(PREFILL_FRAMES);
         self.media_target_frames = MEDIA_TARGET_FRAMES;
+        self.media_deadband_frames = MEDIA_DRIFT_DEADBAND_FRAMES;
         self.open_media_streams = 0;
         self.media_win_min_frames = None;
         self.media_win_max_frames = 0;
@@ -571,6 +619,8 @@ impl MixerCore {
         self.duck_active = false;
         self.duck_gain = 1.0;
         self.duck_target = 1.0;
+        self.applied_duck_target = 1.0;
+        self.duck_ramp_frames = NAV_SPLIT_RAMP_FRAMES;
         self.duck_step_per_frame = 0.0;
         self.split_hold = false;
         self.pre_split_started_ms = None;
@@ -592,8 +642,11 @@ impl MixerCore {
         match lane {
             MixerLane::Media => self.media.push_stereo(stereo_48k),
             MixerLane::AltPrompt => {
+                // Accumulate `ALT_PREFILL_FRAMES` (40 ms) before draining so single 20–40 ms
+                // wireless gaps mid-sentence never hitch spoken navigation; short < 40 ms chimes
+                // flush via `on_stream_closed` or the 40 ms `ALT_SHORT_CHIME_FLUSH_MS` deadline.
                 self.alt.push_stereo(stereo_48k);
-                self.alt.force_prime_if_nonempty();
+                self.alt_forced_flush = false;
                 self.last_alt_pkt_ms = Some(now_ms);
                 self.alt_closed_at_ms = None;
             }
@@ -621,6 +674,10 @@ impl MixerCore {
         self.media_underruns
     }
 
+    pub fn alt_underrun_count(&self) -> u32 {
+        self.alt_underruns
+    }
+
     pub fn media_drift_ppm(&self) -> i32 {
         self.media_drift_ppm
     }
@@ -629,13 +686,15 @@ impl MixerCore {
         self.media.len_frames() + usize::from(self.media_resampler.has_next())
     }
 
-    /// Non-destructive snapshot of current `Media` ring depth, drift ppm, underruns, and trims.
+    /// Non-destructive snapshot of current `Media` ring depth, drift ppm, underruns, trims, and
+    /// `AltPrompt` mid-stream underruns.
     pub fn ring_stats_snapshot(&self) -> AudioRingStats {
         let cur = self.media_ring_frames();
         let min_f = self.media_win_min_frames.unwrap_or(cur);
         let max_f = self.media_win_max_frames.max(cur);
         AudioRingStats {
             media_open: self.open_media_streams > 0,
+            alt_open: self.open_alt_streams > 0,
             media_ring_ms: frames_to_ms(cur),
             media_min_ms: frames_to_ms(min_f),
             media_max_ms: frames_to_ms(max_f),
@@ -643,6 +702,7 @@ impl MixerCore {
             media_drift_ppm: self.media_drift_ppm,
             media_underruns: self.media_underruns,
             media_trims: u32::try_from(self.media.trim_count).unwrap_or(u32::MAX),
+            alt_underruns: self.alt_underruns,
         }
     }
 
@@ -668,9 +728,10 @@ impl MixerCore {
             || self.voice.is_drainable()
     }
 
-    /// Computes proportional micro-resampling ratio (`1.0 ± 0.0025`) for the active `Media` stream
-    /// from its EMA-smoothed ring depth so crystal clock mismatch never triggers underruns or trims.
-    /// Returns exact `1.0` when no `Media` stream is open or ring depth sits inside `±20 ms` deadband.
+    /// Computes proportional micro-resampling ratio (`1.0 ± 0.001`) for the active `Media` stream
+    /// from its slow EMA-smoothed ring depth (`tau ≈ 5 s`) so crystal clock mismatch corrects
+    /// smoothly while `MainHighAudio (102)` `420 ms` burst sawtooths stay bit-exact `1.0000x`
+    /// inside the wide `±250 ms` deadband (`±40 ms` for `MainAudio (100)`).
     fn compute_media_drift_ratio(&mut self) -> f64 {
         if self.open_media_streams == 0
             || (!self.media.is_drainable() && !self.media_resampler.has_next())
@@ -693,20 +754,34 @@ impl MixerCore {
             self.media_depth_ema += MEDIA_DEPTH_EMA_ALPHA * (depth_f - self.media_depth_ema);
         }
 
+        let deadband = self.media_deadband_frames;
         let err = self.media_depth_ema - (self.media_target_frames as f64);
-        let ppm_f = if err > MEDIA_DRIFT_DEADBAND_FRAMES {
-            ((err - MEDIA_DRIFT_DEADBAND_FRAMES) / MEDIA_DRIFT_FULL_SCALE_FRAMES
-                * MEDIA_DRIFT_MAX_PPM)
+        let ppm_f = if err > deadband {
+            ((err - deadband) / MEDIA_DRIFT_FULL_SCALE_FRAMES * MEDIA_DRIFT_MAX_PPM)
                 .min(MEDIA_DRIFT_MAX_PPM)
-        } else if err < -MEDIA_DRIFT_DEADBAND_FRAMES {
-            ((err + MEDIA_DRIFT_DEADBAND_FRAMES) / MEDIA_DRIFT_FULL_SCALE_FRAMES
-                * MEDIA_DRIFT_MAX_PPM)
+        } else if err < -deadband {
+            ((err + deadband) / MEDIA_DRIFT_FULL_SCALE_FRAMES * MEDIA_DRIFT_MAX_PPM)
                 .max(-MEDIA_DRIFT_MAX_PPM)
         } else {
             0.0
         };
         self.media_drift_ppm = ppm_f.round() as i32;
         1.0 + (ppm_f * 1e-6)
+    }
+
+    /// Force-primes a short `< 40 ms` `AltPrompt` alert chime if no follow-up packet has arrived
+    /// within `ALT_SHORT_CHIME_FLUSH_MS` so short chimes play out completely even when the stream
+    /// stays open.
+    fn maybe_flush_short_alt_chime(&mut self, now_ms: u64) {
+        if !self.alt.primed
+            && !self.alt.is_empty()
+            && self
+                .last_alt_pkt_ms
+                .is_some_and(|t| now_ms.saturating_sub(t) >= ALT_SHORT_CHIME_FLUSH_MS)
+        {
+            self.alt.force_prime_if_nonempty();
+            self.alt_forced_flush = true;
+        }
     }
 
     pub fn should_close_idle(&self, now_ms: u64) -> bool {
@@ -736,6 +811,12 @@ impl MixerCore {
             && let Some(t) = self.alt_closed_at_ms
         {
             consider(t.saturating_add(ALT_AUTO_UNDUCK_GRACE_MS));
+        }
+        if !self.alt.primed
+            && !self.alt.is_empty()
+            && let Some(t) = self.last_alt_pkt_ms
+        {
+            consider(t.saturating_add(ALT_SHORT_CHIME_FLUSH_MS));
         }
         if (self.open_alt_streams > 0 || !self.alt.is_empty())
             && let Some(t) = self.last_alt_pkt_ms
@@ -771,6 +852,7 @@ impl MixerCore {
 
     pub fn recompute_edges(&mut self, now_ms: u64) -> MixerEdgeEvents {
         let mut events = MixerEdgeEvents::default();
+        self.maybe_flush_short_alt_chime(now_ms);
 
         // Auto-unduck safety net: if an AltPrompt closed and drained cleanly but the nav app
         // (e.g. Waze / Google Maps) omitted `unduckAudio`, smoothly restore media after 500 ms.
@@ -850,19 +932,46 @@ impl MixerCore {
         let frames = out_lr.len() / 2;
         let mut had_audio = false;
 
+        self.maybe_flush_short_alt_chime(now_ms);
         let (siri_or_call, _effective_alt_raw, want_split) = self.compute_split_state(now_ms);
         let split_step = 1.0 / NAV_SPLIT_RAMP_FRAMES;
         let media_was_primed = self.media.primed || self.media_resampler.has_next();
+        let alt_was_primed = self.alt.primed;
         let media_ratio = self.compute_media_drift_ratio();
 
+        // When external hardware L/R channel split handles Ch 1 Media ducking, bypass polite
+        // software ducks (`duck_target > 0.01`, i.e. > -40 dB such as -14 dB) so Music plays at
+        // unity 1.0 on Ch 1 Right without double-ducking, while still honoring deep/full-mute
+        // ducks (`<= -40 dB`, e.g. -144 dB) and leaving non-split vehicles 100% unchanged.
+        let hw_split_bypass_duck = self.bose_nav_split
+            && !siri_or_call
+            && (want_split || self.split_alpha > 0.0)
+            && self.duck_target > HARDWARE_SPLIT_MUTE_DUCK_THRESHOLD;
+        let effective_duck_target = if hw_split_bypass_duck {
+            1.0
+        } else {
+            self.duck_target
+        };
+        if !self.applied_duck_target.is_finite()
+            || (effective_duck_target - self.applied_duck_target).abs() > 1e-6
+        {
+            let ramp_frames = if (effective_duck_target - self.duck_target).abs() <= 1e-6 {
+                self.duck_ramp_frames.max(1.0)
+            } else {
+                NAV_SPLIT_RAMP_FRAMES
+            };
+            self.applied_duck_target = effective_duck_target;
+            self.duck_step_per_frame = (effective_duck_target - self.duck_gain) / ramp_frames;
+        }
+
         for i in 0..frames {
-            // Advance smooth media duck ramp
+            // Advance smooth media duck ramp toward `applied_duck_target`
             if self.duck_step_per_frame != 0.0 {
                 let next = self.duck_gain + self.duck_step_per_frame;
-                if (self.duck_step_per_frame > 0.0 && next >= self.duck_target)
-                    || (self.duck_step_per_frame < 0.0 && next <= self.duck_target)
+                if (self.duck_step_per_frame > 0.0 && next >= self.applied_duck_target)
+                    || (self.duck_step_per_frame < 0.0 && next <= self.applied_duck_target)
                 {
-                    self.duck_gain = self.duck_target;
+                    self.duck_gain = self.applied_duck_target;
                     self.duck_step_per_frame = 0.0;
                 } else {
                     self.duck_gain = next;
@@ -923,6 +1032,15 @@ impl MixerCore {
             self.media_ema_init = false;
             self.media_drift_ppm = 0;
             self.media_win_min_frames = Some(0);
+        }
+
+        // Count one AltPrompt underrun episode whenever an open, primed AltPrompt stream starves
+        // mid-prompt (ignoring intentional short-chime 40 ms flushes and clean close drains).
+        if alt_was_primed && !self.alt.primed {
+            if self.open_alt_streams > 0 && !self.alt_forced_flush {
+                self.alt_underruns = self.alt_underruns.saturating_add(1);
+            }
+            self.alt_forced_flush = false;
         }
 
         // Once a closed AltPrompt finishes draining its final buffered syllable, mark close time
@@ -1018,6 +1136,7 @@ impl AudioMixerHandle {
                 let mut last_ring_alert: Option<Instant> = None;
                 let mut last_logged_underruns = 0u32;
                 let mut last_logged_trims = 0u32;
+                let mut last_logged_alt_underruns = 0u32;
 
                 let mut drain_xruns = |sink_ref: &mut S| {
                     let delta = sink_ref.take_xrun_count();
@@ -1056,34 +1175,38 @@ impl AudioMixerHandle {
                         let idle = c.should_close_idle(now);
                         let snap = c.ring_stats_snapshot();
                         let now_i = Instant::now();
-                        let emit = if snap.media_open {
+                        let media_alert = snap.media_underruns > last_logged_underruns
+                            || snap.media_trims > last_logged_trims;
+                        let alt_alert = snap.alt_underruns > last_logged_alt_underruns;
+                        let alert_due = (media_alert || alt_alert)
+                            && last_ring_alert.is_none_or(|t| {
+                                now_i.saturating_duration_since(t) >= RING_STATS_ALERT_INTERVAL
+                            });
+                        let periodic_due = if snap.media_open {
                             if !was_media_open {
                                 was_media_open = true;
                                 last_ring_periodic = Some(now_i);
                             }
-                            let alert = snap.media_underruns > last_logged_underruns
-                                || snap.media_trims > last_logged_trims;
-                            let alert_due = alert
-                                && last_ring_alert.is_none_or(|t| {
-                                    now_i.saturating_duration_since(t) >= RING_STATS_ALERT_INTERVAL
-                                });
-                            let periodic_due = last_ring_periodic.is_some_and(|t| {
+                            last_ring_periodic.is_some_and(|t| {
                                 now_i.saturating_duration_since(t) >= RING_STATS_LOG_INTERVAL
-                            });
-                            if alert_due || periodic_due {
-                                let win = c.take_ring_stats_window();
-                                last_ring_periodic = Some(now_i);
-                                if alert_due {
-                                    last_ring_alert = Some(now_i);
-                                }
-                                last_logged_underruns = win.media_underruns;
-                                last_logged_trims = win.media_trims;
-                                Some(win)
-                            } else {
-                                None
-                            }
+                            })
                         } else {
                             was_media_open = false;
+                            false
+                        };
+                        let emit = if alert_due || periodic_due {
+                            let win = c.take_ring_stats_window();
+                            if snap.media_open {
+                                last_ring_periodic = Some(now_i);
+                            }
+                            if alert_due {
+                                last_ring_alert = Some(now_i);
+                            }
+                            last_logged_underruns = win.media_underruns;
+                            last_logged_trims = win.media_trims;
+                            last_logged_alt_underruns = win.alt_underruns;
+                            Some(win)
+                        } else {
                             None
                         };
                         (had, idle, ed, emit)
@@ -1185,12 +1308,21 @@ impl AudioMixerHandle {
         }
     }
 
-    /// Returns a live snapshot of `Media` ring depth, drift ppm, underruns, and trims.
+    /// Returns a live snapshot of `Media` ring depth, drift ppm, underruns, trims, and
+    /// `AltPrompt` mid-stream underruns.
     pub fn ring_stats(&self) -> AudioRingStats {
         self.core
             .lock()
             .map(|c| c.ring_stats_snapshot())
             .unwrap_or_default()
+    }
+
+    /// Monotonic count of `AltPrompt` mid-stream underrun episodes across daemon uptime.
+    pub fn alt_underrun_count(&self) -> u32 {
+        self.core
+            .lock()
+            .map(|c| c.alt_underrun_count())
+            .unwrap_or(0)
     }
 
     /// Wakes the idle mixer thread immediately (used during daemon shutdown).
@@ -1447,13 +1579,18 @@ mod tests {
             "Ch 0 Left must have exact 0.000 Media signal before AltAudioState(true) fires"
         );
         let r_mono = out[(PERIOD_FRAMES - 1) * 2 + 1];
-        // Ducked 0.5: L=5000, R=1000 -> mono_sum = 3000 on Ch 1 Right
-        assert!((r_mono - 3000).abs() <= 10, "expected R=3000, got {r_mono}");
+        // Hardware split active (`bose_nav_split = true`, polite -6 dB duck > -40 dB):
+        // external amp applies hardware duck on Ch 1, so Ch 1 Right carries unity mono Media
+        // (`(10_000 + 2_000) / 2 = 6_000`, zero double-ducking!).
+        assert!(
+            (r_mono - 6000).abs() <= 10,
+            "expected unity mono R=6000 under hardware split, got {r_mono}"
+        );
 
-        // 3) Spoken AltPrompt arrives while pre-split is already at 1.0 -> pure Nav on Ch 0 Left,
-        //    pure ducked mono Media on Ch 1 Right (zero bleed in either direction!).
+        // 3) Spoken AltPrompt arrives while pre-split is already at 1.0 -> once 40 ms jitter
+        //    prefill accumulates, pure Nav on Ch 0 Left and unity mono Media on Ch 1 Right!
         m.on_stream_opened(MixerLane::AltPrompt, 125);
-        let alt_pcm = vec![8_000i16; PERIOD_FRAMES * 2];
+        let alt_pcm = vec![8_000i16; ALT_PREFILL_FRAMES * 2];
         m.push_pcm(MixerLane::AltPrompt, &alt_pcm, 125);
         let _ = m.mix_period(&mut out, 130);
         assert!(
@@ -1462,24 +1599,38 @@ mod tests {
             out[0]
         );
         assert!(
-            (out[1] - 3_000).abs() <= 10,
-            "Ch 1 Right = pure Media mono (3000), got {}",
+            (out[1] - 6_000).abs() <= 10,
+            "Ch 1 Right = unity Media mono (6000), got {}",
             out[1]
         );
 
         // 4) Host sets `hold=true` for post-prompt Volume HUD hold before prompt/duck ends:
-        //    AltAudioState drops to false, YET split_alpha stays 1.0 so Ch 0 Left stays 0!
+        //    drain remaining buffered AltPrompt tail cleanly, then AltAudioState drops to false,
+        //    YET split_alpha stays 1.0 so Ch 0 Left stays 0!
         let _ = m.set_nav_split(true, true, 135);
         let _ = m.on_stream_closed(MixerLane::AltPrompt, 135);
-        let e_unduck = m.on_unduck_audio(0.0, 10.0, 135);
-        assert_eq!(e_unduck.alt_audio_state, Some(false));
+        let _ = m.on_unduck_audio(0.0, 10.0, 135);
+        let mut saw_alt_false = false;
+        for step in 0..5u64 {
+            let (_, ed) = m.mix_period(&mut out, 140 + step * 10);
+            if ed.alt_audio_state == Some(false) {
+                saw_alt_false = true;
+            }
+        }
+        assert!(
+            saw_alt_false,
+            "AltAudioState must drop to false once AltPrompt tail drains"
+        );
         assert!(!m.effective_alt());
+        assert_eq!(
+            m.alt_underrun_count(),
+            0,
+            "clean AltPrompt close must record 0 alt_underruns"
+        );
         assert!(
             m.nav_split_active(),
             "hold=true must keep nav_split_active=true post-prompt"
         );
-        let _ = m.mix_period(&mut out, 140);
-        let _ = m.mix_period(&mut out, 150);
         assert_eq!(
             out[(PERIOD_FRAMES - 1) * 2],
             0,
@@ -1494,11 +1645,11 @@ mod tests {
 
         // 5) Host releases `hold=false` -> split_alpha smoothly ramps 1.0 -> 0.0 over 20 ms,
         //    restoring pure stereo (L=10000, R=2000)!
-        let e_rel = m.set_nav_split(true, false, 160);
+        let e_rel = m.set_nav_split(true, false, 190);
         assert_eq!(e_rel.nav_split_state, Some(false));
-        let _ = m.mix_period(&mut out, 170);
+        let _ = m.mix_period(&mut out, 200);
         assert!((m.split_alpha() - 0.5).abs() < 0.02);
-        let _ = m.mix_period(&mut out, 180);
+        let _ = m.mix_period(&mut out, 210);
         assert!(m.split_alpha() <= 0.001);
         assert!((out[(PERIOD_FRAMES - 1) * 2] - 10_000).abs() <= 10);
         assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 2_000).abs() <= 10);
@@ -1525,26 +1676,36 @@ mod tests {
 
         let mut m = MixerCore::new(true);
         let mut out = [0i16; PERIOD_FRAMES * 2];
-        // Prime media (10000 stereo) and duck with real iOS -14.0 dB (must NOT mute to 0!)
-        // Under bose_nav_split=true, Ch 1 Right holds the ducked mono media (~1995) while Ch 0 Left
-        // pre-splits cleanly to 0 over 20 ms before emitting AltAudioState(true).
-        let media = vec![10_000i16; PERIOD_FRAMES * 20];
+        // Prime media (10000 stereo) and duck with real iOS -14.0 dB: under bose_nav_split=true,
+        // hardware split keeps Ch 1 Right at unity (10000, single external-amp duck!) while Ch 0
+        // Left pre-splits cleanly to 0 over 20 ms before emitting AltAudioState(true).
+        let media = vec![10_000i16; (PREFILL_FRAMES + PERIOD_FRAMES * 20) * 2];
         m.push_pcm(MixerLane::Media, &media, 100);
         m.on_duck_audio(-14.0, 10.0, 100);
         let _ = m.mix_period(&mut out, 110);
         let _ = m.mix_period(&mut out, 120);
-        let ducked = out[(PERIOD_FRAMES - 1) * 2 + 1];
+        let split_r = out[(PERIOD_FRAMES - 1) * 2 + 1];
         assert!(
-            (ducked - 1995).abs() <= 30,
-            "-14 dB duck must yield ~1995 on Ch 1 Right (not muted 0!), got {ducked}"
+            (split_r - 10_000).abs() <= 30,
+            "hardware-split polite -14 dB duck must hold unity ~10000 on Ch 1 Right, got {split_r}"
         );
+        assert_eq!(out[(PERIOD_FRAMES - 1) * 2], 0);
         assert!(m.effective_alt());
 
-        // Open AltPrompt, buffer 2 periods (20 ms), then immediately close stream (TEARDOWN!)
+        // Open AltPrompt, buffer 2 periods (20 ms < 40 ms prefill), then immediately close stream:
+        // on_stream_closed force-primes the short 20 ms tail so it plays out completely with 0 underruns!
         m.on_stream_opened(MixerLane::AltPrompt, 200);
         let alt_tail = vec![6_000i16; PERIOD_FRAMES * 4]; // 2 periods
         m.push_pcm(MixerLane::AltPrompt, &alt_tail, 200);
+        assert!(
+            !m.alt.primed,
+            "20 ms AltPrompt must remain unprimed before close"
+        );
         let e_close = m.on_stream_closed(MixerLane::AltPrompt, 205);
+        assert!(
+            m.alt.primed,
+            "on_stream_closed must force-prime short AltPrompt tail"
+        );
         // Tail still buffered -> AltAudioState MUST remain active!
         assert_eq!(e_close.alt_audio_state, None);
         assert!(m.effective_alt());
@@ -1552,8 +1713,10 @@ mod tests {
         // Period 1 of tail drains -> still has buffered tail, still split
         let _ = m.mix_period(&mut out, 210);
         assert!(m.nav_split_active());
+        assert_eq!(out[0], 6_000);
         // Period 2 drains final syllable -> marks alt_closed_at_ms = 220
         let _ = m.mix_period(&mut out, 220);
+        assert_eq!(m.alt_underrun_count(), 0);
 
         // Simulate missing `unduckAudio`: 400 ms later still ducked; at +500 ms (720 ms) auto-unducks!
         assert!(m.effective_alt());
@@ -1682,9 +1845,9 @@ mod tests {
         thread::sleep(Duration::from_millis(30));
         assert_eq!(writes.load(Ordering::Acquire), 0);
 
-        // Push audio -> Condvar must wake well under 50 ms (vs 500 ms idle timeout)!
+        // Push 40 ms prefill audio -> Condvar must wake well under 50 ms (vs 500 ms idle timeout)!
         let t0 = Instant::now();
-        let pcm = vec![2000i16; PERIOD_FRAMES * 4];
+        let pcm = vec![2000i16; ALT_PREFILL_FRAMES * 2];
         mixer.push_pcm(MixerLane::AltPrompt, &pcm);
         while writes.load(Ordering::Acquire) == 0 && t0.elapsed() < Duration::from_millis(250) {
             thread::sleep(Duration::from_millis(2));
@@ -1704,11 +1867,12 @@ mod tests {
     }
 
     #[test]
-    fn media_prefill_requires_50ms_while_alt_and_voice_attack_immediately() {
-        assert_eq!(PREFILL_FRAMES, 2_400);
+    fn lane_prefill_thresholds_media_70ms_alt_40ms_and_voice_immediate() {
+        assert_eq!(PREFILL_FRAMES, 3_360);
+        assert_eq!(ALT_PREFILL_FRAMES, 1_920);
         let mut out = [0i16; PERIOD_FRAMES * 2];
 
-        // Media stays unprimed below 2,400 frames (50 ms @ 48 kHz) and does not spin as drainable.
+        // MainAudio (100) Media stays unprimed below 3,360 frames (70 ms @ 48 kHz).
         let mut m = MixerCore::new(false);
         let below = vec![3_000i16; (PREFILL_FRAMES - 1) * 2];
         m.push_pcm(MixerLane::Media, &below, 100);
@@ -1718,23 +1882,29 @@ mod tests {
         assert!(!had_before);
         assert_eq!(out[0], 0);
 
-        // 1 additional stereo frame reaches 2,400 frames -> primes and drains cleanly (FIFO).
+        // 1 additional stereo frame reaches 3,360 frames -> primes and drains cleanly (FIFO).
         m.push_pcm(MixerLane::Media, &[3_000, -3_000], 120);
         assert!(m.has_drainable_audio());
         let (had_after, _) = m.mix_period(&mut out, 130);
         assert!(had_after);
         assert_eq!((out[0], out[1]), (3_000, 3_000));
 
-        // AltPrompt bypasses Media prefill -> 0 ms instant attack on even 1 stereo frame!
+        // AltPrompt accumulates 40 ms (1,920 frames) jitter prefill before priming!
         let mut m_alt = MixerCore::new(false);
         m_alt.on_stream_opened(MixerLane::AltPrompt, 100);
-        m_alt.push_pcm(MixerLane::AltPrompt, &[4_200, 4_200], 100);
+        let alt_below = vec![4_200i16; (ALT_PREFILL_FRAMES - 1) * 2];
+        m_alt.push_pcm(MixerLane::AltPrompt, &alt_below, 100);
+        assert!(m_alt.has_pending_audio());
+        assert!(!m_alt.has_drainable_audio());
+        let (had_alt_before, _) = m_alt.mix_period(&mut out, 110);
+        assert!(!had_alt_before);
+        m_alt.push_pcm(MixerLane::AltPrompt, &[4_200, 4_200], 120);
         assert!(m_alt.has_drainable_audio());
-        let (had_alt, _) = m_alt.mix_period(&mut out, 110);
+        let (had_alt, _) = m_alt.mix_period(&mut out, 130);
         assert!(had_alt);
         assert_eq!((out[0], out[1]), (4_200, 4_200));
 
-        // Voice (Siri / phone call) also bypasses Media prefill -> 0 ms instant attack!
+        // Voice (Siri / phone call) stays 0 ms instant attack on even 1 stereo frame!
         let mut m_voice = MixerCore::new(false);
         m_voice.on_stream_opened(MixerLane::Voice, 100);
         m_voice.push_pcm(MixerLane::Voice, &[-2_500, -2_500], 100);
@@ -1826,7 +1996,7 @@ mod tests {
             Arc::clone(&stop),
         );
 
-        let pcm = vec![1_500i16; PERIOD_FRAMES * 6];
+        let pcm = vec![1_500i16; ALT_PREFILL_FRAMES * 2];
         mixer.push_pcm(MixerLane::AltPrompt, &pcm);
 
         let deadline = Instant::now() + Duration::from_millis(500);
@@ -1864,47 +2034,49 @@ mod tests {
     }
 
     #[test]
-    fn media_ring_absorbs_1000ms_main_high_burst_without_trims_and_prefills_100ms() {
-        assert_eq!(MEDIA_MAX_RING_FRAMES, 72_000);
-        assert_eq!(MAIN_HIGH_PREFILL_FRAMES, 4_800);
+    fn media_ring_absorbs_2000ms_main_high_burst_without_trims_and_prefills_550ms() {
+        assert_eq!(MEDIA_MAX_RING_FRAMES, 96_000);
+        assert_eq!(MAIN_HIGH_PREFILL_FRAMES, 26_400);
+        assert_eq!(MAIN_HIGH_TARGET_FRAMES, 28_800);
+        assert_eq!(MAIN_HIGH_DRIFT_DEADBAND_FRAMES, 12_000.0);
         assert_eq!(MAX_RING_FRAMES, 19_200);
 
         let mut m = MixerCore::new(false);
         let mut out = [0i16; PERIOD_FRAMES * 2];
         m.on_stream_opened_with_prefill(MixerLane::Media, Some(MAIN_HIGH_PREFILL_FRAMES), 100);
 
-        // At 4,799 frames (< 100 ms), MainHighAudio stays unprimed.
+        // At 26,399 frames (< 550 ms), MainHighAudio stays unprimed.
         let below = vec![2_000i16; (MAIN_HIGH_PREFILL_FRAMES - 1) * 2];
         m.push_pcm(MixerLane::Media, &below, 100);
         assert!(!m.has_drainable_audio());
         let (had_before, _) = m.mix_period(&mut out, 110);
         assert!(!had_before);
 
-        // Crossing 4,800 frames primes and drains cleanly.
+        // Crossing 26,400 frames (550 ms) primes and drains cleanly.
         m.push_pcm(MixerLane::Media, &[2_000, -2_000], 120);
         assert!(m.has_drainable_audio());
         let (had_after, _) = m.mix_period(&mut out, 130);
         assert!(had_after);
 
-        // Full 1,000 ms (48,000 frames) + 400 ms headroom burst (total <= 72,000) -> ZERO trims!
+        // Full 1,000 ms (48,000 frames) + 900 ms headroom burst (total 1,900 ms <= 2,000 ms) -> ZERO trims!
         m.flush();
         let burst_1000ms = vec![1_234i16; 48_000 * 2];
         m.push_pcm(MixerLane::Media, &burst_1000ms, 200);
-        let burst_400ms = vec![5_678i16; 19_200 * 2];
-        m.push_pcm(MixerLane::Media, &burst_400ms, 210);
+        let burst_900ms = vec![5_678i16; 43_200 * 2];
+        m.push_pcm(MixerLane::Media, &burst_900ms, 210);
         assert_eq!(
             m.total_trim_count(),
             0,
-            "1,400 ms MainHighAudio burst must fit within 72,000-frame Media ring with 0 trims"
+            "1,900 ms MainHighAudio burst must fit within 96,000-frame Media ring with 0 trims"
         );
 
-        // Exceeding 72,000 frames trims oldest frames cleanly without growing unbounded.
+        // Exceeding 96,000 frames trims oldest frames cleanly without growing unbounded.
         let overflow = vec![9_000i16; 8_000 * 2];
         m.push_pcm(MixerLane::Media, &overflow, 220);
         assert_eq!(m.total_trim_count(), 1);
         assert_eq!(m.media.samples.len(), MEDIA_MAX_RING_FRAMES * 2);
 
-        // AltPrompt & Voice remain bounded at 19,200 frames (400 ms) and 0 ms prefill.
+        // AltPrompt & Voice remain bounded at 19,200 frames (400 ms).
         let alt_over = vec![1_000i16; (MAX_RING_FRAMES + 100) * 2];
         m.push_pcm(MixerLane::AltPrompt, &alt_over, 230);
         assert_eq!(m.alt.samples.len(), MAX_RING_FRAMES * 2);
@@ -1912,17 +2084,19 @@ mod tests {
     }
 
     #[test]
-    fn media_drift_control_absorbs_plus_and_minus_150ppm_clock_mismatch_with_zero_underruns_or_trims()
-     {
-        // Simulate 450 seconds (45,000 × 10 ms periods) of continuous MainHighAudio (102)
-        // playback under BOTH -250 ppm (slow iPhone / fast ALSA: raw 100 ms buffer drains dry in
-        // 400 s without drift control!) and +250 ppm (fast iPhone / slow ALSA), plus ±150 ppm
-        // crystal mismatch convergence — proving 0 underruns, 0 trims, and tight steady lock!
-        for &(mismatch_ppm, seed_frames, periods) in &[
-            (-250.0f64, MAIN_HIGH_PREFILL_FRAMES, 45_000u64),
-            (250.0f64, MAIN_HIGH_PREFILL_FRAMES, 45_000u64),
-            (-150.0f64, MAIN_HIGH_TARGET_FRAMES, 25_000u64),
-            (150.0f64, MAIN_HIGH_TARGET_FRAMES, 25_000u64),
+    fn main_high_420ms_burst_sawtooth_120s_has_zero_underruns_trims_and_drift() {
+        // Exact real-car iOS MainHighAudio (102) burst cadence: ~420 ms burst followed by ~420 ms
+        // quiet gap over 120 simulated seconds (12,000 × 10 ms periods). Test BOTH:
+        // 1) Instantaneous 420.0 ms volleys (20,160 frames every 42 × 10 ms periods), and
+        // 2) Realistic packetized 44.1 kHz 1024-spf AAC-LC volleys (18 packets = 18,432 @ 44.1 kHz
+        //    ≈ 20,062.04 frames @ 48 kHz = 417.96 ms, delivered as 18 chunks of ~1,115 frames!).
+        for &(burst_ms, chunks_per_burst, label) in &[
+            (420.0f64, 1usize, "exact_420ms_volley"),
+            (
+                18.0 * 1024.0 * 1_000.0 / 44_100.0,
+                18usize,
+                "packetized_18x1024_aac44k1_418ms",
+            ),
         ] {
             let mut m = MixerCore::new(false);
             m.on_stream_opened_with_prefill(
@@ -1930,7 +2104,109 @@ mod tests {
                 Some(MAIN_HIGH_PREFILL_FRAMES),
                 1_000,
             );
-            // Seed ring with a smooth 480 Hz sine wave.
+            let mut out = [0i16; PERIOD_FRAMES * 2];
+            let mut primed_seen = false;
+            let mut min_primed_ms = u32::MAX;
+            let mut max_primed_ms = 0u32;
+            let mut next_burst_ms: f64 = 0.0;
+            let mut produced_frames_acc: f64 = 0.0;
+
+            for step in 0..12_000u64 {
+                let elapsed_ms = (step * 10) as f64;
+                let now_ms = 1_000 + step * 10;
+                if elapsed_ms + 1e-6 >= next_burst_ms {
+                    next_burst_ms += burst_ms;
+                    produced_frames_acc += burst_ms * (MIXER_RATE_HZ as f64) / 1_000.0;
+                    let burst_frames = produced_frames_acc.floor() as usize;
+                    produced_frames_acc -= burst_frames as f64;
+                    let burst_pcm = vec![7_500i16; burst_frames * 2];
+                    let chunk_frames = (burst_frames / chunks_per_burst).max(1);
+                    for chunk in burst_pcm.chunks(chunk_frames * 2) {
+                        m.push_pcm(MixerLane::Media, chunk, now_ms);
+                    }
+                }
+                let (had, _) = m.mix_period(&mut out, now_ms);
+                if had {
+                    primed_seen = true;
+                    let depth_ms = m.ring_stats_snapshot().media_ring_ms;
+                    min_primed_ms = min_primed_ms.min(depth_ms);
+                    max_primed_ms = max_primed_ms.max(depth_ms);
+                    assert_eq!(
+                        m.media_drift_ppm(),
+                        0,
+                        "{label}: step {step} depth={depth_ms}ms must stay bit-exact 0 ppm"
+                    );
+                } else {
+                    assert!(
+                        !primed_seen,
+                        "{label}: step {step} starved dry after priming!"
+                    );
+                }
+            }
+
+            assert!(primed_seen, "{label}: stream must prime on burst #2");
+            let stats = m.ring_stats_snapshot();
+            assert_eq!(stats.media_underruns, 0, "{label}: expected 0 underruns");
+            assert_eq!(stats.media_trims, 0, "{label}: expected 0 trims");
+            assert_eq!(stats.media_drift_ppm, 0, "{label}: expected 0 drift_ppm");
+            assert_eq!(stats.media_target_ms, 600, "{label}: target_ms must be 600");
+            assert!(
+                min_primed_ms >= 350 && max_primed_ms <= 900,
+                "{label}: sawtooth depth [{min_primed_ms}..{max_primed_ms}] ms out of healthy band"
+            );
+        }
+    }
+
+    #[test]
+    fn media_drift_control_absorbs_plus_and_minus_250ppm_clock_mismatch_with_zero_underruns_or_trims()
+     {
+        // Verify genuine multi-minute crystal drift past the deadband corrects smoothly on BOTH:
+        // 1) MainAudio (100) (`100 ms` target, `±40 ms` deadband -> `60..140 ms`)
+        // 2) MainHighAudio (102) (`600 ms` target, `±250 ms` deadband -> `350..850 ms`)
+        // with slow `tau ≈ 5 s` EMA and `±1,000 ppm` cap, proving 0 underruns and 0 trims!
+        for &(prefill, mismatch_ppm, seed_frames, pre_drain_periods, periods, lo_ms, hi_ms) in &[
+            // MainAudio (100): -250 ppm from 70 ms prefill (10 ms above lower edge -> 40 s to edge)
+            // and +250 ppm from 70 ms prefill (70 ms below upper edge -> 280 s to edge, 450 s total)
+            (
+                PREFILL_FRAMES,
+                -250.0f64,
+                PREFILL_FRAMES,
+                0u64,
+                25_000u64,
+                25u32,
+                180u32,
+            ),
+            (
+                PREFILL_FRAMES,
+                250.0f64,
+                PREFILL_FRAMES,
+                0u64,
+                45_000u64,
+                25u32,
+                180u32,
+            ),
+            // MainHighAudio (102): -250 ppm starting near 350 ms lower deadband edge, +250 ppm near 850 ms upper edge
+            (
+                MAIN_HIGH_PREFILL_FRAMES,
+                -250.0f64,
+                MAIN_HIGH_PREFILL_FRAMES,
+                20u64, // drain 200 ms -> 350 ms lower edge
+                25_000u64,
+                280u32,
+                920u32,
+            ),
+            (
+                MAIN_HIGH_PREFILL_FRAMES,
+                250.0f64,
+                40_800usize, // 850 ms upper edge
+                0u64,
+                25_000u64,
+                280u32,
+                920u32,
+            ),
+        ] {
+            let mut m = MixerCore::new(false);
+            m.on_stream_opened_with_prefill(MixerLane::Media, Some(prefill), 1_000);
             let mut phase_in: usize = 0;
             let mut make_frames = |count: usize| -> Vec<i16> {
                 let mut buf = Vec::with_capacity(count * 2);
@@ -1947,6 +2223,11 @@ mod tests {
             m.push_pcm(MixerLane::Media, &seed, 1_000);
 
             let mut out = [0i16; PERIOD_FRAMES * 2];
+            for d in 0..pre_drain_periods {
+                let (had, _) = m.mix_period(&mut out, 1_010 + d * 10);
+                assert!(had);
+            }
+
             let mut frac_acc: f64 = 0.0;
             let producer_frames_per_period = (PERIOD_FRAMES as f64) * (1.0 + mismatch_ppm * 1e-6);
 
@@ -1955,36 +2236,207 @@ mod tests {
                 let produce = frac_acc.floor() as usize;
                 frac_acc -= produce as f64;
                 let chunk = make_frames(produce);
-                let now_ms = 1_000 + step * 10;
+                let now_ms = 1_500 + step * 10;
                 m.push_pcm(MixerLane::Media, &chunk, now_ms);
                 let (had, _) = m.mix_period(&mut out, now_ms);
                 assert!(
                     had,
-                    "period {step} under {mismatch_ppm} ppm must never dry out"
+                    "prefill={prefill} step {step} under {mismatch_ppm} ppm must never dry out"
                 );
             }
 
             let stats = m.ring_stats_snapshot();
             assert_eq!(
                 stats.media_underruns, 0,
-                "under {mismatch_ppm} ppm must suffer ZERO underruns"
+                "prefill={prefill} under {mismatch_ppm} ppm must suffer ZERO underruns"
             );
             assert_eq!(
                 stats.media_trims, 0,
-                "under {mismatch_ppm} ppm must suffer ZERO trims"
+                "prefill={prefill} under {mismatch_ppm} ppm must suffer ZERO trims"
             );
             assert!(
-                (75..=170).contains(&stats.media_ring_ms),
-                "steady ring depth under {mismatch_ppm} ppm should stay near 120 ms target, got {} ms",
+                (lo_ms..=hi_ms).contains(&stats.media_ring_ms),
+                "prefill={prefill} under {mismatch_ppm} ppm steady depth {} ms outside [{lo_ms}..={hi_ms}]",
                 stats.media_ring_ms
             );
             let expected_ppm = mismatch_ppm as i32;
             assert!(
-                (stats.media_drift_ppm - expected_ppm).abs() <= 100,
-                "drift ppm under {mismatch_ppm} ppm should converge near {expected_ppm}, got {}",
+                (stats.media_drift_ppm - expected_ppm).abs() <= 75,
+                "prefill={prefill} drift ppm under {mismatch_ppm} ppm should converge near {expected_ppm}, got {}",
                 stats.media_drift_ppm
             );
         }
+    }
+
+    #[test]
+    fn alt_prompt_40ms_prefill_short_chime_flush_and_underrun_telemetry() {
+        let mut out = [0i16; PERIOD_FRAMES * 2];
+
+        // 1) Short < 40 ms chime while AltPrompt stream stays open:
+        //    stays unprimed for < 40 ms, schedules 40 ms Condvar wakeup, then flushes completely
+        //    at +40 ms with ZERO false alt_underruns!
+        let mut m = MixerCore::new(false);
+        m.on_stream_opened(MixerLane::AltPrompt, 1_000);
+        let chime_20ms = vec![5_500i16; PERIOD_FRAMES * 4]; // 960 stereo frames = 20 ms
+        m.push_pcm(MixerLane::AltPrompt, &chime_20ms, 1_000);
+        assert!(!m.has_drainable_audio());
+        assert_eq!(
+            m.next_idle_wait(1_000),
+            Some(Duration::from_millis(ALT_SHORT_CHIME_FLUSH_MS)),
+            "unprimed < 40 ms AltPrompt must schedule exact 40 ms Condvar wakeup"
+        );
+        let (had_early, _) = m.mix_period(&mut out, 1_030);
+        assert!(
+            !had_early,
+            "chime must wait full 40 ms before auto-flushing"
+        );
+
+        // At t = 1_040 (+40 ms), short chime auto-primes and drains both 10 ms periods cleanly!
+        let (had_p1, _) = m.mix_period(&mut out, 1_040);
+        assert!(had_p1);
+        assert_eq!(out[0], 5_500);
+        let (had_p2, _) = m.mix_period(&mut out, 1_050);
+        assert!(had_p2);
+        assert_eq!(out[0], 5_500);
+        // Period 3 observes empty ring and clears primed WITHOUT counting a false alt_underrun!
+        let (had_p3, _) = m.mix_period(&mut out, 1_060);
+        assert!(!had_p3);
+        assert_eq!(
+            m.alt_underrun_count(),
+            0,
+            "40 ms short-chime flush must NOT count as a mid-stream alt_underrun"
+        );
+
+        // 2) Full 40 ms prefill (2 × 20 ms Opus packets) primes immediately, then a > 40 ms
+        //    mid-stream Wi-Fi gap while open increments `alt_underruns == 1`!
+        let pkt_20ms = vec![7_000i16; PERIOD_FRAMES * 4]; // 960 frames = 20 ms
+        m.push_pcm(MixerLane::AltPrompt, &pkt_20ms, 2_000);
+        assert!(!m.has_drainable_audio(), "1st 20 ms packet stays unprimed");
+        m.push_pcm(MixerLane::AltPrompt, &pkt_20ms, 2_020);
+        assert!(
+            m.has_drainable_audio(),
+            "2nd 20 ms packet hits 40 ms prefill"
+        );
+
+        // Drain 4 periods (40 ms buffered) + 1 starved period while stream stays open
+        for step in 0..4u64 {
+            let (had, _) = m.mix_period(&mut out, 2_020 + step * 10);
+            assert!(had);
+            assert_eq!(out[0], 7_000);
+        }
+        assert_eq!(m.alt_underrun_count(), 0);
+        let (had_starved, _) = m.mix_period(&mut out, 2_060);
+        assert!(!had_starved);
+        assert_eq!(
+            m.alt_underrun_count(),
+            1,
+            "mid-stream starvation while AltPrompt is open must record alt_underruns=1"
+        );
+        assert_eq!(m.ring_stats_snapshot().alt_underruns, 1);
+        assert!(m.ring_stats_snapshot().alt_open);
+
+        // 3) Clean close after re-priming (or short tail) drains completely with ZERO extra underruns!
+        m.push_pcm(MixerLane::AltPrompt, &pkt_20ms, 2_100);
+        assert!(!m.has_drainable_audio());
+        m.on_stream_closed(MixerLane::AltPrompt, 2_110);
+        assert!(m.has_drainable_audio(), "close must force-prime short tail");
+        for step in 0..4u64 {
+            let _ = m.mix_period(&mut out, 2_110 + step * 10);
+        }
+        assert_eq!(
+            m.alt_underrun_count(),
+            1,
+            "clean stream close drain must not increment alt_underruns"
+        );
+        assert!(!m.ring_stats_snapshot().alt_open);
+    }
+
+    #[test]
+    fn hardware_split_bypasses_polite_software_duck_honors_deep_mute_and_preserves_non_split() {
+        let mut out = [0i16; PERIOD_FRAMES * 2];
+        let media_frames = PREFILL_FRAMES + PERIOD_FRAMES * 40;
+        let mut media = Vec::with_capacity(media_frames * 2);
+        for _ in 0..media_frames {
+            media.push(10_000);
+            media.push(2_000);
+        }
+
+        // 1) Hardware split enabled (`bose_nav_split = true`) + polite `-14.0 dB` duck:
+        //    Ch 0 Left pre-splits to 0, AltAudioState fires, Ch 1 Right plays unity mono
+        //    (`(10_000 + 2_000)/2 = 6_000`, ZERO double-ducking!), and `unduckAudio(0 dB, 500 ms)`
+        //    with `hold = false` transitions cleanly back to stereo with ZERO post-unduck dip!
+        let mut m_hw = MixerCore::new(true);
+        m_hw.push_pcm(MixerLane::Media, &media, 100);
+        m_hw.on_duck_audio(-14.0, 500.0, 100);
+        let _ = m_hw.mix_period(&mut out, 110);
+        let (_, e_split) = m_hw.mix_period(&mut out, 120);
+        assert_eq!(e_split.alt_audio_state, Some(true));
+        assert_eq!(out[(PERIOD_FRAMES - 1) * 2], 0);
+        assert!(
+            (out[(PERIOD_FRAMES - 1) * 2 + 1] - 6_000).abs() <= 10,
+            "polite -14 dB duck under hardware split must keep Ch 1 Right at unity 6000, got {}",
+            out[(PERIOD_FRAMES - 1) * 2 + 1]
+        );
+        // Stay ducked for 100 ms -> still unity 6000!
+        for step in 0..10u64 {
+            let _ = m_hw.mix_period(&mut out, 130 + step * 10);
+            assert!(
+                (out[(PERIOD_FRAMES - 1) * 2 + 1] - 6_000).abs() <= 10,
+                "must stay unity 6000 throughout polite duck"
+            );
+        }
+        // Unduck with hold=false -> split_alpha ramps 1.0 -> 0.0 over 20 ms with ZERO gain dip!
+        let e_unduck = m_hw.on_unduck_audio(0.0, 500.0, 230);
+        assert_eq!(e_unduck.alt_audio_state, Some(false));
+        let _ = m_hw.mix_period(&mut out, 240);
+        // Mid-ramp (alpha=0.5): L = 5000, R = 0.25*10000 + 0.75*2000 = 4000 (unity gain 1.0!)
+        assert!(
+            (out[(PERIOD_FRAMES - 1) * 2] - 5_000).abs() <= 20,
+            "mid-unsplit L must stay at unity (no post-unduck dip), got {}",
+            out[(PERIOD_FRAMES - 1) * 2]
+        );
+        assert!(
+            (out[(PERIOD_FRAMES - 1) * 2 + 1] - 4_000).abs() <= 20,
+            "mid-unsplit R must stay at unity (no post-unduck dip), got {}",
+            out[(PERIOD_FRAMES - 1) * 2 + 1]
+        );
+        let _ = m_hw.mix_period(&mut out, 250);
+        assert!((out[(PERIOD_FRAMES - 1) * 2] - 10_000).abs() <= 10);
+        assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 2_000).abs() <= 10);
+
+        // 2) Hardware split enabled (`bose_nav_split = true`) + deep/full-mute duck (`-144 dB` & `-45 dB`):
+        //    `duck_target <= 0.01` MUST still apply software mute on Ch 1 Right!
+        m_hw.on_duck_audio(-144.0, 10.0, 300);
+        let _ = m_hw.mix_period(&mut out, 310);
+        let _ = m_hw.mix_period(&mut out, 320);
+        assert_eq!(out[(PERIOD_FRAMES - 1) * 2], 0);
+        assert_eq!(
+            out[(PERIOD_FRAMES - 1) * 2 + 1],
+            0,
+            "-144 dB deep mute must mute Ch 1 Right even under hardware split"
+        );
+        m_hw.on_unduck_audio(0.0, 10.0, 330);
+        let _ = m_hw.mix_period(&mut out, 340);
+        let _ = m_hw.mix_period(&mut out, 350);
+        assert!((out[(PERIOD_FRAMES - 1) * 2] - 10_000).abs() <= 10);
+        assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 2_000).abs() <= 10);
+
+        // 3) Non-split vehicle (`bose_nav_split = false`) + `-14.0 dB` duck:
+        //    100% unchanged software ducking (~0.1995 gain on stereo L & R)!
+        let mut m_sw = MixerCore::new(false);
+        m_sw.push_pcm(MixerLane::Media, &media, 100);
+        m_sw.on_duck_audio(-14.0, 10.0, 100);
+        let _ = m_sw.mix_period(&mut out, 110);
+        assert!(
+            (out[(PERIOD_FRAMES - 1) * 2] - 1_995).abs() <= 30,
+            "non-split -14 dB L must yield ~1995, got {}",
+            out[(PERIOD_FRAMES - 1) * 2]
+        );
+        assert!(
+            (out[(PERIOD_FRAMES - 1) * 2 + 1] - 399).abs() <= 20,
+            "non-split -14 dB R must yield ~399, got {}",
+            out[(PERIOD_FRAMES - 1) * 2 + 1]
+        );
     }
 
     #[test]
@@ -1992,16 +2444,15 @@ mod tests {
         let mut m = MixerCore::new(false);
         let mut out = [0i16; PERIOD_FRAMES * 2];
 
-        // 1) Open Media stream (100 ms prefill / 120 ms target), push just 100 ms, then stop feeding
-        //    so drift slows (< 1.0, exercising `steps == 0`!) and eventually drains empty.
+        // 1) Open Media stream (`MainHighAudio` 550 ms prefill / 600 ms target), push exact 550 ms,
+        //    then stop feeding so it drains empty -> MUST record exactly 1 underrun episode and
+        //    emit pure zero silence once dry (never stuck repeating 5_000!).
         m.on_stream_opened_with_prefill(MixerLane::Media, Some(MAIN_HIGH_PREFILL_FRAMES), 100);
         let media = vec![5_000i16; MAIN_HIGH_PREFILL_FRAMES * 2];
         m.push_pcm(MixerLane::Media, &media, 100);
 
-        // Drain 15 periods (150 ms > 100 ms buffered) -> MUST record exactly 1 underrun episode
-        // and emit pure zero silence once dry (never stuck repeating 5_000!).
         let mut saw_silence_after_drain = false;
-        for step in 0..15u64 {
+        for step in 0..60u64 {
             let (had, _) = m.mix_period(&mut out, 110 + step * 10);
             if !had {
                 saw_silence_after_drain = true;
@@ -2015,28 +2466,29 @@ mod tests {
         assert_eq!(m.media_underrun_count(), 1);
         assert_eq!(m.media_drift_ppm(), 0);
 
-        // 2) Push a massive Media burst (forcing max +2,500 ppm drift nudge) alongside an exact ramp
-        //    on AltPrompt -> AltPrompt MUST remain bit-exact 1:1 with zero drift resampling!
-        let burst = vec![0i16; 30_000 * 2];
-        m.push_pcm(MixerLane::Media, &burst, 300);
-        m.on_stream_opened(MixerLane::AltPrompt, 300);
-        let mut alt_ramp = Vec::with_capacity(PERIOD_FRAMES * 2);
-        for i in 0..PERIOD_FRAMES {
-            let v = (i as i16) * 10;
+        // 2) Push a massive Media burst past the 850 ms upper deadband (forcing positive drift
+        //    nudge up to +1,000 ppm) alongside an exact 40 ms ramp on AltPrompt -> AltPrompt
+        //    MUST remain bit-exact 1:1 with zero drift resampling!
+        let burst = vec![0i16; 50_000 * 2];
+        m.push_pcm(MixerLane::Media, &burst, 800);
+        m.on_stream_opened(MixerLane::AltPrompt, 800);
+        let mut alt_ramp = Vec::with_capacity(ALT_PREFILL_FRAMES * 2);
+        for i in 0..ALT_PREFILL_FRAMES {
+            let v = ((i % PERIOD_FRAMES) as i16) * 10;
             alt_ramp.push(v);
             alt_ramp.push(-v);
         }
-        m.push_pcm(MixerLane::AltPrompt, &alt_ramp, 300);
-        let (had, _) = m.mix_period(&mut out, 310);
+        m.push_pcm(MixerLane::AltPrompt, &alt_ramp, 800);
+        let (had, _) = m.mix_period(&mut out, 810);
         assert!(had);
         assert!(
-            m.media_drift_ppm() > 2_000,
-            "30,000-frame Media burst should engage positive drift nudge, got {}",
+            m.media_drift_ppm() > 500 && m.media_drift_ppm() <= 1_000,
+            "50,000-frame Media burst should engage capped +500..+1000 ppm drift nudge, got {}",
             m.media_drift_ppm()
         );
         assert_eq!(
             out.as_slice(),
-            alt_ramp.as_slice(),
+            &alt_ramp[..PERIOD_FRAMES * 2],
             "AltPrompt must bypass Media drift control and remain 100% bit-exact"
         );
     }
