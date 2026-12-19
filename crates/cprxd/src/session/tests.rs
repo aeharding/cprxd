@@ -171,10 +171,13 @@ fn ios_wire_15_18_26_fixture_verifies_duck_db_opus_48k_radio_priority_and_pairin
 
         let mut decoded_pcm = Vec::new();
         dec.decode(&opus_pkt, &mut decoded_pcm).unwrap();
+        // Downlink Opus always decodes natively at 48,000 Hz regardless of negotiated wire rate
+        // (16/24/48 kHz), eliminating linear upsampling aliasing.
+        let expected_48k = ((enc_samples.min(960) as u64) * 48_000 / u64::from(rate)) as usize;
         assert_eq!(
             decoded_pcm.len(),
-            enc_samples.min(960),
-            "Opus case {} decoded unexpected sample count",
+            expected_48k,
+            "Opus case {} decoded unexpected 48 kHz sample count",
             case["ios_family"]
         );
     }
@@ -3031,6 +3034,26 @@ fn send_hid_and_disconnect_session_emit_always_on_life_logs() {
             l.contains("DISCONNECT_SESSION: reason=ipc_command clear_bt_last=false bt_mac=None")
         }),
         "missing DISCONNECT_SESSION LIFE log on ACC-OFF/IPC disconnect"
+    );
+
+    // 4. ContinuityCommand::SetNavSplit dynamically updates state + logs SET_NAV_SPLIT LIFE event.
+    st.handle_continuity_command(ContinuityCommand::SetNavSplit {
+        enabled: true,
+        hold: true,
+    });
+    assert_eq!(*st.nav_split.lock().unwrap(), (true, true));
+    st.handle_continuity_command(ContinuityCommand::SetNavSplit {
+        enabled: false,
+        hold: true,
+    });
+    assert_eq!(*st.nav_split.lock().unwrap(), (false, false));
+    let diag2 = log::snapshot_diag(0, 0);
+    assert!(
+        diag2
+            .lines
+            .iter()
+            .any(|l| l.contains("SET_NAV_SPLIT: enabled=true hold=true")),
+        "missing SET_NAV_SPLIT LIFE log"
     );
 
     stop.store(true, Ordering::SeqCst);

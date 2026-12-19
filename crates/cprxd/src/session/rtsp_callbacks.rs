@@ -345,14 +345,17 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn on_session_ended(&self, reason: &str) {
         self.state.session_gen.fetch_add(1, Ordering::SeqCst);
-        let (trims, xruns) = self
+        let (trims, xruns, ring) = self
             .state
             .audio_mixer()
-            .map(|m| (m.trim_count(), m.xrun_count()))
-            .unwrap_or((0, 0));
+            .map(|m| (m.trim_count(), m.xrun_count(), m.ring_stats()))
+            .unwrap_or((0, 0, Default::default()));
         cprx_life!(
             "SESSION_DISCONNECTED",
-            "reason={reason} audio_trims={trims} alsa_xruns={xruns}"
+            "reason={reason} audio_trims={trims} alsa_xruns={xruns} media_underruns={} drift_ppm={} ring_ms={}",
+            ring.media_underruns,
+            ring.media_drift_ppm,
+            ring.media_ring_ms
         );
         if let Ok(mut g) = self.state.live_device_name.lock() {
             *g = None;

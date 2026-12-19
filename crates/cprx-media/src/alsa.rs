@@ -63,6 +63,12 @@ pub fn alsa_fallback_stage_error(
     )
 }
 
+/// Default ALSA playback period size (`10 ms @ 48 kHz`) preserving crisp Nav/Voice attack.
+pub const ALSA_PLAYBACK_PERIOD_FRAMES: u32 = 480;
+/// Default ALSA playback period count (`6 × 10 ms = 60 ms` DMA buffer, `20 ms` `start_threshold`)
+/// protecting continuous playback against scheduling spikes without raising prompt latency.
+pub const ALSA_PLAYBACK_PERIODS: u32 = 6;
+
 /// Resolved Linux ALSA PCM stream parameters emitted once per playback open (`ALSA_PLAYBACK_OPEN`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AlsaStreamInfo {
@@ -692,8 +698,15 @@ pub mod linux {
     impl StereoPlaybackSink for LazyAlsaPlayback {
         fn ensure_open(&mut self) -> io::Result<()> {
             if self.pcm.is_none() {
-                // 48 kHz stereo, 10 ms period (480 frames), 4 periods (~40 ms ring)
-                let p = KernelAlsaPcm::open_playback(self.card, self.dev, 48_000, 2, 480, 4)?;
+                // 48 kHz stereo, 10 ms period (480 frames), 6 periods (60 ms DMA ring, 20 ms start_threshold)
+                let p = KernelAlsaPcm::open_playback(
+                    self.card,
+                    self.dev,
+                    48_000,
+                    2,
+                    ALSA_PLAYBACK_PERIOD_FRAMES,
+                    ALSA_PLAYBACK_PERIODS,
+                )?;
                 self.pcm = Some(p);
             }
             Ok(())
@@ -1023,6 +1036,54 @@ pub mod linux {
                 alsa_fallback_stage_error(stage2, "/dev/snd/pcmC0D0p", &exact_err2, fb_err);
             assert!(formatted2.to_string().contains("stage=HW_PARAMS_fallback"));
             assert!(formatted2.to_string().contains("HW_PARAMS_exact="));
+        }
+
+        #[test]
+        fn playback_defaults_negotiate_60ms_six_period_ring_with_graceful_fallback() {
+            assert_eq!(ALSA_PLAYBACK_PERIOD_FRAMES, 480);
+            assert_eq!(ALSA_PLAYBACK_PERIODS, 6);
+
+            let standard = MockAlsaDriver {
+                valid_periods: vec![240, 480, 960],
+                min_n: 2,
+                max_n: 8,
+                max_buf: 8_192,
+                fail_final_params: false,
+                refine_calls: std::cell::Cell::new(0),
+                params_calls: std::cell::Cell::new(0),
+            };
+            let hw = negotiate_hw_params_with(
+                48_000,
+                2,
+                ALSA_PLAYBACK_PERIOD_FRAMES,
+                ALSA_PLAYBACK_PERIODS,
+                |h| standard.refine(h),
+                |h| standard.apply_params(h),
+            )
+            .expect("6x480 (60 ms) exact playback target must succeed on standard driver");
+            assert_eq!(hw.intervals[HW_PARAM_PERIOD_SIZE].min, 480);
+            assert_eq!(hw.intervals[HW_PARAM_BUFFER_SIZE].min, 2_880);
+
+            // Driver capped at 4 periods (max_buf = 2048) cleanly falls back via Stage 2.
+            let tight = MockAlsaDriver {
+                valid_periods: vec![256, 480, 512],
+                min_n: 2,
+                max_n: 4,
+                max_buf: 2_048,
+                fail_final_params: false,
+                refine_calls: std::cell::Cell::new(0),
+                params_calls: std::cell::Cell::new(0),
+            };
+            let hw_fb = negotiate_hw_params_with(
+                48_000,
+                2,
+                ALSA_PLAYBACK_PERIOD_FRAMES,
+                ALSA_PLAYBACK_PERIODS,
+                |h| tight.refine(h),
+                |h| tight.apply_params(h),
+            )
+            .expect("6-period target must gracefully fall back on 4-period-capped driver");
+            assert!(hw_fb.intervals[HW_PARAM_BUFFER_SIZE].min <= 2_048);
         }
     }
 }

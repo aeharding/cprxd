@@ -97,7 +97,7 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 - Body key: `"cmd"` (`client → cprxd`) or `"event"` (`cprxd → client`), internally tagged by `"type"` (`snake_case`).
 - Lines exceeding `16,384` B or containing invalid UTF-8 disconnect the offending client without unbounded allocation; malformed/rejected valid-framed JSON lines are dropped fail-closed without disturbing the stream.
 
-### 3.3 Commands (`client → cprxd`) — Complete 14-Variant Schema
+### 3.3 Commands (`client → cprxd`) — Complete 15-Variant Schema
 
 1. **`set_night_mode`** — `{"v":1,"ts_ms":1001,"cmd":{"type":"set_night_mode","enabled":true}}`  
    Caches `nightMode` for `/info`, forwards AirPlay `/command setNightMode` if live, and replies with `night_mode_ack`.
@@ -129,6 +129,8 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
     Dumps the full bounded ~64 KiB flight recorder ring + counters to `stderr` AND emits a bounded `diag_dump` event (`<= 16 KiB` serialized) on `control.sock`.
 14. **`connect_session`** — `{"v":1,"ts_ms":1023,"cmd":{"type":"connect_session","bt_mac":"02:00:00:00:00:01"}}` (`bt_mac` optional, `1..=32` chars, no control chars)  
     Explicitly clears user-disconnect and pairing-mode suppression, pins outbound Bluetooth paging strictly to `bt_mac` when supplied (never round-robining onto displaced bonded peers, with a `120 s` inbound/Wi-Fi target affinity window refreshed on `AclConnected` / `WifiCredentialsSent`), and boosts mDNS discovery if idle so CarPlay reconnects on demand.
+15. **`set_nav_split`** — `{"v":1,"ts_ms":1025,"cmd":{"type":"set_nav_split","enabled":true,"hold":false}}` (`hold` optional, defaults to `false`)  
+    Dynamically enables/disables external-amplifier L/R navigation channel splitting (`enabled`, seeded at startup from `--bose-split` / `CPRX_BOSE_SPLIT` default `false`) and post-prompt channel hold (`hold`). When `enabled && !siri_or_call`, `cprxd` pre-splits active Media off Ch 0 Left over `20 ms` (`split_alpha: 0.0 -> 1.0`, or immediately when Media is idle) **before** emitting `alt_audio_state { active: true }` so Ch 0 Left carries `0.000` Media before the external amplifier raises Ch 0 gain; when `enabled && hold && !siri_or_call`, `split_alpha` remains locked at `1.0` after `AltPrompt` finishes (keeping Music off Ch 0 Left during a host Volume HUD hold) until `hold: false` smoothly crossfades back to stereo over `20 ms`.
 
 ### 3.4 Events (`cprxd → client`) — Complete 14-Variant Schema
 
@@ -280,7 +282,7 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 
 ### 8.1 Always-On `LIFE` Lines & Column-0 `BOOT_STAGE` Markers
 
-Even in quiet mode (`CPRX_VERBOSE=0`), `cprxd` emits monotonic `[<secs:5>.<ms:03>s LIFE  cprxd]` lifecycle transitions (`DAEMON_START`, `CONTROL_LISTENING`, `HID_LISTENING`, `GPS_LISTENING`, `HID_FIRST_TOUCH`, `HID_FIRST_KNOB`, `HID_PARSE_ERR`, `HID_DROP_NO_SESSION`, `SEND_HID`, `OEM_ICONS_READY`, `OEM_ICONS_EMPTY`, `OEM_ICON_ERR`, `SESSION_CONNECTED`, `SESSION_LIVENESS`, `SESSION_DISCONNECTED`, `WIFI_IAP2_IDENTIFIED`, `LOCATION_CONTROL`, `LOCATION_TX_ACTIVE`, `BT_WAITING_HCI`, `BT_HCI_READY`, `BT_IAP2_CONNECTED`, `BT_RFCOMM_CLOSED`, `BT_COEX`, `BT_ACL_DISCONNECT`, `BT_CONTROLLER_MAP`, `DISABLE_BLUETOOTH`, `SCREEN_SETUP`, `SCREEN_FIRST_IDR`, `SCREEN_CADENCE`, `SCREEN_CLOSED`, `ALSA_PLAYBACK_OPEN`, `CARPLAY_OPEN_AUDIO`, `CARPLAY_CLOSE_AUDIO`, `AUDIO_RX_ERR`, `CARPLAY_AUDIO_DUCK`, `CARPLAY_AUDIO_UNDUCK`, `CARPLAY_ALT_AUDIO_STATE`, `CARPLAY_AUDIO_NAV_SPLIT`, `SET_PAIRING_MODE`, `PAIRING_MODE_SUPPRESS`, `RECONNECT_SUPPRESS`, `FORGET_DEVICE`, `CLEAR_PAIRINGS`, `DISCONNECT_SESSION`, `CONNECT_SESSION`) and column-0 `BOOT_STAGE stage=<name> ts_us=<mono_us> [detail=<token>]` markers to `stderr` (plus `ERROR` lines for `ALSA_PLAYBACK_XRUN`, `WIFI_IAP2_ERROR`, and rate-limited `LOCATION_TX_ERR`). Secrets (`CPRX_PASS`, Ed25519 seeds) are **never** logged.
+Even in quiet mode (`CPRX_VERBOSE=0`), `cprxd` emits monotonic `[<secs:5>.<ms:03>s LIFE  cprxd]` lifecycle transitions (`DAEMON_START`, `CONTROL_LISTENING`, `HID_LISTENING`, `GPS_LISTENING`, `HID_FIRST_TOUCH`, `HID_FIRST_KNOB`, `HID_PARSE_ERR`, `HID_DROP_NO_SESSION`, `SEND_HID`, `OEM_ICONS_READY`, `OEM_ICONS_EMPTY`, `OEM_ICON_ERR`, `SESSION_CONNECTED`, `SESSION_LIVENESS`, `SESSION_DISCONNECTED`, `WIFI_IAP2_IDENTIFIED`, `LOCATION_CONTROL`, `LOCATION_TX_ACTIVE`, `BT_WAITING_HCI`, `BT_HCI_READY`, `BT_IAP2_CONNECTED`, `BT_RFCOMM_CLOSED`, `BT_COEX`, `BT_ACL_DISCONNECT`, `BT_CONTROLLER_MAP`, `DISABLE_BLUETOOTH`, `SCREEN_SETUP`, `SCREEN_FIRST_IDR`, `SCREEN_CADENCE`, `SCREEN_CLOSED`, `ALSA_PLAYBACK_OPEN`, `AUDIO_RING_STATS`, `CARPLAY_OPEN_AUDIO`, `CARPLAY_CLOSE_AUDIO`, `AUDIO_RX_ERR`, `CARPLAY_AUDIO_DUCK`, `CARPLAY_AUDIO_UNDUCK`, `CARPLAY_ALT_AUDIO_STATE`, `CARPLAY_AUDIO_NAV_SPLIT`, `SET_NAV_SPLIT`, `SET_PAIRING_MODE`, `PAIRING_MODE_SUPPRESS`, `RECONNECT_SUPPRESS`, `FORGET_DEVICE`, `CLEAR_PAIRINGS`, `DISCONNECT_SESSION`, `CONNECT_SESSION`) and column-0 `BOOT_STAGE stage=<name> ts_us=<mono_us> [detail=<token>]` markers to `stderr` (plus `ERROR` lines for `ALSA_PLAYBACK_XRUN`, `WIFI_IAP2_ERROR`, and rate-limited `LOCATION_TX_ERR`). Secrets (`CPRX_PASS`, Ed25519 seeds) are **never** logged.
 
 ### 8.2 Bounded ~64 KiB In-Memory Ring Flight Recorder (`SIGUSR1` / `DumpDiag`)
 

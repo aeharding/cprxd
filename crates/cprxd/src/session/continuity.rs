@@ -175,6 +175,15 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             }
             cprx_info!("SetNavGain gain_db={gain_db:.1}");
         }
+        ContinuityCommand::SetNavSplit { enabled, hold } => {
+            if let Ok(mut g) = state.nav_split.lock() {
+                *g = (enabled, enabled && hold);
+            }
+            if let Some(m) = state.audio_mixer() {
+                m.set_nav_split(enabled, hold);
+            }
+            cprx_life!("SET_NAV_SPLIT", "enabled={enabled} hold={hold}");
+        }
         ContinuityCommand::DisconnectSession {
             clear_bt_last: clear_flag,
             bt_mac,

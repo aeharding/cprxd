@@ -401,6 +401,7 @@ pub struct SharedRuntimeState {
     pub bt_mac_bytes: Mutex<[u8; 6]>,
     pub night_mode: AtomicBool,
     pub nav_gain_db: Mutex<f32>,
+    pub nav_split: Mutex<(bool, bool)>,
     pub oem_label: Mutex<String>,
     pub oem_icons: Mutex<Vec<ValidatedOemIcon>>,
     pub oem_icons_gen: AtomicU32,
@@ -462,6 +463,7 @@ impl SharedRuntimeState {
     ) -> Arc<Self> {
         let oem_label = cfg.oem_icon_label.clone();
         let coex_mode = cfg.bt_coex_mode.clone();
+        let init_nav_split = cfg.bose_nav_split;
         let hid_wake = match WakeNotifier::new() {
             Ok(w) => Some(Arc::new(w)),
             Err(e) => {
@@ -478,6 +480,7 @@ impl SharedRuntimeState {
             bt_mac_bytes: Mutex::new(bt_mac_bytes),
             night_mode: AtomicBool::new(false),
             nav_gain_db: Mutex::new(0.0),
+            nav_split: Mutex::new((init_nav_split, false)),
             oem_label: Mutex::new(oem_label),
             oem_icons: Mutex::new(Vec::new()),
             oem_icons_gen: AtomicU32::new(0),
@@ -1940,6 +1943,14 @@ impl SharedRuntimeState {
     }
 
     pub fn set_audio_mixer(&self, mixer: AudioMixerHandle) {
+        if let Ok(gain_db) = self.nav_gain_db.lock()
+            && *gain_db != 0.0
+        {
+            mixer.set_nav_gain_db(*gain_db);
+        }
+        if let Ok(split) = self.nav_split.lock() {
+            mixer.set_nav_split(split.0, split.1);
+        }
         if let Ok(mut g) = self.audio_mixer.lock() {
             *g = Some(mixer);
         }

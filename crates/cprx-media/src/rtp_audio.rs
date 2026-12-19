@@ -417,6 +417,13 @@ where
     if let Err(e) = thread::Builder::new()
         .name(format!("cprx-aud-rx-{stype}"))
         .spawn(move || {
+            // Gently elevate audio RTP RX/decode thread priority on Linux if permitted
+            // (below ALSA mixer RT/nice -15, above normal background tasks).
+            #[cfg(target_os = "linux")]
+            unsafe {
+                libc::setpriority(libc::PRIO_PROCESS, 0, -12);
+            }
+
             let mut decoder = match DownlinkDecoder::new(spec, spf) {
                 Ok(d) => d,
                 Err(e) => {
@@ -425,7 +432,8 @@ where
                     return;
                 }
             };
-            let mut resampler = Stereo48kResampler::new(spec.sample_rate, spec.channels);
+            let dec_rate = decoder.output_sample_rate(spec);
+            let mut resampler = Stereo48kResampler::new(dec_rate, spec.channels);
             let mut pkt_buf = [0u8; 8192];
             let mut ctrl_buf = [0u8; 8192];
             let mut pcm_raw: Vec<i16> = Vec::with_capacity(4096);
@@ -480,7 +488,7 @@ where
                                 signal_logged = true;
                             }
                             log_rx(&format!(
-                                "CARPLAY_AUDIO_RX_ACTIVE: stream_type={stype} codec={:?} rate={} ch={} samples={} peak_i16={} lane={:?}",
+                                "CARPLAY_AUDIO_RX_ACTIVE: stream_type={stype} codec={:?} rate={} dec_rate={dec_rate} ch={} samples={} peak_i16={} lane={:?}",
                                 spec.codec,
                                 spec.sample_rate,
                                 spec.channels,
@@ -1286,6 +1294,110 @@ mod tests {
                 .any(|l| l.contains("CARPLAY_AUDIO_RX_ACTIVE: stream_type=102")
                     && l.contains("codec=AacLc")),
             "expected CARPLAY_AUDIO_RX_ACTIVE from 0xD6 retransmit AAC-LC packet, got: {got:?}"
+        );
+    }
+
+    #[test]
+    fn alt_audio_101_opus_16k_decodes_natively_at_48khz_over_udp() {
+        use crate::alsa::StereoPlaybackSink;
+        use crate::mixer::{AudioMixerHandle, MixerCallbacks};
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex;
+
+        struct DummySink;
+        impl StereoPlaybackSink for DummySink {
+            fn ensure_open(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn is_open(&self) -> bool {
+                false
+            }
+            fn write_frames(&mut self, buf: &[i16]) -> io::Result<usize> {
+                Ok(buf.len() / 2)
+            }
+            fn delay_frames(&self) -> Option<isize> {
+                Some(0)
+            }
+            fn drop_and_prepare(&mut self) {}
+            fn close(&mut self) {}
+        }
+        struct DummyCb;
+        impl MixerCallbacks for DummyCb {
+            fn on_alt_audio_state(&self, _active: bool) {}
+            fn on_nav_split_state(&self, _active: bool) {}
+            fn on_audio_error(&self, _msg: &str) {}
+        }
+
+        let mixer_stop = Arc::new(AtomicBool::new(false));
+        let mixer =
+            AudioMixerHandle::spawn(false, DummySink, Arc::new(DummyCb), Arc::clone(&mixer_stop));
+        let secret = [0x88u8; 32];
+        let conn_id = 10101u64;
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_c = Arc::clone(&logs);
+
+        let spec16 = AudioFormatSpec::from_airplay_mask(1 << 28).unwrap();
+        let mut enc16 = UplinkEncoder::new(spec16, 320).unwrap();
+        let pcm16: Vec<i16> = (0..320)
+            .map(|i| ((i as f32 * 0.25).sin() * 14_000.0) as i16)
+            .collect();
+        let mut opus_payload = Vec::new();
+        enc16.encode(&pcm16, &mut opus_payload).unwrap();
+
+        let cfg = RtpAudioStreamConfig {
+            stream_type: 101,
+            stream_connection_id: conn_id,
+            audio_format: 1 << 28, // Opus 16 kHz mono (AltAudio nav)
+            audio_type: "default".into(),
+            input: false,
+            spf: 0,
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_scope_id: 0,
+            peer_data_port: None,
+            peer_control_port: None,
+            shared_secret: secret,
+            alsa_dev: "null".into(),
+            mic_tx_sndbuf: 32_768,
+        };
+        let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
+            logs_c.lock().unwrap().push(msg.to_string());
+        })
+        .expect("spawn AltAudio 101 Opus 16k stream");
+
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx_key = derive_data_stream_keys(&secret, conn_id).server_read_key;
+        let mut enc_rtp = Vec::new();
+        encrypt_rtp_packet(&rx_key, 101, true, 1, 0, 9, 0, &opus_payload, &mut enc_rtp);
+        tx.send_to(&enc_rtp, ("127.0.0.1", ports.data_port))
+            .unwrap();
+
+        for _ in 0..40 {
+            if handle.stats_snapshot().rx_packets >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        handle.stop();
+        mixer_stop.store(true, Ordering::SeqCst);
+
+        let snap = handle.stats_snapshot();
+        assert_eq!(snap.rx_packets, 1);
+        assert_eq!(
+            snap.rx_frames, 960,
+            "16 kHz 20 ms Opus nav packet must decode natively to 960 frames @ 48 kHz"
+        );
+        assert_eq!(snap.decrypt_errs, 0);
+        assert_eq!(snap.decode_errs, 0);
+        let got = logs.lock().unwrap();
+        assert!(
+            got.iter().any(|l| {
+                l.contains("CARPLAY_AUDIO_RX_ACTIVE: stream_type=101")
+                    && l.contains("codec=Opus")
+                    && l.contains("rate=16000 dec_rate=48000")
+                    && l.contains("samples=960")
+            }),
+            "expected native 48 kHz Opus RX_ACTIVE log, got: {got:?}"
         );
     }
 }

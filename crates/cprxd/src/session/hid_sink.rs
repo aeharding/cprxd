@@ -11,7 +11,7 @@ use cprx_hid::descriptors::{
 use cprx_hid::hid_bridge::HidOutputSink;
 use cprx_hid::wake::WakeNotifier;
 use cprx_media::alsa::AlsaStreamInfo;
-use cprx_media::mixer::MixerCallbacks;
+use cprx_media::mixer::{AudioRingStats, MixerCallbacks};
 use cprx_rtsp::events::ReverseEventSender;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -118,9 +118,14 @@ impl MixerCallbacks for DaemonMixerCallbacks {
     }
 
     fn on_alsa_opened(&self, info: AlsaStreamInfo) {
+        let sched = self
+            .state
+            .audio_mixer()
+            .map(|m| m.sched_label())
+            .unwrap_or("unknown");
         cprx_life!(
             "ALSA_PLAYBACK_OPEN",
-            "dev={} rate={} ch={} period={} buf={}",
+            "dev={} rate={} ch={} period={} buf={} sched={sched}",
             info.device,
             info.rate_hz,
             info.channels,
@@ -131,6 +136,20 @@ impl MixerCallbacks for DaemonMixerCallbacks {
 
     fn on_alsa_xrun(&self, delta: u32, total: u32, suppressed: u32) {
         cprx_err!("ALSA_PLAYBACK_XRUN: recovered={delta} total={total} suppressed={suppressed}");
+    }
+
+    fn on_audio_ring_stats(&self, s: AudioRingStats) {
+        cprx_life!(
+            "AUDIO_RING_STATS",
+            "depth_ms={} min_ms={} max_ms={} target_ms={} drift_ppm={} underruns={} trims={}",
+            s.media_ring_ms,
+            s.media_min_ms,
+            s.media_max_ms,
+            s.media_target_ms,
+            s.media_drift_ppm,
+            s.media_underruns,
+            s.media_trims
+        );
     }
 }
 

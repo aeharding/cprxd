@@ -667,8 +667,8 @@ pub fn bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
 }
 
 /// Applies `IP_TOS` and/or `IPV6_TCLASS` WMM DSCP marking (`0xC0` AC_VO, `0x80` AC_VI, `0x00` AC_BE),
-/// plus best-effort Linux `SO_PRIORITY = 6` for `AC_VO` (`0xC0`) so wireless qdisc/driver queues
-/// map Events, RTSP Control, and TimeSync straight into WMM Voice even if DSCP classification varies.
+/// plus best-effort Linux `SO_PRIORITY` (`6` for `AC_VO` `0xC0`, `5` for `AC_VI` `0x80`) so wireless
+/// qdisc/driver queues classify IPv4 and IPv6 sockets reliably even if DSCP mapping varies.
 pub fn set_socket_qos(fd: RawFd, tos: i32) {
     let val: libc::c_int = tos;
     unsafe {
@@ -688,8 +688,11 @@ pub fn set_socket_qos(fd: RawFd, tos: i32) {
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
         #[cfg(target_os = "linux")]
-        if tos == 0xC0 {
-            let prio: libc::c_int = 6;
+        if let Some(prio) = match tos {
+            0xC0 => Some(6 as libc::c_int),
+            0x80 => Some(5 as libc::c_int),
+            _ => None,
+        } {
             let _ = libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,

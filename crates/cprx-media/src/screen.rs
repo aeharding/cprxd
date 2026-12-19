@@ -222,12 +222,18 @@ impl ScreenStreamHandle {
 }
 
 /// Linux `TCP_INFO` snapshot sampled from the active Screen H.264 TCP socket for `SCREEN_CADENCE`.
+///
+/// Note: on a receive-only video socket, `rtt_us`/`rttvar_us` reflect the initial SYN-ACK handshake
+/// estimate and `retrans` counts outbound retransmits, whereas `rcv_rtt_us` and `rcv_ooopack` track
+/// live receiver-side RTT and inbound out-of-order / lost-and-retransmitted video segments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ScreenTcpMetrics {
     pub rtt_us: u32,
     pub rttvar_us: u32,
+    pub rcv_rtt_us: u32,
     pub rcv_space: u32,
     pub retrans: u32,
+    pub rcv_ooopack: Option<u32>,
 }
 
 #[cfg(target_os = "linux")]
@@ -245,14 +251,25 @@ fn query_screen_tcp_metrics(fd: RawFd) -> Option<ScreenTcpMetrics> {
     };
     let min_len = (std::mem::offset_of!(libc::tcp_info, tcpi_rtt) + std::mem::size_of::<u32>())
         .max(std::mem::offset_of!(libc::tcp_info, tcpi_rttvar) + std::mem::size_of::<u32>())
+        .max(std::mem::offset_of!(libc::tcp_info, tcpi_rcv_rtt) + std::mem::size_of::<u32>())
         .max(std::mem::offset_of!(libc::tcp_info, tcpi_rcv_space) + std::mem::size_of::<u32>())
         .max(std::mem::offset_of!(libc::tcp_info, tcpi_total_retrans) + std::mem::size_of::<u32>());
     if rc == 0 && (len as usize) >= min_len {
+        #[cfg(target_env = "gnu")]
+        let rcv_ooopack = {
+            let ooo_end =
+                std::mem::offset_of!(libc::tcp_info, tcpi_rcv_ooopack) + std::mem::size_of::<u32>();
+            ((len as usize) >= ooo_end).then_some(info.tcpi_rcv_ooopack)
+        };
+        #[cfg(not(target_env = "gnu"))]
+        let rcv_ooopack = None;
         Some(ScreenTcpMetrics {
             rtt_us: info.tcpi_rtt,
             rttvar_us: info.tcpi_rttvar,
+            rcv_rtt_us: info.tcpi_rcv_rtt,
             rcv_space: info.tcpi_rcv_space,
             retrans: info.tcpi_total_retrans,
+            rcv_ooopack,
         })
     } else {
         None
@@ -352,10 +369,20 @@ fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
         );
         #[cfg(target_os = "linux")]
         {
+            // Map outbound Screen TCP ACKs into WMM AC_VI (UP 5, below AC_VO=6 and above AC_BE=0)
+            // on both IPv4 and IPv6 (`fe80::`) wireless queues.
+            let prio_vi: libc::c_int = 5;
             let idle: libc::c_int = 10;
             let intvl: libc::c_int = 3;
             let cnt: libc::c_int = 5;
             let user_to_ms: libc::c_uint = 20_000;
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PRIORITY,
+                &prio_vi as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
             libc::setsockopt(
                 fd,
                 libc::IPPROTO_TCP,
@@ -401,27 +428,18 @@ fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
 }
 
 #[inline]
-/// Flushes any pending trailing TCP ACK immediately (`TCP_QUICKACK = 1`) and then restores
-/// Linux pingpong delayed-ACK mode (`TCP_QUICKACK = 0`) unconditionally so subsequent bulk
-/// multi-segment H.264 video frames keep 1:2 ACK decimation on half-duplex 2.4 GHz Wi-Fi while
-/// eliminating 40 ms trailing-segment delayed-ACK stalls.
+/// Re-arms Linux one-shot `TCP_QUICKACK` (`val = 1`) once per completed video frame / control
+/// message so 128 B Screen headers and small P-frames never hit Linux's 40 ms pingpong delayed-ACK
+/// timer (`TCP_DELACK_MIN`) and inflate iOS AirPlay video RTT / congestion throttling.
 fn quickack(fd: RawFd) {
     #[cfg(target_os = "linux")]
     unsafe {
         let one: libc::c_int = 1;
-        let zero: libc::c_int = 0;
         libc::setsockopt(
             fd,
             libc::IPPROTO_TCP,
             libc::TCP_QUICKACK,
             &one as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_QUICKACK,
-            &zero as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
     }
@@ -505,8 +523,9 @@ fn read_exact_stoppable(
 }
 
 /// Formats one 30 s `SCREEN_CADENCE` summary line including inter-frame percentiles, stall counts,
-/// active-motion H.264 payload bitrate/size telemetry (`kbps`, `avg_bytes`, `max_bytes`), and
-/// optional Linux `TCP_INFO` socket health (`rtt_ms`, `rttvar_ms`, `rcv_space`, `retrans`).
+/// active-motion H.264 payload bitrate/size telemetry (`kbps`, `avg_bytes`, `max_bytes`), max VPU
+/// Unix-socket handoff write time (`vpu_max_ms`), and optional Linux `TCP_INFO` socket health
+/// (`rtt_ms`, `rttvar_ms`, `rcv_rtt_ms`, `rcv_space`, `retrans`, optional `ooo`).
 #[allow(clippy::too_many_arguments)]
 pub fn format_cadence_summary(
     dts: &mut [u32],
@@ -516,6 +535,7 @@ pub fn format_cadence_summary(
     active_us: u64,
     active_bytes: u64,
     max_bytes: u32,
+    vpu_max_us: u32,
     tcp: Option<ScreenTcpMetrics>,
 ) -> String {
     let n = dts.len();
@@ -551,8 +571,9 @@ pub fn format_cadence_summary(
     let st25_t = u64::from(gt25).min(n as u64).saturating_mul(1_000) / (n as u64);
     let st50_t = u64::from(gt50).min(n as u64).saturating_mul(1_000) / (n as u64);
     let kbps = active_bytes.saturating_mul(8_000) / denom_us;
+    let vpu_t = vpu_max_us / 100;
     let mut line = format!(
-        "frames={n} effective_fps={}.{} stutter25_pct={}.{} stutter50_pct={}.{} dt_p50_ms={p50_i}.{p50_f} dt_p95_ms={p95_i}.{p95_f} dt_p99_ms={p99_i}.{p99_f} dt_max_ms={}.{} gt25={gt25} gt35={gt35} gt50={gt50} kbps={kbps} avg_bytes={avg_bytes} max_bytes={max_bytes}",
+        "frames={n} effective_fps={}.{} stutter25_pct={}.{} stutter50_pct={}.{} dt_p50_ms={p50_i}.{p50_f} dt_p95_ms={p95_i}.{p95_f} dt_p99_ms={p99_i}.{p99_f} dt_max_ms={}.{} gt25={gt25} gt35={gt35} gt50={gt50} kbps={kbps} avg_bytes={avg_bytes} max_bytes={max_bytes} vpu_max_ms={}.{}",
         eff_fps_t / 10,
         eff_fps_t % 10,
         st25_t / 10,
@@ -560,22 +581,30 @@ pub fn format_cadence_summary(
         st50_t / 10,
         st50_t % 10,
         max_t / 10,
-        max_t % 10
+        max_t % 10,
+        vpu_t / 10,
+        vpu_t % 10
     );
     if let Some(m) = tcp {
         let rtt_t = m.rtt_us / 100;
         let var_t = m.rttvar_us / 100;
+        let rcv_rtt_t = m.rcv_rtt_us / 100;
         use std::fmt::Write as _;
         let _ = write!(
             line,
-            " rtt_ms={}.{} rttvar_ms={}.{} rcv_space={} retrans={}",
+            " rtt_ms={}.{} rttvar_ms={}.{} rcv_rtt_ms={}.{} rcv_space={} retrans={}",
             rtt_t / 10,
             rtt_t % 10,
             var_t / 10,
             var_t % 10,
+            rcv_rtt_t / 10,
+            rcv_rtt_t % 10,
             m.rcv_space,
             m.retrans
         );
+        if let Some(ooo) = m.rcv_ooopack {
+            let _ = write!(line, " ooo={ooo}");
+        }
     }
     line
 }
@@ -681,6 +710,7 @@ where
             let mut win_active_us: u64 = 0;
             let mut win_active_bytes: u64 = 0;
             let mut win_max_bytes: u32 = 0;
+            let mut win_vpu_max_us: u32 = 0;
             let mut avcc_cfg: Option<AvccConfig> = None;
             let mut frame_counter: u64 = 0;
             let mut first_idr_seen = false;
@@ -762,6 +792,7 @@ where
                         rx_buf.resize(body_size, 0);
                         match read_exact_stoppable(&mut stream, &mut rx_buf[..body_size], &stop) {
                             Ok(ReadExactOutcome::Complete) => {
+                                quickack(stream.as_raw_fd());
                                 if let Some(parsed) = parse_avcc_config(&rx_buf[..body_size]) {
                                     avcc_cfg = Some(parsed);
                                     force_sps_pps.store(true, Ordering::Relaxed);
@@ -866,6 +897,7 @@ where
                                     win_active_us,
                                     win_active_bytes,
                                     win_max_bytes,
+                                    win_vpu_max_us,
                                     tcp_metrics,
                                 ));
                                 cadence_dts.clear();
@@ -875,6 +907,7 @@ where
                                 win_active_us = 0;
                                 win_active_bytes = 0;
                                 win_max_bytes = 0;
+                                win_vpu_max_us = 0;
                             }
                             cadence_win_start_us = now_us;
                         }
@@ -893,7 +926,12 @@ where
                                 vpu_sink = Some(s);
                             }
                             if let Some(ref mut sink) = vpu_sink {
-                                if let Err(e) = sink.write_frame(&vpu_buf) {
+                                let vpu_t0 = mono_us();
+                                let write_res = sink.write_frame(&vpu_buf);
+                                let vpu_us = mono_us().saturating_sub(vpu_t0);
+                                win_vpu_max_us =
+                                    win_vpu_max_us.max(vpu_us.min(u32::MAX as u64) as u32);
+                                if let Err(e) = write_res {
                                     on_error(format!("VPU write failed ({e}); reconnecting"));
                                     vpu_sink = None;
                                     force_sps_pps.store(true, Ordering::Relaxed);
@@ -932,6 +970,7 @@ where
                                 }
                             }
                         }
+                        quickack(stream.as_raw_fd());
                         maybe_report_activity(mono_us());
                     }
                     _ => {
@@ -1049,11 +1088,14 @@ mod tests {
             1_000_000,
             1_200_000,
             48_500,
+            420,
             Some(ScreenTcpMetrics {
                 rtt_us: 12_340,
                 rttvar_us: 3_450,
+                rcv_rtt_us: 8_910,
                 rcv_space: 65_536,
                 retrans: 2,
+                rcv_ooopack: Some(3),
             }),
         );
         assert!(line.contains("frames=60 "), "got: {line}");
@@ -1064,8 +1106,11 @@ mod tests {
         assert!(line.contains("kbps=9600 "), "got: {line}");
         assert!(line.contains("avg_bytes=20000 "), "got: {line}");
         assert!(line.contains("max_bytes=48500 "), "got: {line}");
+        assert!(line.contains("vpu_max_ms=0.4 "), "got: {line}");
         assert!(
-            line.ends_with("rtt_ms=12.3 rttvar_ms=3.4 rcv_space=65536 retrans=2"),
+            line.ends_with(
+                "rtt_ms=12.3 rttvar_ms=3.4 rcv_rtt_ms=8.9 rcv_space=65536 retrans=2 ooo=3"
+            ),
             "got: {line}"
         );
 
@@ -1077,8 +1122,17 @@ mod tests {
         stutter.extend(std::iter::repeat_n(40_000, 10));
         stutter.extend(std::iter::repeat_n(150_000, 5));
         let active_us: u64 = stutter.iter().map(|&d| u64::from(d)).sum();
-        let line_stut =
-            format_cadence_summary(&mut stutter, 15, 15, 5, active_us, 1_000_000, 25_000, None);
+        let line_stut = format_cadence_summary(
+            &mut stutter,
+            15,
+            15,
+            5,
+            active_us,
+            1_000_000,
+            25_000,
+            1_250,
+            None,
+        );
         assert!(
             line_stut.contains("effective_fps=39.1 "),
             "got: {line_stut}"
@@ -1089,10 +1143,11 @@ mod tests {
         );
         assert!(line_stut.contains("stutter50_pct=5.0 "), "got: {line_stut}");
         assert!(line_stut.contains("dt_p50_ms=16.5 "), "got: {line_stut}");
+        assert!(line_stut.ends_with("vpu_max_ms=1.2"), "got: {line_stut}");
 
         // Tiny sub-frame burst duration (500 us) is clamped to 16,667 us so kbps does not explode
         let mut tiny = vec![500u32];
-        let line2 = format_cadence_summary(&mut tiny, 0, 0, 0, 500, 10_000, 10_000, None);
+        let line2 = format_cadence_summary(&mut tiny, 0, 0, 0, 500, 10_000, 10_000, 0, None);
         assert!(line2.contains("kbps=4799 "), "got: {line2}");
         assert!(!line2.contains("rtt_ms="), "got: {line2}");
     }
@@ -1195,5 +1250,54 @@ mod tests {
         assert!(closed2.lock().unwrap().is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn screen_socket_tuning_sets_ac_vi_priority_and_reads_live_tcp_info() {
+        let listener = bind_screen_listener().expect("bind dual-stack screen listener");
+        let port = listener.local_addr().unwrap().port();
+        let client = TcpStream::connect(("127.0.0.1", port)).expect("connect loopback");
+        let (server, _) = listener.accept().expect("accept loopback");
+        tune_screen_socket(server.as_raw_fd(), 0);
+
+        let mut prio: libc::c_int = -1;
+        let mut prio_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc = unsafe {
+            libc::getsockopt(
+                server.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_PRIORITY,
+                (&mut prio as *mut libc::c_int).cast::<libc::c_void>(),
+                &mut prio_len,
+            )
+        };
+        assert_eq!(rc, 0);
+        assert_eq!(
+            prio, 5,
+            "Screen TCP socket must set SO_PRIORITY=5 (WMM AC_VI)"
+        );
+
+        let mut tclass: libc::c_int = -1;
+        let mut tclass_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        let rc_tc = unsafe {
+            libc::getsockopt(
+                server.as_raw_fd(),
+                libc::IPPROTO_IPV6,
+                libc::IPV6_TCLASS,
+                (&mut tclass as *mut libc::c_int).cast::<libc::c_void>(),
+                &mut tclass_len,
+            )
+        };
+        assert_eq!(rc_tc, 0);
+        assert_eq!(
+            tclass, 0x80,
+            "Screen TCP socket must set IPV6_TCLASS=0x80 (AC_VI)"
+        );
+
+        let metrics = query_screen_tcp_metrics(server.as_raw_fd())
+            .expect("TCP_INFO must succeed on live Linux TCP socket");
+        assert!(metrics.rcv_space > 0);
+        drop(client);
     }
 }

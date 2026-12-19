@@ -365,6 +365,13 @@ pub enum ContinuityCommand {
     SetNavGain {
         gain_db: f32,
     },
+    /// Dynamically enables/disables external-amp L/R navigation channel split (`enabled`) and
+    /// post-prompt hold (`hold`, keeping Ch 0 Left clear of Media until released).
+    SetNavSplit {
+        enabled: bool,
+        #[serde(default)]
+        hold: bool,
+    },
     DisconnectSession {
         #[serde(default)]
         clear_bt_last: bool,
@@ -1187,9 +1194,9 @@ mod tests {
     }
 
     #[test]
-    fn golden_ipc_v1_commands_fixture_parses_all_14_variants() {
+    fn golden_ipc_v1_commands_fixture_parses_all_15_variants() {
         let fixture = include_str!("../../../fixtures/ipc_v1_commands.ndjson");
-        let mut seen = [false; 14];
+        let mut seen = [false; 15];
         let mut count = 0usize;
         for (idx, line) in fixture.lines().enumerate() {
             if line.trim().is_empty() {
@@ -1216,14 +1223,28 @@ mod tests {
                 ContinuityCommand::ClearPairings => 11,
                 ContinuityCommand::DumpDiag => 12,
                 ContinuityCommand::ConnectSession { .. } => 13,
+                ContinuityCommand::SetNavSplit { .. } => 14,
             };
             seen[slot] = true;
             count += 1;
         }
-        assert_eq!(count, 24);
+        assert_eq!(count, 26);
         assert!(
             seen.iter().all(|&b| b),
-            "every one of the 14 v1 command variants must be covered in golden fixture: {seen:?}"
+            "every one of the 15 v1 command variants must be covered in golden fixture: {seen:?}"
+        );
+
+        // Verify optional `hold` defaults cleanly to `false` for backward-compatible senders.
+        let omitted = ContinuityEnvelope::from_ndjson_line(
+            r#"{"v":1,"ts_ms":1027,"cmd":{"type":"set_nav_split","enabled":true}}"#,
+        )
+        .expect("set_nav_split without hold must parse");
+        assert_eq!(
+            omitted.body,
+            ContinuityMessage::Command(ContinuityCommand::SetNavSplit {
+                enabled: true,
+                hold: false,
+            })
         );
     }
 

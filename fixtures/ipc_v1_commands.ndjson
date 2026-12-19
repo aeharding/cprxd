@@ -22,3 +22,5 @@
 {"v":1,"ts_ms":1022,"cmd":{"type":"dump_diag"}}
 {"v":1,"ts_ms":1023,"cmd":{"type":"connect_session"}}
 {"v":1,"ts_ms":1024,"cmd":{"type":"connect_session","bt_mac":"02:00:00:00:00:01"}}
+{"v":1,"ts_ms":1025,"cmd":{"type":"set_nav_split","enabled":true,"hold":false}}
+{"v":1,"ts_ms":1026,"cmd":{"type":"set_nav_split","enabled":true,"hold":true}}

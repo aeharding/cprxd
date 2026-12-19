@@ -274,6 +274,9 @@ fn decode_single_aac_au(
 }
 
 /// Unified stateful downlink RTP audio decoder (L16 BE PCM, AAC-LC raw/RFC 3640 AU, or Opus RFC 6716).
+///
+/// All Opus streams (16 kHz, 24 kHz, or 48 kHz wire format) are decoded natively at `48,000 Hz` so
+/// RFC 6716's built-in high-order SILK/CELT resampler eliminates linear upsampling aliasing.
 pub enum DownlinkDecoder {
     L16Be,
     AacLc {
@@ -282,10 +285,14 @@ pub enum DownlinkDecoder {
     },
     Opus {
         dec: Box<OpusDecoder>,
-        spf: usize,
+        channels: usize,
+        plc_spf: usize,
         max_frame_size: usize,
     },
 }
+
+/// Native Opus downlink decode output sample rate (48 kHz matches the ALSA mixer directly).
+pub const OPUS_NATIVE_DECODE_RATE_HZ: u32 = 48_000;
 
 impl DownlinkDecoder {
     pub fn new(spec: AudioFormatSpec, spf: u32) -> Result<Self, String> {
@@ -310,23 +317,46 @@ impl DownlinkDecoder {
                 })
             }
             AudioCodecKind::Opus => {
-                let sr = match spec.sample_rate {
-                    16_000 | 24_000 | 48_000 => spec.sample_rate as i32,
-                    _ => 48_000,
-                };
+                let sr = OPUS_NATIVE_DECODE_RATE_HZ as i32;
                 let ch = usize::from(spec.channels.clamp(1, 2));
                 let dec = OpusDecoder::new(sr, ch).map_err(|e| format!("Opus dec init: {e:?}"))?;
-                let default_spf = (sr as usize) / 50; // 20 ms
-                let frame_spf = if spf > 0 { spf as usize } else { default_spf }.clamp(120, 2880);
-                // Always size Opus decode capacity for up to max RFC 6716 60 ms packets
-                // so 48 kHz (960/1920/2880) or omitted `spf` never triggers `BufferTooSmall`.
-                let max_frame_size = ((sr as usize * 60) / 1000).max(frame_spf);
+                // Scale advertised `spf` (expressed at negotiated wire `spec.sample_rate`) to 48 kHz,
+                // defaulting to 960 frames (20 ms @ 48 kHz) when `spf == 0`.
+                let default_spf = (OPUS_NATIVE_DECODE_RATE_HZ as usize) / 50; // 960 (20 ms)
+                let scaled_spf = if spf > 0 {
+                    let wire_sr = u64::from(spec.sample_rate.max(8_000));
+                    let raw = (u64::from(spf).saturating_mul(u64::from(OPUS_NATIVE_DECODE_RATE_HZ))
+                        / wire_sr) as usize;
+                    // Opus PLC requires a multiple of 2.5 ms (120 frames @ 48 kHz).
+                    if (120..=2_880).contains(&raw) && raw.is_multiple_of(120) {
+                        raw
+                    } else {
+                        default_spf
+                    }
+                } else {
+                    default_spf
+                };
+                // Always size Opus decode capacity for up to max RFC 6716 60 ms packets (2880 @ 48 kHz)
+                // so 20/40/60 ms frames or omitted `spf` never trigger `BufferTooSmall`.
+                let max_frame_size =
+                    ((OPUS_NATIVE_DECODE_RATE_HZ as usize * 60) / 1000).max(scaled_spf);
                 Ok(Self::Opus {
                     dec: Box::new(dec),
-                    spf: frame_spf,
+                    channels: ch,
+                    plc_spf: scaled_spf,
                     max_frame_size,
                 })
             }
+        }
+    }
+
+    /// Returns the actual PCM output sample rate produced by [`Self::decode`] and [`Self::decode_plc`].
+    ///
+    /// Opus always decodes natively at `48,000 Hz` regardless of negotiated wire rate (`16/24/48 kHz`).
+    pub const fn output_sample_rate(&self, spec: AudioFormatSpec) -> u32 {
+        match self {
+            Self::Opus { .. } => OPUS_NATIVE_DECODE_RATE_HZ,
+            Self::L16Be | Self::AacLc { .. } => spec.sample_rate,
         }
     }
 
@@ -369,27 +399,38 @@ impl DownlinkDecoder {
             }
             Self::Opus {
                 dec,
+                channels,
+                plc_spf,
                 max_frame_size,
-                ..
             } => {
                 out.clear();
-                out.resize((*max_frame_size) * 2, 0);
+                out.resize((*max_frame_size) * (*channels), 0);
                 let n = dec
                     .decode_s16(payload, *max_frame_size, out)
                     .map_err(|e| format!("Opus decode error: {e:?}"))?;
-                out.truncate(n);
+                // Track live decoded packet duration at 48 kHz so PLC matches 20/40/60 ms frames.
+                if (120..=2_880).contains(&n) && n.is_multiple_of(120) {
+                    *plc_spf = n;
+                }
+                out.truncate(n * (*channels));
                 Ok(())
             }
         }
     }
 
-    /// Generates one packet-loss concealment frame (supported natively on Opus).
+    /// Generates one packet-loss concealment frame (supported natively at 48 kHz on Opus).
     pub fn decode_plc(&mut self, out: &mut Vec<i16>) -> bool {
-        if let Self::Opus { dec, spf, .. } = self {
+        if let Self::Opus {
+            dec,
+            channels,
+            plc_spf,
+            ..
+        } = self
+        {
             out.clear();
-            out.resize((*spf).max(960) * 2, 0);
-            if let Ok(n) = dec.decode_s16(&[], *spf, out) {
-                out.truncate(n);
+            out.resize((*plc_spf) * (*channels), 0);
+            if let Ok(n) = dec.decode_s16(&[], *plc_spf, out) {
+                out.truncate(n * (*channels));
                 return true;
             }
         }
@@ -616,29 +657,67 @@ mod tests {
     }
 
     #[test]
-    fn opus_20ms_mono_encode_decode_and_plc_roundtrip() {
-        let spec = AudioFormatSpec::from_airplay_mask(1 << 29).unwrap();
-        assert_eq!(spec.codec, AudioCodecKind::Opus);
-        assert_eq!(spec.sample_rate, 24_000);
-        assert_eq!(spec.channels, 1);
+    fn opus_16k_and_24k_decode_natively_at_48khz_with_plc_roundtrip() {
+        // 1) 16 kHz Opus (AltAudio 101 nav voice, `format=0x10000000`, `spf=0` and `spf=320`)
+        let spec16 = AudioFormatSpec::from_airplay_mask(1 << 28).unwrap();
+        assert_eq!(spec16.codec, AudioCodecKind::Opus);
+        assert_eq!(spec16.sample_rate, 16_000);
+        assert_eq!(spec16.channels, 1);
 
-        let mut enc = UplinkEncoder::new(spec, 480).unwrap();
-        let mut dec = DownlinkDecoder::new(spec, 480).unwrap();
+        let mut enc16 = UplinkEncoder::new(spec16, 320).unwrap();
+        let mut dec16 = DownlinkDecoder::new(spec16, 0).unwrap();
+        assert_eq!(dec16.output_sample_rate(spec16), 48_000);
 
-        let pcm: Vec<i16> = (0..480)
-            .map(|i| ((i as f32 * 0.15).sin() * 12000.0) as i16)
+        let pcm16: Vec<i16> = (0..320)
+            .map(|i| ((i as f32 * 0.25).sin() * 12_000.0) as i16)
             .collect();
-        let mut pkt = Vec::new();
-        enc.encode(&pcm, &mut pkt).unwrap();
-        assert!(!pkt.is_empty() && pkt.len() < 200);
+        let mut pkt16 = Vec::new();
+        enc16.encode(&pcm16, &mut pkt16).unwrap();
+        assert!(!pkt16.is_empty() && pkt16.len() < 200);
 
         let mut out = Vec::new();
-        dec.decode(&pkt, &mut out).unwrap();
-        assert_eq!(out.len(), 480);
+        dec16.decode(&pkt16, &mut out).unwrap();
+        assert_eq!(
+            out.len(),
+            960,
+            "16 kHz 20 ms Opus packet must decode natively to 960 samples @ 48 kHz"
+        );
+        assert!(dec16.decode_plc(&mut out));
+        assert_eq!(
+            out.len(),
+            960,
+            "16 kHz Opus PLC must emit 960 samples @ 48 kHz"
+        );
 
-        // Native Opus PLC on lost packet
-        assert!(dec.decode_plc(&mut out));
-        assert_eq!(out.len(), 480);
+        // 2) 24 kHz Opus (Siri voice, `format=0x20000000`, `spf=480`)
+        let spec24 = AudioFormatSpec::from_airplay_mask(1 << 29).unwrap();
+        assert_eq!(spec24.codec, AudioCodecKind::Opus);
+        assert_eq!(spec24.sample_rate, 24_000);
+        assert_eq!(spec24.channels, 1);
+
+        let mut enc24 = UplinkEncoder::new(spec24, 480).unwrap();
+        let mut dec24 = DownlinkDecoder::new(spec24, 480).unwrap();
+        assert_eq!(dec24.output_sample_rate(spec24), 48_000);
+
+        let pcm24: Vec<i16> = (0..480)
+            .map(|i| ((i as f32 * 0.15).sin() * 12_000.0) as i16)
+            .collect();
+        let mut pkt24 = Vec::new();
+        enc24.encode(&pcm24, &mut pkt24).unwrap();
+        assert!(!pkt24.is_empty() && pkt24.len() < 200);
+
+        dec24.decode(&pkt24, &mut out).unwrap();
+        assert_eq!(
+            out.len(),
+            960,
+            "24 kHz 20 ms Opus packet must decode natively to 960 samples @ 48 kHz"
+        );
+        assert!(dec24.decode_plc(&mut out));
+        assert_eq!(
+            out.len(),
+            960,
+            "24 kHz Opus PLC must emit 960 samples @ 48 kHz"
+        );
     }
 
     #[test]

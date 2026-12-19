@@ -509,6 +509,23 @@ mod tests {
             sr.get("audioOutputFormats").and_then(Plist::as_u64),
             Some(expected_sr)
         );
+        let alt_101 = fmts
+            .iter()
+            .find(|f| {
+                f.get("type").and_then(Plist::as_u64) == Some(101)
+                    && f.get("audioType").and_then(Plist::as_str) == Some("default")
+            })
+            .expect("AltAudio 101 default entry must be present");
+        let expected_alt = FMT_PCM_48000_STEREO
+            | FMT_PCM_44100_STEREO
+            | FMT_OPUS_16000_MONO
+            | FMT_OPUS_24000_MONO
+            | FMT_OPUS_48000_MONO;
+        assert_eq!(
+            alt_101.get("audioOutputFormats").and_then(Plist::as_u64),
+            Some(expected_alt),
+            "AltAudio 101 must advertise 16/24/48 kHz Opus alongside 44.1/48 kHz PCM"
+        );
         assert_eq!(
             dec.get("audioLatencies")
                 .and_then(Plist::as_array)
