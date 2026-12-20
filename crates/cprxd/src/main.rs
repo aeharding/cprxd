@@ -26,7 +26,10 @@ use cprx_mfi::MfiProvider;
 use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
 #[cfg(target_os = "linux")]
 use cprx_rtsp::mdns::MdnsServiceConfig;
-use cprx_rtsp::netinfo::{parse_mac_str, query_iface};
+use cprx_rtsp::netinfo::{
+    DEFAULT_FALLBACK_MAC, format_mac_upper_colon, parse_mac_str, read_iface_index_sysfs,
+    read_iface_mac_sysfs,
+};
 use cprx_rtsp::server::{ActiveSessionControl, spawn_rtsp_server};
 use session::{
     DaemonMixerCallbacks, DaemonRtspCallbacks, HidBridgeSink, SharedRuntimeState,
@@ -383,15 +386,17 @@ fn main() -> ExitCode {
         }
     };
 
-    // Start MFi 2.0C GPIO wake + I2C cert read IN PARALLEL with RTSP, mDNS, and BlueZ!
+    // Start MFi 2.0C GPIO wake + I2C cert read IN PARALLEL with BT, RTSP, and mDNS!
     let mfi = init_mfi_provider_async(&cfg);
-    let iface_info = query_iface(&cfg.iface);
+    // Resolve interface MAC strictly lock-free from sysfs (`/sys/class/net/<iface>/address`)
+    // — ZERO `ioctl(SIOCGIFADDR)` / Linux `rtnl_lock()` stall while wireless AP firmware comes up!
+    let iface_mac = read_iface_mac_sysfs(&cfg.iface).unwrap_or(DEFAULT_FALLBACK_MAC);
     let wifi_bssid = cfg
         .bssid
         .as_deref()
         .and_then(parse_mac_str)
-        .unwrap_or(iface_info.mac);
-    let wifi_mac_upper = iface_info.mac_upper_colon();
+        .unwrap_or(iface_mac);
+    let wifi_mac_upper = format_mac_upper_colon(iface_mac);
     let bt_mac_upper = cfg.bt_mac.clone().unwrap_or_else(|| wifi_mac_upper.clone());
     let bt_mac_bytes = parse_mac(&bt_mac_upper).unwrap_or(wifi_bssid);
 
@@ -625,13 +630,14 @@ fn main() -> ExitCode {
         );
     }
 
-    // 2. Start AirPlay CarPlay RTSP/1.0 TCP server on [::]:7000
+    // 2. Start AirPlay CarPlay RTSP/1.0 TCP server on [::]:7000 (lock-free sysfs ifindex, zero rtnl_lock!)
+    let iface_index = read_iface_index_sysfs(&cfg.iface);
     let rtsp_cb = Arc::new(DaemonRtspCallbacks {
         state: Arc::clone(&state),
     });
     if let Err(e) = spawn_rtsp_server(
         cfg.rtsp_port,
-        iface_info.if_index,
+        iface_index,
         Arc::clone(&store),
         mfi.clone(),
         rtsp_cb,
@@ -650,8 +656,8 @@ fn main() -> ExitCode {
         let invite_logged_c = Arc::clone(&invite_logged);
         let state_for_inviter = Arc::clone(&state);
         let inviter = CarPlayCtrlInviter::spawn(
-            iface_info.mac,
-            iface_info.if_index,
+            iface_mac,
+            iface_index,
             session_ctl.clone(),
             Arc::clone(&stop),
             move || {

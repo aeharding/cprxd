@@ -20,13 +20,14 @@ pub const POST_WIFI_CREDS_MAX_CLOSE_DELAY: Duration = Duration::from_millis(450)
 /// Safety cap for the post-`WifiCredentialsSent` handoff thread awaiting RFCOMM close before
 /// calling `MGMT_OP_DISCONNECT` / BlueZ `Device1.Disconnect()` (slightly above `POST_WIFI_CREDS_MAX_CLOSE_DELAY`).
 pub const POST_WIFI_CREDS_CLOSE_WAIT_CAP: Duration = Duration::from_millis(550);
-/// Fast initial cadence for re-sending the 6-byte `IAP2_DETECT` probe during the first 500 ms
-/// (minimizes quantization slack while iOS `accessoryd` creates its `[Bluetooth]` endpoint).
-pub const IAP2_DETECT_FAST_RETRY_INTERVAL: Duration = Duration::from_millis(40);
-/// Window during which [`IAP2_DETECT_FAST_RETRY_INTERVAL`] applies before relaxing to 100 ms.
+/// Initial cadence for re-sending the 6-byte `IAP2_DETECT` probe during the first 500 ms.
+/// Spaced to `180 ms` (only ~4 probes across a 750 ms peer wakeup window) so we never queue a
+/// 15-frame Detect backlog in the peer's RFCOMM RX buffer that delays `iAP2_LINK SYNC+ACK`.
+pub const IAP2_DETECT_FAST_RETRY_INTERVAL: Duration = Duration::from_millis(180);
+/// Window during which [`IAP2_DETECT_FAST_RETRY_INTERVAL`] applies before relaxing to 200 ms.
 pub const IAP2_DETECT_FAST_WINDOW: Duration = Duration::from_millis(500);
 /// Steady cadence for re-sending `IAP2_DETECT` after [`IAP2_DETECT_FAST_WINDOW`].
-pub const IAP2_DETECT_RETRY_INTERVAL: Duration = Duration::from_millis(100);
+pub const IAP2_DETECT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Returns the active `IAP2_DETECT` retry interval for `elapsed_since_detect_start`.
 #[inline]
@@ -216,7 +217,8 @@ where
             }
         }
 
-        // Retry iAP2 detect fast (40 ms for first 500 ms, then 100 ms) while waiting for peer echo
+        // Retry iAP2 detect calmly (180 ms for first 500 ms, then 200 ms) so we never flood the
+        // peer's RFCOMM RX queue while waiting for `IAP2_DETECT` echo.
         if link.phase() == LinkPhase::Detecting
             && last_detect.elapsed() >= detect_retry_interval(detect_started_at.elapsed())
         {
@@ -250,15 +252,35 @@ mod tests {
     fn post_wifi_creds_rfcomm_close_waits_for_ack_and_bounds_timeout() {
         assert_eq!(POST_WIFI_CREDS_ACKED_CLOSE_DELAY, Duration::from_millis(15));
         assert_eq!(POST_WIFI_CREDS_MAX_CLOSE_DELAY, Duration::from_millis(450));
-        assert_eq!(IAP2_DETECT_FAST_RETRY_INTERVAL, Duration::from_millis(40));
-        assert_eq!(IAP2_DETECT_RETRY_INTERVAL, Duration::from_millis(100));
+        assert_eq!(IAP2_DETECT_FAST_RETRY_INTERVAL, Duration::from_millis(180));
+        assert_eq!(IAP2_DETECT_RETRY_INTERVAL, Duration::from_millis(200));
         assert_eq!(
             detect_retry_interval(Duration::from_millis(100)),
-            Duration::from_millis(40)
+            Duration::from_millis(180)
+        );
+        assert_eq!(
+            detect_retry_interval(Duration::from_millis(499)),
+            Duration::from_millis(180)
         );
         assert_eq!(
             detect_retry_interval(Duration::from_millis(500)),
-            Duration::from_millis(100)
+            Duration::from_millis(200)
+        );
+
+        // Simulate a 750 ms peer wakeup window: 1 immediate probe at t=0 + <= 4 retries (<= 5
+        // total frames, preventing the 15-frame RFCOMM RX queue storm that delayed SYNC+ACK).
+        let mut sent = 1usize; // t = 0
+        let mut last_ms = 0u64;
+        for now_ms in (20..=750).step_by(20) {
+            let iv_ms = detect_retry_interval(Duration::from_millis(now_ms)).as_millis() as u64;
+            if now_ms - last_ms >= iv_ms {
+                sent += 1;
+                last_ms = now_ms;
+            }
+        }
+        assert!(
+            (4..=5).contains(&sent),
+            "expected 4..=5 non-flooding IAP2_DETECT probes over 750 ms, got {sent}"
         );
         // Before 15 ms: stay open briefly even if ACKed so iOS absorbs 0x5703 cleanly.
         assert!(!should_close_after_wifi_creds(Duration::from_millis(10), 0));

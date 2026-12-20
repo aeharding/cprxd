@@ -411,6 +411,14 @@ where
     }
 }
 
+/// Returns `true` when `spawn_rfcomm_worker` should persist `peer_mac` to `bt-last.txt` after
+/// spawning the `cprx-iap2-bt` thread. Skipped on the direct-RFCOMM cold-boot fast path (which
+/// just read `peer_mac` verbatim from `bt-last.txt`) and for invalid or all-zero MACs.
+#[inline]
+pub fn should_persist_bt_last(persist_bt_last: bool, peer_mac: &str) -> bool {
+    persist_bt_last && parse_mac(peer_mac).is_some_and(|m| m != [0u8; 6])
+}
+
 /// Steady-state retry interval when polling for `/run/dbus/system_bus_socket` or `org.bluez`
 /// after the initial startup fast-poll window (calm backoff when BlueZ is absent).
 pub const DBUS_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
@@ -1883,6 +1891,7 @@ pub mod dbus_impl {
     fn spawn_rfcomm_worker(
         fd: RawFd,
         peer_mac: String,
+        persist_bt_last: bool,
         cfg: &BluezConfig,
         adapter_mac_state: &Arc<Mutex<(String, [u8; 6])>>,
         last_connected_mac: &Arc<Mutex<Option<String>>>,
@@ -1895,17 +1904,10 @@ pub mod dbus_impl {
         // Caller must have already claimed `active_rfcomm` via `compare_exchange(false, true)`.
         let active_guard = AtomicFlagResetGuard(Arc::clone(active_rfcomm));
 
-        if parse_mac(&peer_mac).is_some() && peer_mac != "00:00:00:00:00:00" {
-            if let Err(e) = write_bt_last(&cfg.bt_cache_path, &peer_mac)
-                && !is_read_only_fs_err(&e)
-            {
-                on_status(BtStatusEvent::Error(format!(
-                    "write bt_last cache failed: {e}"
-                )));
-            }
-            if let Ok(mut g) = last_connected_mac.lock() {
-                *g = Some(peer_mac.clone());
-            }
+        if parse_mac(&peer_mac).is_some_and(|m| m != [0u8; 6])
+            && let Ok(mut g) = last_connected_mac.lock()
+        {
+            *g = Some(peer_mac.clone());
         }
         on_status(BtStatusEvent::AclConnected {
             peer_mac: peer_mac.clone(),
@@ -1934,10 +1936,13 @@ pub mod dbus_impl {
             enable_call_state: false,
         };
 
+        let peer_mac_for_cache = peer_mac.clone();
         let mfi_t = Arc::clone(mfi);
         let stop_t = Arc::clone(stop);
         let on_status_t = Arc::clone(on_status);
         let pager_t = Arc::clone(pager);
+        // Spawn `cprx-iap2-bt` BEFORE any persistent `bt-last.txt` disk I/O so `iAP2_DETECT #1`
+        // hits the wire in < 1 ms even if storage is mid-remount or FTL-busy.
         if let Err(e) = thread::Builder::new()
             .name("cprx-iap2-bt".into())
             .spawn(move || {
@@ -1973,6 +1978,16 @@ pub mod dbus_impl {
             // `_active_guard` dropped automatically here on spawn failure
             on_status(BtStatusEvent::Error(format!(
                 "spawn cprx-iap2-bt thread failed: {e}"
+            )));
+            return;
+        }
+
+        if super::should_persist_bt_last(persist_bt_last, &peer_mac_for_cache)
+            && let Err(e) = write_bt_last(&cfg.bt_cache_path, &peer_mac_for_cache)
+            && !is_read_only_fs_err(&e)
+        {
+            on_status(BtStatusEvent::Error(format!(
+                "write bt_last cache failed: {e}"
             )));
         }
     }
@@ -2107,9 +2122,11 @@ pub mod dbus_impl {
                     channel,
                     outcome: "connected".into(),
                 });
+                // `peer_mac` was just read verbatim from `bt-last.txt` above: skip redundant disk I/O!
                 spawn_rfcomm_worker(
                     fd,
                     peer_mac,
+                    false,
                     &cfg,
                     &adapter_mac_state,
                     &last_connected_mac,
@@ -2718,6 +2735,7 @@ pub mod dbus_impl {
                                     spawn_rfcomm_worker(
                                         dup_fd,
                                         peer_mac,
+                                        true,
                                         &cfg_c,
                                         &adapter_mac_c,
                                         &last_mac_c,
@@ -3070,6 +3088,7 @@ pub mod dbus_impl {
                                                     spawn_rfcomm_worker(
                                                         fd,
                                                         peer_mac.clone(),
+                                                        true,
                                                         &cfg_w,
                                                         &adapter_mac_w,
                                                         &last_mac_w,
@@ -3854,6 +3873,13 @@ mod tests {
         assert!(late_bluez_suppress_wait_or_page(false, true));
         assert!(late_bluez_suppress_wait_or_page(true, true));
         assert!(!late_bluez_suppress_wait_or_page(false, false));
+
+        // Direct-RFCOMM boot fast path skips redundant bt-last.txt disk write while BlueZ
+        // connects persist valid non-zero peer MACs after spawning `cprx-iap2-bt`.
+        assert!(!should_persist_bt_last(false, "58:E2:8F:45:90:A9"));
+        assert!(!should_persist_bt_last(true, "00:00:00:00:00:00"));
+        assert!(!should_persist_bt_last(true, "not-a-mac"));
+        assert!(should_persist_bt_last(true, "58:E2:8F:45:90:A9"));
     }
 
     #[test]

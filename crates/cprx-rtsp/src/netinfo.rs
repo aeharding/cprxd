@@ -5,6 +5,17 @@ use std::ffi::CString;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+/// Fallback locally-administered MAC used only if sysfs `/sys/class/net/<iface>/address` is unavailable.
+pub const DEFAULT_FALLBACK_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+
+/// Formats a 6-byte MAC address as uppercase colon-separated hex (`AA:BB:CC:DD:EE:FF`).
+pub fn format_mac_upper_colon(mac: [u8; 6]) -> String {
+    format!(
+        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
+        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
+    )
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IfaceNetInfo {
     pub iface: String,
@@ -17,10 +28,7 @@ pub struct IfaceNetInfo {
 
 impl IfaceNetInfo {
     pub fn mac_upper_colon(&self) -> String {
-        format!(
-            "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-            self.mac[0], self.mac[1], self.mac[2], self.mac[3], self.mac[4], self.mac[5]
-        )
+        format_mac_upper_colon(self.mac)
     }
 
     pub fn ipv4_subnet(&self) -> Option<(Ipv4Addr, Ipv4Addr)> {
@@ -78,16 +86,52 @@ pub fn parse_mac_str(s: &str) -> Option<[u8; 6]> {
     Some(out)
 }
 
-pub fn query_iface(iface: &str) -> IfaceNetInfo {
-    let if_index = CString::new(iface)
-        .ok()
-        .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) })
-        .unwrap_or(0);
+fn is_safe_iface_name(iface: &str) -> bool {
+    !iface.is_empty()
+        && !iface.contains('/')
+        && !iface.contains('\0')
+        && iface != "."
+        && iface != ".."
+}
 
-    let mac = fs::read_to_string(format!("/sys/class/net/{iface}/address"))
+/// Parses a non-zero interface index from Linux `/sys/class/net/<iface>/ifindex` content.
+pub fn parse_sysfs_ifindex(content: &str) -> Option<u32> {
+    content.trim().parse::<u32>().ok().filter(|&idx| idx > 0)
+}
+
+/// Lock-free read of an interface's 6-byte hardware MAC from `/sys/class/net/<iface>/address`.
+/// Never calls `ioctl(SIOCGIFADDR)` and therefore never blocks on Linux `rtnl_lock()` during
+/// concurrent wireless driver `IFF_UP` firmware bring-up.
+pub fn read_iface_mac_sysfs(iface: &str) -> Option<[u8; 6]> {
+    if !is_safe_iface_name(iface) {
+        return None;
+    }
+    fs::read_to_string(format!("/sys/class/net/{iface}/address"))
         .ok()
         .and_then(|s| parse_mac_str(&s))
-        .unwrap_or([0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+}
+
+/// Lock-free read of an interface's numeric index from `/sys/class/net/<iface>/ifindex`,
+/// falling back to POSIX `if_nametoindex()` only when sysfs is unavailable.
+pub fn read_iface_index_sysfs(iface: &str) -> u32 {
+    if !is_safe_iface_name(iface) {
+        return 0;
+    }
+    if let Some(idx) = fs::read_to_string(format!("/sys/class/net/{iface}/ifindex"))
+        .ok()
+        .and_then(|s| parse_sysfs_ifindex(&s))
+    {
+        return idx;
+    }
+    CString::new(iface)
+        .ok()
+        .map(|c| unsafe { libc::if_nametoindex(c.as_ptr()) })
+        .unwrap_or(0)
+}
+
+pub fn query_iface(iface: &str) -> IfaceNetInfo {
+    let if_index = read_iface_index_sysfs(iface);
+    let mac = read_iface_mac_sysfs(iface).unwrap_or(DEFAULT_FALLBACK_MAC);
 
     let ipv6_link_local = fs::read_to_string("/proc/net/if_inet6")
         .ok()
@@ -177,5 +221,31 @@ fe80000000000000021122fffe334457 04 40 20 80 wlan1
         assert_eq!(idx, 4);
         assert_eq!(ip.segments()[0], 0xfe80);
         assert_eq!(ip.segments()[7], 0x4457);
+    }
+
+    #[test]
+    fn parses_sysfs_mac_and_ifindex_and_rejects_invalid_inputs() {
+        assert_eq!(
+            parse_mac_str("02:11:22:aa:bb:cc\n"),
+            Some([0x02, 0x11, 0x22, 0xAA, 0xBB, 0xCC])
+        );
+        assert_eq!(
+            format_mac_upper_colon([0x02, 0x11, 0x22, 0xAA, 0xBB, 0xCC]),
+            "02:11:22:AA:BB:CC"
+        );
+        assert_eq!(parse_mac_str("02:11:22:aa:bb"), None);
+        assert_eq!(parse_mac_str("zz:11:22:aa:bb:cc"), None);
+
+        assert_eq!(parse_sysfs_ifindex("3\n"), Some(3));
+        assert_eq!(parse_sysfs_ifindex(" 12 \r\n"), Some(12));
+        assert_eq!(parse_sysfs_ifindex("0\n"), None);
+        assert_eq!(parse_sysfs_ifindex("-1\n"), None);
+        assert_eq!(parse_sysfs_ifindex(""), None);
+        assert_eq!(parse_sysfs_ifindex("abc"), None);
+
+        assert_eq!(read_iface_mac_sysfs(""), None);
+        assert_eq!(read_iface_mac_sysfs("../etc"), None);
+        assert_eq!(read_iface_index_sysfs(""), 0);
+        assert_eq!(read_iface_index_sysfs("../etc"), 0);
     }
 }
