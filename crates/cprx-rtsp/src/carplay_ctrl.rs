@@ -55,6 +55,10 @@ pub const CTRL_CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
 /// opening the RTSP connection.
 pub const INVITE_OK_COOLDOWN: Duration = Duration::from_millis(2500);
 
+/// Bounded duration for keeping a per-port `ECONNREFUSED` tombstone so stale mDNS echoes of a
+/// closed ephemeral port cannot re-trigger retries while still allowing cleanup or rare port reuse.
+pub const STALE_PORT_TOMBSTONE_TTL: Duration = Duration::from_secs(10);
+
 const MAX_TRACKED_FAILED_IPS: usize = 16;
 
 fn classify_usable_addr(ip: IpAddr, port: u16, if_index: u32) -> Option<(u8, SocketAddr)> {
@@ -139,6 +143,7 @@ pub fn prioritized_peer_addrs(peer: &CarPlayCtrlPeer, if_index: u32) -> Vec<Sock
 struct InviteErr {
     message: String,
     unreachable: bool,
+    refused: bool,
 }
 
 fn is_unreachable_io_err(e: &std::io::Error) -> bool {
@@ -153,6 +158,15 @@ fn is_unreachable_io_err(e: &std::io::Error) -> bool {
 
 fn is_unreachable_errno(errno: libc::c_int) -> bool {
     matches!(errno, libc::ENETUNREACH | libc::EHOSTUNREACH)
+}
+
+fn is_refused_io_err(e: &std::io::Error) -> bool {
+    e.kind() == std::io::ErrorKind::ConnectionRefused
+        || e.raw_os_error() == Some(libc::ECONNREFUSED)
+}
+
+fn is_refused_errno(errno: libc::c_int) -> bool {
+    errno == libc::ECONNREFUSED
 }
 
 /// Splits `candidates` into sequential parallel-race batches of up to 2 addresses, always pairing
@@ -242,6 +256,7 @@ fn start_nonblocking_tcp_connect(addr: SocketAddr) -> Result<(RawFd, bool), Invi
         return Err(InviteErr {
             message: format!("socket {addr}: {e}"),
             unreachable: is_unreachable_io_err(&e),
+            refused: false,
         });
     }
     #[cfg(not(target_os = "linux"))]
@@ -276,6 +291,7 @@ fn start_nonblocking_tcp_connect(addr: SocketAddr) -> Result<(RawFd, bool), Invi
     Err(InviteErr {
         message: format!("connect {addr}: {err}"),
         unreachable: is_unreachable_io_err(&err),
+        refused: is_refused_io_err(&err),
     })
 }
 
@@ -357,6 +373,7 @@ where
                             timeout.as_millis()
                         ),
                         unreachable: false,
+                        refused: false,
                     },
                 ));
             }
@@ -384,6 +401,7 @@ where
                     InviteErr {
                         message: format!("poll {}: {err}", p.addr),
                         unreachable: false,
+                        refused: false,
                     },
                 ));
             }
@@ -442,6 +460,7 @@ where
                 InviteErr {
                     message: format!("connect {addr}: {io_e}"),
                     unreachable: is_unreachable_errno(err_code),
+                    refused: grc == 0 && is_refused_errno(so_err),
                 },
             ));
             pending.remove(idx);
@@ -468,6 +487,7 @@ fn send_invite_on_stream(
     stream.write_all(&req).map_err(|e| InviteErr {
         message: format!("write invite {addr}: {e}"),
         unreachable: false,
+        refused: false,
     })?;
     let _ = stream.flush();
 
@@ -507,6 +527,7 @@ fn send_connect_invite_classified(
         TcpStream::connect_timeout(&addr, CTRL_CONNECT_TIMEOUT).map_err(|e| InviteErr {
             message: format!("connect {addr}: {e}"),
             unreachable: is_unreachable_io_err(&e),
+            refused: is_refused_io_err(&e),
         })?;
     send_invite_on_stream(stream, addr, port, receiver_mac)
 }
@@ -542,6 +563,8 @@ struct PeerRecord {
     preferred_ip: Option<IpAddr>,
     demoted_ips: Vec<IpAddr>,
     unreachable_ips: Vec<IpAddr>,
+    refused_ips: Vec<IpAddr>,
+    stale_since: Option<Instant>,
     last_invite_ok_at: Option<Instant>,
 }
 
@@ -557,11 +580,19 @@ fn push_bounded_unique(list: &mut Vec<IpAddr>, ip: IpAddr) {
 struct AttemptOutcome<'a> {
     attempted_port: u16,
     succeeded_ip: Option<IpAddr>,
+    connected_any: bool,
     got_200: bool,
     unreachable_ips: &'a [IpAddr],
+    refused_ips: &'a [IpAddr],
     failed_ips: &'a [IpAddr],
     aborted_by_state: bool,
     now: Instant,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct RecordOutcome {
+    remove_key: bool,
+    stale_port_evicted: bool,
 }
 
 impl PeerRecord {
@@ -574,18 +605,37 @@ impl PeerRecord {
             preferred_ip: None,
             demoted_ips: Vec::new(),
             unreachable_ips: Vec::new(),
+            refused_ips: Vec::new(),
+            stale_since: None,
             last_invite_ok_at: None,
         }
     }
 
+    fn is_excluded_on_port(&self, ip: &IpAddr) -> bool {
+        self.unreachable_ips.contains(ip) || self.refused_ips.contains(ip)
+    }
+
     fn candidates(&self, if_index: u32) -> Vec<SocketAddr> {
+        let mut excluded = Vec::with_capacity(self.unreachable_ips.len() + self.refused_ips.len());
+        excluded.extend_from_slice(&self.unreachable_ips);
+        for &ip in &self.refused_ips {
+            if !excluded.contains(&ip) {
+                excluded.push(ip);
+            }
+        }
         ordered_peer_addrs(
             &self.peer,
             if_index,
             self.preferred_ip,
             &self.demoted_ips,
-            &self.unreachable_ips,
+            &excluded,
         )
+    }
+
+    fn has_usable_remaining_addr(&self) -> bool {
+        self.peer.addrs.iter().any(|&ip| {
+            classify_usable_addr(ip, self.peer.port, 0).is_some() && !self.is_excluded_on_port(&ip)
+        })
     }
 
     fn on_refresh(&mut self, peer: CarPlayCtrlPeer, now: Instant) {
@@ -596,6 +646,8 @@ impl PeerRecord {
             self.preferred_ip = None;
             self.demoted_ips.clear();
             self.unreachable_ips.clear();
+            self.refused_ips.clear();
+            self.stale_since = None;
             self.last_invite_ok_at = None;
             self.consecutive_errors = 0;
             self.next_try = now;
@@ -605,13 +657,18 @@ impl PeerRecord {
             classify_usable_addr(*ip, peer.port, 0).is_some()
                 && !self.peer.addrs.contains(ip)
                 && !self.demoted_ips.contains(ip)
-                && !self.unreachable_ips.contains(ip)
+                && !self.is_excluded_on_port(ip)
         });
         self.peer = peer;
-        if !self.unreachable_ips.is_empty() {
+        if !self.unreachable_ips.is_empty() || !self.refused_ips.is_empty() {
+            let unreach = &self.unreachable_ips;
+            let refused = &self.refused_ips;
             self.peer
                 .addrs
-                .retain(|ip| !self.unreachable_ips.contains(ip));
+                .retain(|ip| !unreach.contains(ip) && !refused.contains(ip));
+        }
+        if self.has_usable_remaining_addr() {
+            self.stale_since = None;
         }
         let recently_invited_ok = self
             .last_invite_ok_at
@@ -624,11 +681,18 @@ impl PeerRecord {
         }
     }
 
-    /// Applies the outcome of one invite pass for `outcome.attempted_port`. Returns `true` if this
-    /// peer has no remaining usable addresses and should be evicted from the map.
-    fn record_attempt_outcome(&mut self, outcome: AttemptOutcome<'_>) -> bool {
+    /// Applies the outcome of one invite pass for `outcome.attempted_port`.
+    ///
+    /// - When all candidates on this port failed with `ENETUNREACH`/`EHOSTUNREACH` (no refusals),
+    ///   signals `remove_key = true` so the dead entry is dropped immediately.
+    /// - When all reachable candidates failed with `ECONNREFUSED` (no timeouts/connect successes),
+    ///   evicts all refused candidates on this port, arms a bounded `STALE_PORT_TOMBSTONE_TTL`
+    ///   tombstone so stale mDNS echoes of the closed ephemeral port cannot re-trigger retries,
+    ///   and signals `stale_port_evicted = true` so the caller can issue one rate-limited mDNS
+    ///   browse query for the peer's new ephemeral port.
+    fn record_attempt_outcome(&mut self, outcome: AttemptOutcome<'_>) -> RecordOutcome {
         if self.peer.port != outcome.attempted_port {
-            return false;
+            return RecordOutcome::default();
         }
         for &ip in outcome.unreachable_ips {
             push_bounded_unique(&mut self.unreachable_ips, ip);
@@ -636,10 +700,16 @@ impl PeerRecord {
                 self.preferred_ip = None;
             }
         }
-        if !outcome.unreachable_ips.is_empty() {
-            self.peer
-                .addrs
-                .retain(|ip| !outcome.unreachable_ips.contains(ip));
+        for &ip in outcome.refused_ips {
+            push_bounded_unique(&mut self.refused_ips, ip);
+            if self.preferred_ip == Some(ip) {
+                self.preferred_ip = None;
+            }
+        }
+        if !outcome.unreachable_ips.is_empty() || !outcome.refused_ips.is_empty() {
+            self.peer.addrs.retain(|ip| {
+                !outcome.unreachable_ips.contains(ip) && !outcome.refused_ips.contains(ip)
+            });
         }
         for &ip in outcome.failed_ips {
             push_bounded_unique(&mut self.demoted_ips, ip);
@@ -651,14 +721,30 @@ impl PeerRecord {
             self.preferred_ip = Some(ok_ip);
             self.demoted_ips.retain(|&ip| ip != ok_ip);
             self.unreachable_ips.retain(|&ip| ip != ok_ip);
+            self.refused_ips.retain(|&ip| ip != ok_ip);
+            self.stale_since = None;
             if let Some(pos) = self.peer.addrs.iter().position(|&ip| ip == ok_ip) {
                 let ip = self.peer.addrs.remove(pos);
                 self.peer.addrs.insert(0, ip);
             }
         }
 
-        if self.peer.addrs.is_empty() {
-            return true;
+        if !self.has_usable_remaining_addr() {
+            let all_refused = !outcome.aborted_by_state
+                && !outcome.connected_any
+                && outcome.failed_ips.is_empty()
+                && !outcome.refused_ips.is_empty();
+            if all_refused {
+                self.stale_since = Some(outcome.now);
+                return RecordOutcome {
+                    remove_key: false,
+                    stale_port_evicted: true,
+                };
+            }
+            return RecordOutcome {
+                remove_key: true,
+                stale_port_evicted: false,
+            };
         }
         if outcome.got_200 {
             self.consecutive_errors = 0;
@@ -671,9 +757,11 @@ impl PeerRecord {
             self.consecutive_errors = self.consecutive_errors.saturating_add(1);
             self.next_try = outcome.now + delay;
         }
-        false
+        RecordOutcome::default()
     }
 }
+
+type StalePortCallback = Arc<dyn Fn(&str, u16) + Send + Sync>;
 
 /// Thread-safe handle feeding discovered `_carplay-ctrl._tcp` peers into the background inviter.
 #[derive(Clone)]
@@ -681,6 +769,7 @@ pub struct CarPlayCtrlInviter {
     peers: Arc<(Mutex<HashMap<String, PeerRecord>>, Condvar)>,
     iface_state: Arc<Mutex<([u8; 6], u32)>>,
     pause_until: Arc<Mutex<Option<Instant>>>,
+    on_stale_port: Arc<Mutex<Option<StalePortCallback>>>,
 }
 
 impl CarPlayCtrlInviter {
@@ -700,9 +789,11 @@ impl CarPlayCtrlInviter {
             Arc::new((Mutex::new(HashMap::new()), Condvar::new()));
         let iface_state = Arc::new(Mutex::new((receiver_mac, if_index)));
         let pause_until: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let on_stale_port: Arc<Mutex<Option<StalePortCallback>>> = Arc::new(Mutex::new(None));
         let peers_t = Arc::clone(&peers);
         let iface_t = Arc::clone(&iface_state);
         let pause_t = Arc::clone(&pause_until);
+        let stale_cb_t = Arc::clone(&on_stale_port);
 
         let _ = thread::Builder::new()
             .name("cprx-cp-ctrl".into())
@@ -727,14 +818,22 @@ impl CarPlayCtrlInviter {
                         .map(|g| *g)
                         .unwrap_or((receiver_mac, if_index));
 
-                    // Select any peer due for an invite attempt (prune peers unseen > 60 s)
+                    // Select any peer due for an invite attempt (prune peers unseen > 60 s and
+                    // expired stale-port tombstones > STALE_PORT_TOMBSTONE_TTL).
                     let due_peer: Option<(String, String, u16, Vec<SocketAddr>)> = {
                         let (lock, cv) = &*peers_t;
                         let Ok(mut map) = lock.lock() else {
                             break;
                         };
                         let now = Instant::now();
-                        map.retain(|_, rec| now.duration_since(rec.last_seen) < Duration::from_secs(60));
+                        map.retain(|_, rec| {
+                            let unseen_ok =
+                                now.saturating_duration_since(rec.last_seen) < Duration::from_secs(60);
+                            let tombstone_ok = rec.stale_since.is_none_or(|t| {
+                                now.saturating_duration_since(t) < STALE_PORT_TOMBSTONE_TTL
+                            });
+                            unseen_ok && tombstone_ok
+                        });
                         let found_key = map
                             .iter()
                             .find(|(_, rec)| {
@@ -757,8 +856,10 @@ impl CarPlayCtrlInviter {
                             continue;
                         }
                         let mut got_200 = false;
+                        let mut connected_any = false;
                         let mut succeeded_ip: Option<IpAddr> = None;
                         let mut unreachable_ips: Vec<IpAddr> = Vec::new();
+                        let mut refused_ips: Vec<IpAddr> = Vec::new();
                         let mut failed_ips: Vec<IpAddr> = Vec::new();
                         let mut aborted_by_state = false;
                         let should_abort_invite = || {
@@ -775,10 +876,13 @@ impl CarPlayCtrlInviter {
                             }
                             let record_failures = |errs: Vec<(SocketAddr, InviteErr)>,
                                                    unreachable: &mut Vec<IpAddr>,
+                                                   refused: &mut Vec<IpAddr>,
                                                    failed: &mut Vec<IpAddr>| {
                                 for (faddr, ferr) in errs {
                                     if ferr.unreachable {
                                         unreachable.push(faddr.ip());
+                                    } else if ferr.refused {
+                                        refused.push(faddr.ip());
                                     } else {
                                         failed.push(faddr.ip());
                                     }
@@ -798,9 +902,11 @@ impl CarPlayCtrlInviter {
                                     stream,
                                     failures,
                                 } => {
+                                    connected_any = true;
                                     record_failures(
                                         failures,
                                         &mut unreachable_ips,
+                                        &mut refused_ips,
                                         &mut failed_ips,
                                     );
                                     match send_invite_on_stream(stream, addr, peer_port, cur_mac) {
@@ -821,6 +927,8 @@ impl CarPlayCtrlInviter {
                                         Err(err) => {
                                             if err.unreachable {
                                                 unreachable_ips.push(addr.ip());
+                                            } else if err.refused {
+                                                refused_ips.push(addr.ip());
                                             } else {
                                                 failed_ips.push(addr.ip());
                                             }
@@ -835,6 +943,7 @@ impl CarPlayCtrlInviter {
                                     record_failures(
                                         failures,
                                         &mut unreachable_ips,
+                                        &mut refused_ips,
                                         &mut failed_ips,
                                     );
                                 }
@@ -842,6 +951,7 @@ impl CarPlayCtrlInviter {
                                     record_failures(
                                         failures,
                                         &mut unreachable_ips,
+                                        &mut refused_ips,
                                         &mut failed_ips,
                                     );
                                     aborted_by_state = true;
@@ -849,21 +959,38 @@ impl CarPlayCtrlInviter {
                                 }
                             }
                         }
+                        let mut stale_evicted = false;
                         let (lock, _) = &*peers_t;
                         if let Ok(mut map) = lock.lock() {
-                            let remove_key = map.get_mut(&key).is_some_and(|rec| {
-                                rec.record_attempt_outcome(AttemptOutcome {
-                                    attempted_port: peer_port,
-                                    succeeded_ip,
-                                    got_200,
-                                    unreachable_ips: &unreachable_ips,
-                                    failed_ips: &failed_ips,
-                                    aborted_by_state,
-                                    now: Instant::now(),
+                            let outcome = map
+                                .get_mut(&key)
+                                .map(|rec| {
+                                    rec.record_attempt_outcome(AttemptOutcome {
+                                        attempted_port: peer_port,
+                                        succeeded_ip,
+                                        connected_any,
+                                        got_200,
+                                        unreachable_ips: &unreachable_ips,
+                                        refused_ips: &refused_ips,
+                                        failed_ips: &failed_ips,
+                                        aborted_by_state,
+                                        now: Instant::now(),
+                                    })
                                 })
-                            });
-                            if remove_key {
+                                .unwrap_or_default();
+                            if outcome.remove_key {
                                 map.remove(&key);
+                            }
+                            stale_evicted = outcome.stale_port_evicted;
+                        }
+                        if stale_evicted {
+                            on_log(&format!(
+                                "CARPLAY_CTRL_STALE_PORT: peer={} port={} action=evict_and_browse",
+                                peer_instance, peer_port
+                            ));
+                            let cb = stale_cb_t.lock().ok().and_then(|g| g.clone());
+                            if let Some(cb) = cb {
+                                cb(&peer_instance, peer_port);
                             }
                         }
                     }
@@ -874,6 +1001,19 @@ impl CarPlayCtrlInviter {
             peers,
             iface_state,
             pause_until,
+            on_stale_port,
+        }
+    }
+
+    /// Registers a callback invoked once whenever all reachable candidates of a cached
+    /// `(peer, port)` fail with `ECONNREFUSED`, allowing the mDNS responder to send one
+    /// rate-limited `_carplay-ctrl._tcp` browse query for the peer's fresh ephemeral port.
+    pub fn set_on_stale_port<F>(&self, cb: F)
+    where
+        F: Fn(&str, u16) + Send + Sync + 'static,
+    {
+        if let Ok(mut g) = self.on_stale_port.lock() {
+            *g = Some(Arc::new(cb));
         }
     }
 
@@ -1217,16 +1357,18 @@ mod tests {
         assert_eq!(rec.candidates(2).len(), 1);
         assert!(rec.candidates(2)[0].is_ipv6());
 
-        let remove = rec.record_attempt_outcome(AttemptOutcome {
+        let out1 = rec.record_attempt_outcome(AttemptOutcome {
             attempted_port: 51422,
             succeeded_ip: None,
+            connected_any: false,
             got_200: false,
             unreachable_ips: &[],
+            refused_ips: &[],
             failed_ips: &[fe80],
             aborted_by_state: false,
             now: t0 + CTRL_CONNECT_TIMEOUT,
         });
-        assert!(!remove);
+        assert!(!out1.remove_key && !out1.stale_port_evicted);
         assert_eq!(rec.demoted_ips, vec![fe80]);
         assert_eq!(rec.consecutive_errors, 1);
 
@@ -1260,15 +1402,18 @@ mod tests {
         // 3) IPv4 succeeds (200 OK) while stale_lan was unreachable -> IPv4 pinned first,
         //    fe80:: remains demoted, and INVITE_OK_COOLDOWN suppresses immediate re-invites.
         let t2 = t1 + Duration::from_millis(15);
-        assert!(!rec.record_attempt_outcome(AttemptOutcome {
+        let out2 = rec.record_attempt_outcome(AttemptOutcome {
             attempted_port: 51422,
             succeeded_ip: Some(v4),
+            connected_any: true,
             got_200: true,
             unreachable_ips: &[stale_lan],
+            refused_ips: &[],
             failed_ips: &[],
             aborted_by_state: false,
             now: t2,
-        }));
+        });
+        assert!(!out2.remove_key && !out2.stale_port_evicted);
         assert_eq!(rec.preferred_ip, Some(v4));
         assert_eq!(rec.next_try, t2 + INVITE_OK_COOLDOWN);
 
@@ -1532,6 +1677,138 @@ mod tests {
                 .iter()
                 .any(|l| l.contains("CARPLAY_CTRL_INVITE_ERR")),
             "slow power-save peer must complete cleanly with zero errors, got: {captured:?}"
+        );
+    }
+
+    #[test]
+    fn stale_port_econnrefused_evicts_immediately_triggers_single_browse_and_recovers_on_new_port()
+    {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicU32;
+
+        // 1) Dead ephemeral port (guaranteed ECONNREFUSED on 127.0.0.1) + fresh live port.
+        let dead_port = {
+            let tmp = TcpListener::bind("127.0.0.1:0").unwrap();
+            tmp.local_addr().unwrap().port()
+        };
+        let live_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let live_port = live_listener.local_addr().unwrap().port();
+        live_listener.set_nonblocking(true).unwrap();
+
+        let live_hits = Arc::new(AtomicU32::new(0));
+        let live_hits_srv = Arc::clone(&live_hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match live_listener.accept() {
+                    Ok((mut s, _)) => {
+                        live_hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let mut b = [0u8; 256];
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = s.read(&mut b);
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_cb = Arc::clone(&logs);
+        let stale_refreshes = Arc::new(AtomicU32::new(0));
+        let stale_refreshes_cb = Arc::clone(&stale_refreshes);
+
+        let inviter = CarPlayCtrlInviter::spawn(
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+            0,
+            ActiveSessionControl::new(),
+            Arc::clone(&stop),
+            || false,
+            move |msg| {
+                if let Ok(mut g) = logs_cb.lock() {
+                    g.push(msg.to_string());
+                }
+            },
+        );
+        inviter.set_on_stale_port(move |_peer, port| {
+            assert_eq!(port, dead_port);
+            stale_refreshes_cb.fetch_add(1, Ordering::SeqCst);
+        });
+
+        // 2) Feed stale cached port (including a filtered non-usable global IPv6 alongside the
+        //    live loopback IP) -> MUST attempt ONCE, evict immediately, trigger exactly 1 mDNS
+        //    browse callback, and NEVER hammer dead_port across 650 ms (previously 3 retries)!
+        let stale_peer = CarPlayCtrlPeer {
+            instance: "DrivePhone._carplay-ctrl._tcp.local".into(),
+            bt_id: None,
+            port: dead_port,
+            addrs: vec![
+                IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 0x0001, 0x0002, 0, 0, 0, 1)),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            ],
+        };
+        inviter.on_peer(stale_peer.clone());
+
+        for _ in 0..60 {
+            if stale_refreshes.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            stale_refreshes.load(Ordering::SeqCst),
+            1,
+            "ECONNREFUSED on all candidates must trigger exactly 1 mDNS refresh"
+        );
+
+        // Even if a stale mDNS cache echoes the exact same dead_port, MUST NOT retry it!
+        inviter.on_peer(stale_peer);
+        thread::sleep(Duration::from_millis(650));
+
+        let err_count_before_new_port = logs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| l.contains("CARPLAY_CTRL_INVITE_ERR"))
+            .count();
+        assert_eq!(
+            err_count_before_new_port, 1,
+            "dead port must be probed exactly once with zero retry storm"
+        );
+        assert_eq!(stale_refreshes.load(Ordering::SeqCst), 1);
+
+        // 3) Fresh mDNS SRV arrives with new ephemeral live_port -> clears tombstone & gets 200 OK!
+        inviter.on_peer(CarPlayCtrlPeer {
+            instance: "DrivePhone._carplay-ctrl._tcp.local".into(),
+            bt_id: None,
+            port: live_port,
+            addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        });
+        for _ in 0..60 {
+            if live_hits.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(live_hits.load(Ordering::SeqCst), 1);
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.contains("CARPLAY_CTRL_STALE_PORT:")
+                    && l.contains(&dead_port.to_string())),
+            "expected CARPLAY_CTRL_STALE_PORT diagnostic, got: {captured:?}"
+        );
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.contains("CARPLAY_CTRL_INVITE:") && l.contains("200 OK")),
+            "expected immediate 200 OK on fresh ephemeral port, got: {captured:?}"
         );
     }
 }

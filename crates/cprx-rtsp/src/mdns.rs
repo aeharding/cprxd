@@ -911,6 +911,7 @@ pub struct MdnsControl {
     trigger_now: Arc<AtomicBool>,
     goodbye_now: Arc<AtomicBool>,
     clear_cache: Arc<AtomicBool>,
+    refresh_query_now: Arc<AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
@@ -921,6 +922,12 @@ impl MdnsControl {
             *g = Some(Instant::now() + MDNS_BOOST_WINDOW);
         }
         self.trigger_now.store(true, Ordering::SeqCst);
+    }
+
+    /// Requests ONE rate-limited `_carplay-ctrl._tcp` browse query after a cached peer port fails
+    /// with `ECONNREFUSED`, without arming a multi-packet burst or extending `boost_until`.
+    pub fn refresh_ctrl_peer(&self) {
+        self.refresh_query_now.store(true, Ordering::SeqCst);
     }
 
     /// Schedules an immediate wipe of `MdnsPeerCache` inside `cprx-mdns` so stale addresses
@@ -936,6 +943,7 @@ impl MdnsControl {
             *g = None;
         }
         self.trigger_now.store(false, Ordering::SeqCst);
+        self.refresh_query_now.store(false, Ordering::SeqCst);
         self.clear_cache.store(true, Ordering::SeqCst);
         self.goodbye_now.store(true, Ordering::SeqCst);
     }
@@ -974,6 +982,8 @@ pub const MDNS_STEADY_QUERY_INTERVAL: Duration = Duration::from_millis(1500);
 pub const MDNS_NEIGH_BURST_COOLDOWN: Duration = Duration::from_secs(3);
 /// Minimum interval between immediate `_airplay._tcp` announcements triggered by peer discovery.
 pub const MDNS_CTRL_ANNOUNCE_THROTTLE: Duration = Duration::from_secs(1);
+/// Minimum cooldown between stale-port (`ECONNREFUSED`) single `_carplay-ctrl._tcp` browse queries.
+pub const MDNS_STALE_REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// Result of polling periodic discovery timers in [`MdnsDiscoveryState::poll_periodic`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -999,6 +1009,7 @@ pub struct MdnsDiscoveryState {
     pub ctrl_peer_discovered: bool,
     pub last_neigh_burst: Option<Instant>,
     pub last_ctrl_announce: Option<Instant>,
+    pub last_stale_refresh: Option<Instant>,
     pub last_ctrl_query: Instant,
 }
 
@@ -1010,6 +1021,7 @@ impl MdnsDiscoveryState {
             ctrl_peer_discovered: false,
             last_neigh_burst: None,
             last_ctrl_announce: None,
+            last_stale_refresh: None,
             last_ctrl_query: now,
         }
     }
@@ -1035,6 +1047,28 @@ impl MdnsDiscoveryState {
         } else {
             false
         }
+    }
+
+    /// Handles a stale-port (`ECONNREFUSED`) browse request from `CarPlayCtrlInviter`.
+    ///
+    /// Clears `ctrl_peer_discovered` so the peer's fresh ephemeral port is accepted cleanly,
+    /// and returns `true` iff caller should emit ONE rate-limited `_carplay-ctrl._tcp` PTR browse
+    /// query (strictly throttled to `>= MDNS_STALE_REFRESH_COOLDOWN` = `2 s`, never arming a
+    /// multi-packet burst or extending `boost_until`).
+    pub fn on_stale_peer_refresh(&mut self, now: Instant, idle: bool) -> bool {
+        if !idle {
+            return false;
+        }
+        self.ctrl_peer_discovered = false;
+        if self
+            .last_stale_refresh
+            .is_some_and(|t| now.saturating_duration_since(t) < MDNS_STALE_REFRESH_COOLDOWN)
+        {
+            return false;
+        }
+        self.last_stale_refresh = Some(now);
+        self.last_ctrl_query = now;
+        true
     }
 
     /// Handles a Netlink `RTM_NEWNEIGH` (`NUD_REACHABLE`) event. Returns `true` if caller should
@@ -1251,11 +1285,13 @@ where
     let trigger_now = Arc::new(AtomicBool::new(false));
     let goodbye_now = Arc::new(AtomicBool::new(false));
     let clear_cache = Arc::new(AtomicBool::new(false));
+    let refresh_query_now = Arc::new(AtomicBool::new(false));
     let ctl = MdnsControl {
         boost_until: Arc::clone(&boost_until),
         trigger_now: Arc::clone(&trigger_now),
         goodbye_now: Arc::clone(&goodbye_now),
         clear_cache: Arc::clone(&clear_cache),
+        refresh_query_now: Arc::clone(&refresh_query_now),
     };
 
     thread::Builder::new()
@@ -1347,6 +1383,7 @@ where
                     send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, true);
                 }
                 if trigger_now.swap(false, Ordering::SeqCst) {
+                    refresh_query_now.store(false, Ordering::SeqCst);
                     {
                         let mut g = boost_until.lock().unwrap_or_else(|e| e.into_inner());
                         let min_until = now + MDNS_BOOST_WINDOW;
@@ -1358,6 +1395,10 @@ where
                         send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
                         send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
                     }
+                } else if refresh_query_now.swap(false, Ordering::SeqCst)
+                    && sched.on_stale_peer_refresh(now, is_idle())
+                {
+                    send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
                 }
 
                 let boosted = boost_until
@@ -2070,5 +2111,30 @@ mod tests {
         assert!(!sched.ctrl_peer_discovered);
         assert_eq!(sched.burst_idx, 0);
         assert!(boost_until.is_some());
+
+        // 6) Stale-port (`ECONNREFUSED`) refresh clears ctrl_peer_discovered and emits ONE
+        //    rate-limited `_carplay-ctrl._tcp` PTR query (2 s cooldown) without arming a burst
+        //    or extending `boost_until`!
+        assert_eq!(MDNS_STALE_REFRESH_COOLDOWN, Duration::from_secs(2));
+        let t_ref0 = t_late + Duration::from_secs(7);
+        assert!(sched.on_ctrl_peer_discovered(t_ref0, true, &mut boost_until));
+        assert!(sched.ctrl_peer_discovered);
+        assert_eq!(boost_until, None);
+        assert_eq!(sched.burst_idx, MDNS_BURST_SCHEDULE_MS.len());
+
+        // Non-idle stale refresh is a no-op
+        assert!(!sched.on_stale_peer_refresh(t_ref0 + Duration::from_millis(10), false));
+        assert!(sched.ctrl_peer_discovered);
+
+        // First idle stale refresh fires ONE query, clears ctrl_peer_discovered, keeps burst halted
+        assert!(sched.on_stale_peer_refresh(t_ref0 + Duration::from_millis(20), true));
+        assert!(!sched.ctrl_peer_discovered);
+        assert_eq!(sched.burst_idx, MDNS_BURST_SCHEDULE_MS.len());
+        assert_eq!(boost_until, None);
+
+        // Second stale refresh inside 2 s cooldown is suppressed (zero multicast flood!)
+        assert!(!sched.on_stale_peer_refresh(t_ref0 + Duration::from_millis(2019), true));
+        // Once 2 s cooldown elapses, a follow-up stale refresh is permitted
+        assert!(sched.on_stale_peer_refresh(t_ref0 + Duration::from_millis(2020), true));
     }
 }

@@ -690,6 +690,7 @@ fn main() -> ExitCode {
         };
         let state_for_mdns = Arc::clone(&state);
         let inviter_for_ann = inviter.clone();
+        let inviter_for_stale = inviter.clone();
         let state_for_ann = Arc::clone(&state);
         let state_for_ctrl = Arc::clone(&state);
         let explicit_bssid = cfg.bssid.as_deref().and_then(parse_mac_str);
@@ -734,6 +735,10 @@ fn main() -> ExitCode {
                 inviter.on_peer(peer);
             },
         );
+        let mdns_for_stale = mdns_ctl.clone();
+        inviter_for_stale.set_on_stale_port(move |_peer, _port| {
+            mdns_for_stale.refresh_ctrl_peer();
+        });
         if let Ok(mut g) = state.mdns_ctl.lock() {
             *g = Some(mdns_ctl);
         }

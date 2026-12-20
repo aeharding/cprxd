@@ -66,6 +66,10 @@ pub const NAV_PRE_SPLIT_ALPHA_THRESHOLD: f32 = 0.99;
 pub const NAV_PRE_SPLIT_TIMEOUT_MS: u64 = 30;
 pub const NAV_SILENCE_HOLD_MS: u64 = 180;
 pub const NON_SILENT_PEAK_THRESHOLD: i16 = 64;
+/// Click-free linear fade-out ramp (`2 ms` = `96` frames @ 48 kHz) applied when a freshly
+/// reopened `Media` stream (`0 -> 1`, e.g. `44.1 kHz <-> 48 kHz` track switch) clears a
+/// draining prior-track tail and re-arms jitter prefill.
+pub const MEDIA_DECLICK_FADE_FRAMES: u16 = 96;
 
 /// Converts AirPlay `duckAudio` / `unduckAudio` decibel attenuation (`-144.0..=0.0 dB`) to linear
 /// amplitude gain (`0.0..=1.0`). Values `<= -144.0 dB` map to exact silence (`0.0`).
@@ -371,6 +375,9 @@ pub struct MixerCore {
     media_underruns: u32,
     media_win_min_frames: Option<usize>,
     media_win_max_frames: usize,
+    last_media_sample: (i16, i16),
+    media_fade_out_start: (i16, i16),
+    media_fade_out_rem: u16,
 
     // AltPrompt jitter-buffer underrun, window high-water mark & short-chime flush state
     alt_underruns: u32,
@@ -431,6 +438,9 @@ impl MixerCore {
             media_underruns: 0,
             media_win_min_frames: None,
             media_win_max_frames: 0,
+            last_media_sample: (0, 0),
+            media_fade_out_start: (0, 0),
+            media_fade_out_rem: 0,
             alt_underruns: 0,
             alt_win_max_frames: 0,
             alt_forced_flush: false,
@@ -511,15 +521,29 @@ impl MixerCore {
             MixerLane::Voice => self.open_voice_streams += 1,
             MixerLane::Media => {
                 self.open_media_streams += 1;
+                if let Some(profile) = media_profile {
+                    self.media_profile = profile;
+                    self.media.set_prefill_frames(profile.prefill_frames());
+                }
                 if self.open_media_streams == 1 {
+                    // Fresh 0 -> 1 Media stream reopen (e.g. 44.1 kHz <-> 48 kHz track switch):
+                    // clear any stale tail from the closed track, reset resampler phase, and
+                    // re-arm prefill priming so the new track accumulates its full jitter cushion
+                    // (`prefill_frames`) before ALSA begins draining. If the prior track was
+                    // actively draining non-zero audio, emit a 2 ms click-free fade-out to zero.
+                    let was_draining = self.media.primed || self.media_resampler.has_next();
+                    self.media.clear();
+                    self.media_resampler.reset();
+                    if was_draining && self.last_media_sample != (0, 0) {
+                        self.media_fade_out_start = self.last_media_sample;
+                        self.media_fade_out_rem = MEDIA_DECLICK_FADE_FRAMES;
+                    } else {
+                        self.media_fade_out_rem = 0;
+                    }
                     self.media_ema_init = false;
                     self.media_drift_ppm = 0;
                     self.media_win_min_frames = None;
                     self.media_win_max_frames = 0;
-                }
-                if let Some(profile) = media_profile {
-                    self.media_profile = profile;
-                    self.media.set_prefill_frames(profile.prefill_frames());
                 }
             }
         }
@@ -647,6 +671,8 @@ impl MixerCore {
     pub fn flush(&mut self) {
         self.media.clear();
         self.media_resampler.reset();
+        self.last_media_sample = (0, 0);
+        self.media_fade_out_rem = 0;
         self.media_ema_init = false;
         self.media_drift_ppm = 0;
         self.alt.clear();
@@ -662,6 +688,8 @@ impl MixerCore {
         if !self.media.is_empty() || self.media_resampler.has_next() || self.open_alt_streams == 0 {
             self.media.clear();
             self.media_resampler.reset();
+            self.last_media_sample = (0, 0);
+            self.media_fade_out_rem = 0;
             self.media_ema_init = false;
             self.media_drift_ppm = 0;
         } else {
@@ -790,6 +818,7 @@ impl MixerCore {
     pub fn has_pending_audio(&self) -> bool {
         !self.media.is_empty()
             || self.media_resampler.has_next()
+            || self.media_fade_out_rem > 0
             || !self.alt.is_empty()
             || !self.voice.is_empty()
     }
@@ -797,6 +826,7 @@ impl MixerCore {
     pub fn has_drainable_audio(&self) -> bool {
         self.media.is_drainable()
             || self.media_resampler.has_next()
+            || self.media_fade_out_rem > 0
             || self.alt.is_drainable()
             || self.voice.is_drainable()
     }
@@ -949,7 +979,9 @@ impl MixerCore {
         }
 
         let (siri_or_call, effective_alt_raw, want_split) = self.compute_split_state(now_ms);
-        let media_draining = self.media.is_drainable() || self.media_resampler.has_next();
+        let media_draining = self.media.is_drainable()
+            || self.media_resampler.has_next()
+            || self.media_fade_out_rem > 0;
 
         // When no Media is currently draining through the mixer, Ch 0 Left already carries 0.000
         // Media signal, so split_alpha can track `want_split` immediately without a 20 ms stall
@@ -1055,11 +1087,33 @@ impl MixerCore {
             let a = self.alt.pop_frame();
             let v = self.voice.pop_frame();
 
-            if m.is_some() || a.is_some() || v.is_some() {
+            let (ml_raw, mr_raw) = if let Some((l, r)) = m {
+                self.media_fade_out_rem = 0;
+                self.last_media_sample = (l, r);
+                had_audio = true;
+                (l, r)
+            } else if self.media_fade_out_rem > 0 {
+                self.media_fade_out_rem -= 1;
+                let scale =
+                    f32::from(self.media_fade_out_rem) / f32::from(MEDIA_DECLICK_FADE_FRAMES);
+                let fl = (f32::from(self.media_fade_out_start.0) * scale)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                let fr = (f32::from(self.media_fade_out_start.1) * scale)
+                    .round()
+                    .clamp(-32768.0, 32767.0) as i16;
+                self.last_media_sample = (fl, fr);
+                had_audio = true;
+                (fl, fr)
+            } else {
+                self.last_media_sample = (0, 0);
+                (0, 0)
+            };
+
+            if a.is_some() || v.is_some() {
                 had_audio = true;
             }
 
-            let (ml_raw, mr_raw) = m.unwrap_or((0, 0));
             let (al_raw, ar_raw) = a.unwrap_or((0, 0));
             let (vl_raw, vr_raw) = v.unwrap_or((0, 0));
 
@@ -2673,5 +2727,160 @@ mod tests {
             &alt_ramp[..PERIOD_FRAMES * 2],
             "AltPrompt must bypass Media drift control and remain 100% bit-exact"
         );
+    }
+
+    #[test]
+    fn track_switch_close_then_50ms_reopen_rearms_prefill_click_free_with_zero_underruns() {
+        let mut m = MixerCore::new(false);
+        let mut out = [0i16; PERIOD_FRAMES * 2];
+
+        // 1) Track 1 (44.1 kHz -> 48 kHz) active on MainHighAudio (102): prime 550 ms + play
+        //    so ring sits in the middle of a burst valley (~120 ms remaining, primed == true).
+        m.on_stream_opened_with_profile(
+            MixerLane::Media,
+            Some(MediaLaneProfile::MainHighBurst),
+            1_000,
+        );
+        let track1_tone = vec![12_000i16; MAIN_HIGH_PREFILL_FRAMES * 2];
+        m.push_pcm(MixerLane::Media, &track1_tone, 1_000);
+
+        // Drain 430 ms (43 periods) -> ~120 ms (5,760 frames) left in ring, actively playing!
+        for step in 0..43u64 {
+            let (had, _) = m.mix_period(&mut out, 1_010 + step * 10);
+            assert!(had);
+        }
+        assert_eq!(m.media_underrun_count(), 0);
+        assert_eq!(out[0], 12_000);
+        assert_eq!(
+            m.media_ring_frames(),
+            MAIN_HIGH_PREFILL_FRAMES - 43 * PERIOD_FRAMES
+        );
+
+        // 2) Track 1 closes (sample-rate switch 44.1 kHz -> 48 kHz), followed by a 50 ms gap
+        //    during which Track 1 tail drains naturally (5 periods -> ~70 ms still in ring).
+        m.on_stream_closed(MixerLane::Media, 1_440);
+        for step in 0..5u64 {
+            let (had, _) = m.mix_period(&mut out, 1_450 + step * 10);
+            assert!(had, "normal close tail must keep draining cleanly");
+            assert_eq!(out[0], 12_000);
+        }
+        assert!(
+            m.media_ring_frames() > 0,
+            "stale tail still buffered at 50 ms"
+        );
+        assert_eq!(m.media_underrun_count(), 0);
+
+        // 3) Track 2 opens 50 ms later (`open_media_streams: 0 -> 1`)!
+        //    Must clear stale Track 1 tail, re-arm prefill priming (`primed = false`), and
+        //    emit a smooth 2 ms (96-frame) linear de-click fade-out on the first period.
+        m.on_stream_opened_with_profile(
+            MixerLane::Media,
+            Some(MediaLaneProfile::MainHighBurst),
+            1_500,
+        );
+        assert_eq!(
+            m.media_ring_frames(),
+            0,
+            "stale Track 1 tail must be cleared"
+        );
+        assert!(
+            m.has_drainable_audio(),
+            "2 ms de-click fade-out must remain drainable so ALSA renders it cleanly"
+        );
+
+        let (had_fade, _) = m.mix_period(&mut out, 1_510);
+        assert!(had_fade);
+        assert!(
+            out[0] > 11_000 && out[0] < 12_000,
+            "frame 0 of fade-out must step smoothly down from 12,000, got {}",
+            out[0]
+        );
+        assert_eq!(
+            out[(usize::from(MEDIA_DECLICK_FADE_FRAMES) - 1) * 2],
+            0,
+            "final frame of 2 ms de-click ramp must reach exact zero"
+        );
+        assert!(
+            out[usize::from(MEDIA_DECLICK_FADE_FRAMES) * 2..]
+                .iter()
+                .all(|&s| s == 0),
+            "remaining samples in period after 2 ms fade-out must be exact silence"
+        );
+        assert_eq!(m.media_underrun_count(), 0);
+
+        // 4) Feed Track 2 (48 kHz, tone = -9_000) in realistic 20 ms chunks up to 540 ms
+        //    (just under 550 ms prefill): MUST hold back & accumulate (NOT drain early!).
+        let chunk_20ms = vec![-9_000i16; PERIOD_FRAMES * 2 * 2]; // 960 frames = 20 ms
+        let mut now = 1_520u64;
+        for _ in 0..27 {
+            m.push_pcm(MixerLane::Media, &chunk_20ms, now);
+            let (had, _) = m.mix_period(&mut out, now);
+            assert!(
+                !had && out.iter().all(|&s| s == 0),
+                "Track 2 must buffer silently until prefill_frames (550 ms) is reached"
+            );
+            now += 10;
+        }
+        assert_eq!(m.media_ring_frames(), 27 * 960);
+        assert_eq!(m.media_underrun_count(), 0);
+
+        // 5) One more 20 ms chunk crosses 550 ms (`26,400` frames) -> Track 2 primes and
+        //    survives a full 420 ms wireless burst gap + 420 ms sawtooth refill with 0 underruns!
+        m.push_pcm(MixerLane::Media, &chunk_20ms, now);
+        assert_eq!(m.media_ring_frames(), 28 * 960); // 26,880 >= 26,400
+        let (had_t2, _) = m.mix_period(&mut out, now);
+        assert!(had_t2);
+        assert_eq!(
+            out[0], -9_000,
+            "Track 2 must begin cleanly once prefill completes"
+        );
+
+        // Simulate 420 ms quiet burst gap (42 periods draining) followed by 420 ms burst arrival
+        // repeated 5 times (~4.2 s into Track 2 — directly covering the 0.65-1.34 s window!)
+        let burst_420ms = vec![-9_000i16; 42 * PERIOD_FRAMES * 2];
+        for cycle in 0..5 {
+            for _ in 0..42 {
+                now += 10;
+                let (had, _) = m.mix_period(&mut out, now);
+                assert!(
+                    had,
+                    "Track 2 must never underrun during 420 ms burst cycle {cycle}"
+                );
+                assert_eq!(out[0], -9_000);
+            }
+            m.push_pcm(MixerLane::Media, &burst_420ms, now);
+        }
+        assert_eq!(m.media_underrun_count(), 0);
+        assert!(m.media_ring_frames() >= 100 * 48);
+    }
+
+    #[test]
+    fn normal_media_close_without_reopen_plays_out_buffered_tail_cleanly() {
+        let mut m = MixerCore::new(false);
+        let mut out = [0i16; PERIOD_FRAMES * 2];
+
+        m.on_stream_opened_with_profile(
+            MixerLane::Media,
+            Some(MediaLaneProfile::MainLowLatency),
+            100,
+        );
+        let tail = vec![7_000i16; PREFILL_FRAMES * 2]; // 70 ms = 7 periods
+        m.push_pcm(MixerLane::Media, &tail, 100);
+        let (had0, _) = m.mix_period(&mut out, 110);
+        assert!(had0);
+        assert_eq!(out[0], 7_000);
+
+        // User pauses/stops: stream closes with 60 ms still buffered -> MUST play out all 6
+        // remaining periods cleanly and then go silent with 0 underruns!
+        m.on_stream_closed(MixerLane::Media, 120);
+        for step in 0..6u64 {
+            let (had, _) = m.mix_period(&mut out, 130 + step * 10);
+            assert!(had, "remaining pause tail period {step} must play out");
+            assert_eq!(out[0], 7_000);
+        }
+        let (had_done, _) = m.mix_period(&mut out, 200);
+        assert!(!had_done);
+        assert!(out.iter().all(|&s| s == 0));
+        assert_eq!(m.media_underrun_count(), 0);
     }
 }
