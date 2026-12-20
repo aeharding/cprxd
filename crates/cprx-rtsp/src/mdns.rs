@@ -975,7 +975,7 @@ pub const MDNS_BOOST_WINDOW: Duration = Duration::from_secs(12);
 /// Shorter boost window armed by an idle `NUD_REACHABLE` Netlink neighbor event prior to discovery.
 pub const MDNS_NEIGH_BOOST_WINDOW: Duration = Duration::from_secs(4);
 /// Query/announce cadence while boosted (before `_carplay-ctrl._tcp` has been discovered).
-pub const MDNS_BOOSTED_QUERY_INTERVAL: Duration = Duration::from_millis(750);
+pub const MDNS_BOOSTED_QUERY_INTERVAL: Duration = Duration::from_millis(400);
 /// Low-rate steady idle `_carplay-ctrl._tcp` PTR browse cadence when not boosted.
 pub const MDNS_STEADY_QUERY_INTERVAL: Duration = Duration::from_millis(1500);
 /// Minimum cooldown between Netlink `NUD_REACHABLE` neighbor-triggered discovery bursts.
@@ -996,7 +996,7 @@ pub struct MdnsPeriodicAction {
 ///
 /// Prevents multicast TX-queue saturation on constrained embedded SoftAPs while preserving
 /// immediate cold-boot discovery:
-/// - limits initial/handoff bursts to `[150, 500]` ms and boosted queries to `750 ms`,
+/// - limits initial/handoff bursts to `[150, 500]` ms and boosted queries to `400 ms`,
 /// - throttles Netlink `NUD_REACHABLE` bursts to `>= 3 s`,
 /// - immediately cancels active bursts and clears `boost_until` once a `_carplay-ctrl._tcp`
 ///   peer is discovered (`ctrl_peer_discovered = true`), suppressing further Netlink re-bursts
@@ -1576,7 +1576,7 @@ where
                 }
 
                 // Bounded initial/post-WiFi-handoff announce + `_carplay-ctrl` burst
-                // (`[150, 500]` ms), then `750 ms` while boosted, `1500 ms` steady idle.
+                // (`[150, 500]` ms), then `400 ms` while boosted, `1500 ms` steady idle.
                 let now_tick = Instant::now();
                 let boosted_now = boost_until
                     .lock()
@@ -1974,7 +1974,7 @@ mod tests {
     #[test]
     fn mdns_discovery_state_bounds_bursts_throttles_neighbor_and_stops_on_peer_discovery() {
         assert_eq!(MDNS_BURST_SCHEDULE_MS, [150, 500]);
-        assert_eq!(MDNS_BOOSTED_QUERY_INTERVAL, Duration::from_millis(750));
+        assert_eq!(MDNS_BOOSTED_QUERY_INTERVAL, Duration::from_millis(400));
         assert_eq!(MDNS_STEADY_QUERY_INTERVAL, Duration::from_millis(1500));
         assert_eq!(MDNS_NEIGH_BURST_COOLDOWN, Duration::from_secs(3));
         assert_eq!(MDNS_CTRL_ANNOUNCE_THROTTLE, Duration::from_secs(1));
@@ -2008,13 +2008,13 @@ mod tests {
         );
         assert_eq!(sched.burst_idx, MDNS_BURST_SCHEDULE_MS.len());
 
-        // 2) Boosted steady query interval is 750 ms (NOT 300 ms)
+        // 2) Boosted steady query interval is 400 ms (low multicast volume + fast join discovery)
         assert_eq!(
-            sched.poll_periodic(t0 + Duration::from_millis(1249), true, true),
+            sched.poll_periodic(t0 + Duration::from_millis(899), true, true),
             MdnsPeriodicAction::default()
         );
         assert_eq!(
-            sched.poll_periodic(t0 + Duration::from_millis(1250), true, true),
+            sched.poll_periodic(t0 + Duration::from_millis(900), true, true),
             MdnsPeriodicAction {
                 send_announce: true,
                 send_ctrl_query: true,

@@ -5,9 +5,9 @@
 //! Eliminates two major BlueZ D-Bus cold-connect bottlenecks while staying 100%
 //! head-unit-agnostic and falling back transparently to BlueZ D-Bus on miss or error:
 //! 1. **Zero-D-Bus Direct RFCOMM (`BTPROTO_RFCOMM` + `BT_SECURITY_MEDIUM`):**
-//!    Brings up `hci0` (`SET_BREDR`, `SET_SSP`, `SET_SECURE_CONN`, `LOAD_LINK_KEYS`,
-//!    `SET_POWERED`, `SET_FAST_CONNECTABLE`) if not already powered, then dials the
-//!    cached `(peer_mac, rc_channel)` directly — skipping BlueZ's `psm=1` SDP query
+//!    Brings up `hci0` (`SET_BREDR`, `SET_SSP`, `SET_SECURE_CONN`, `SET_CONNECTABLE`,
+//!    `SET_FAST_CONNECTABLE`, `LOAD_LINK_KEYS`, `SET_POWERED`) if not already powered, then
+//!    dials the cached `(peer_mac, rc_channel)` directly — skipping BlueZ's `psm=1` SDP query
 //!    and `L2CAP Config Timeout` (`-800 to -1,300 ms`), and allowing `dbus-daemon` +
 //!    `bluetoothd` to boot cleanly after early splash/guest init.
 //! 2. **Immediate `MGMT_OP_DISCONNECT (0x0014)`:**
@@ -20,6 +20,7 @@ use crate::bt_cache::BluezLinkKey;
 pub const MGMT_HDR_SIZE: usize = 6;
 pub const MGMT_OP_READ_INFO: u16 = 0x0004;
 pub const MGMT_OP_SET_POWERED: u16 = 0x0005;
+pub const MGMT_OP_SET_CONNECTABLE: u16 = 0x0007;
 pub const MGMT_OP_SET_FAST_CONNECTABLE: u16 = 0x0008;
 pub const MGMT_OP_SET_SSP: u16 = 0x000B;
 pub const MGMT_OP_LOAD_LINK_KEYS: u16 = 0x0012;
@@ -54,6 +55,7 @@ pub const fn is_mgmt_disconnect_confirmed(status: u8) -> bool {
 }
 
 pub const MGMT_SETTING_POWERED: u32 = 1 << 0;
+pub const MGMT_SETTING_CONNECTABLE: u32 = 1 << 1;
 pub const MGMT_SETTING_FAST_CONNECTABLE: u32 = 1 << 2;
 pub const MGMT_SETTING_SSP: u32 = 1 << 6;
 pub const MGMT_SETTING_BREDR: u32 = 1 << 7;
@@ -193,6 +195,7 @@ pub struct ColdPowerPlan {
     pub set_bredr: bool,
     pub set_ssp: bool,
     pub set_secure_conn: bool,
+    pub set_connectable: bool,
     pub load_link_keys: bool,
     pub set_powered: bool,
     pub set_fast_connectable: bool,
@@ -204,6 +207,7 @@ pub fn plan_cold_power_on(info: &MgmtControllerInfo) -> ColdPowerPlan {
             set_bredr: false,
             set_ssp: false,
             set_secure_conn: false,
+            set_connectable: false,
             load_link_keys: false,
             set_powered: false,
             set_fast_connectable: false,
@@ -216,6 +220,8 @@ pub fn plan_cold_power_on(info: &MgmtControllerInfo) -> ColdPowerPlan {
         set_ssp: (sup & MGMT_SETTING_SSP) != 0 && (cur & MGMT_SETTING_SSP) == 0,
         set_secure_conn: (sup & MGMT_SETTING_SECURE_CONN) != 0
             && (cur & MGMT_SETTING_SECURE_CONN) == 0,
+        set_connectable: (sup & MGMT_SETTING_CONNECTABLE) != 0
+            && (cur & MGMT_SETTING_CONNECTABLE) == 0,
         load_link_keys: true,
         set_powered: true,
         set_fast_connectable: (sup & MGMT_SETTING_FAST_CONNECTABLE) != 0
@@ -466,8 +472,9 @@ pub mod linux {
     /// Ensures `hci` is powered with BR/EDR + SSP + persisted `[LinkKey]`s loaded so direct
     /// `AF_BLUETOOTH` `BTPROTO_RFCOMM` works immediately even before `dbus-daemon`/`bluetoothd`
     /// start. If `hci` is already powered, returns immediately without touching kernel link keys.
-    /// Non-fatal best-effort MGMT warnings (`SET_SECURE_CONN`, `SET_FAST_CONNECTABLE`) are
-    /// returned alongside [`MgmtControllerInfo`] so callers can log them loudly instead of swallowing.
+    /// Non-fatal best-effort MGMT warnings (`SET_SECURE_CONN`, `SET_CONNECTABLE`,
+    /// `SET_FAST_CONNECTABLE`) are returned alongside [`MgmtControllerInfo`] so callers can log
+    /// them loudly instead of swallowing.
     pub fn ensure_hci_ready_for_direct_rfcomm(
         hci: &str,
         bt_lib_dir: &Path,
@@ -551,8 +558,24 @@ pub mod linux {
                 Err(e) => warnings.push(format!("MGMT SET_SECURE_CONN failed: {e}")),
             }
         }
-        // Per Linux `net/bluetooth/mgmt.c`, `MGMT_OP_SET_FAST_CONNECTABLE (0x0008)` works while
-        // powered off prior to `SET_POWERED(1)`, saving an extra post-power-on HCI round-trip.
+        // Per Linux `net/bluetooth/mgmt.c`, enable `MGMT_OP_SET_CONNECTABLE (0x0007)` strictly
+        // BEFORE `MGMT_OP_SET_FAST_CONNECTABLE (0x0008)` and `MGMT_OP_SET_POWERED (0x0005)` so
+        // fast page-scan is immediately active on cold power-on even before `bluetoothd` boots.
+        if plan.set_connectable {
+            match mgmt_transact(
+                sock.0,
+                hci_index,
+                MGMT_OP_SET_CONNECTABLE,
+                &[1u8],
+                cmd_timeout,
+            ) {
+                Ok((MGMT_STATUS_SUCCESS, _)) => {}
+                Ok((st, _)) => {
+                    warnings.push(format!("MGMT SET_CONNECTABLE status=0x{st:02x}"));
+                }
+                Err(e) => warnings.push(format!("MGMT SET_CONNECTABLE failed: {e}")),
+            }
+        }
         if plan.set_fast_connectable {
             match mgmt_transact(
                 sock.0,
@@ -810,6 +833,10 @@ mod tests {
             vec![0x05, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]
         );
         assert_eq!(
+            encode_mgmt_cmd(MGMT_OP_SET_CONNECTABLE, 0, &[1]),
+            vec![0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]
+        );
+        assert_eq!(
             encode_mgmt_cmd(MGMT_OP_SET_FAST_CONNECTABLE, 0, &[1]),
             vec![0x08, 0x00, 0x00, 0x00, 0x01, 0x00, 0x01]
         );
@@ -922,12 +949,13 @@ mod tests {
         let ad = parse_mac("0E:D9:C1:8D:89:37").unwrap();
         info_bytes[0..6].copy_from_slice(&mac_to_bdaddr_le(ad));
         let sup = MGMT_SETTING_POWERED
+            | MGMT_SETTING_CONNECTABLE
             | MGMT_SETTING_BREDR
             | MGMT_SETTING_SSP
             | MGMT_SETTING_SECURE_CONN
             | MGMT_SETTING_FAST_CONNECTABLE;
         info_bytes[9..13].copy_from_slice(&sup.to_le_bytes());
-        info_bytes[13..17].copy_from_slice(&MGMT_SETTING_BREDR.to_le_bytes()); // cold: powered=0, ssp=0
+        info_bytes[13..17].copy_from_slice(&MGMT_SETTING_BREDR.to_le_bytes()); // cold: powered=0, connectable=0, ssp=0
         let info = parse_read_info_reply(&info_bytes).unwrap();
         assert_eq!(info.adapter_mac, ad);
         assert!(!info.is_powered());
@@ -938,13 +966,22 @@ mod tests {
                 set_bredr: false,
                 set_ssp: true,
                 set_secure_conn: true,
+                set_connectable: true,
                 load_link_keys: true,
                 set_powered: true,
                 set_fast_connectable: true,
             }
         );
 
-        // Already powered -> plan is a complete no-op (never overwrites kernel link keys!)
+        // Cold controller with CONNECTABLE already enabled in current_settings -> skips redundant SET_CONNECTABLE
+        let already_conn = MgmtControllerInfo {
+            current_settings: MGMT_SETTING_BREDR | MGMT_SETTING_CONNECTABLE,
+            ..info.clone()
+        };
+        assert!(!plan_cold_power_on(&already_conn).set_connectable);
+        assert!(plan_cold_power_on(&already_conn).set_powered);
+
+        // Already powered -> plan is a complete no-op (never overwrites kernel link keys or settings!)
         let powered_info = MgmtControllerInfo {
             current_settings: sup,
             ..info
@@ -956,6 +993,7 @@ mod tests {
                 set_bredr: false,
                 set_ssp: false,
                 set_secure_conn: false,
+                set_connectable: false,
                 load_link_keys: false,
                 set_powered: false,
                 set_fast_connectable: false,

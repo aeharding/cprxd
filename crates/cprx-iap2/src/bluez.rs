@@ -411,9 +411,26 @@ where
     }
 }
 
-/// Retry interval when polling for `/run/dbus/system_bus_socket` during early boot
-/// (allows host supervisors to defer `dbus-daemon` + `bluetoothd` behind splash/CarPlay bring-up).
+/// Steady-state retry interval when polling for `/run/dbus/system_bus_socket` or `org.bluez`
+/// after the initial startup fast-poll window (calm backoff when BlueZ is absent).
 pub const DBUS_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
+/// Fast startup poll interval used during the first `DBUS_CONNECT_FAST_WINDOW` so asynchronously
+/// launched `dbus-daemon` and `bluetoothd` are detected within `<= 25 ms`.
+pub const DBUS_CONNECT_FAST_RETRY_INTERVAL: Duration = Duration::from_millis(25);
+/// Initial window during which startup D-Bus / BlueZ readiness polls at `25 ms` before stepping
+/// down to `DBUS_CONNECT_RETRY_INTERVAL` (`200 ms`).
+pub const DBUS_CONNECT_FAST_WINDOW: Duration = Duration::from_secs(10);
+
+/// Returns the startup retry sleep interval for D-Bus / BlueZ readiness polling: `25 ms` while
+/// `elapsed < DBUS_CONNECT_FAST_WINDOW` (`10 s`), then `DBUS_CONNECT_RETRY_INTERVAL` (`200 ms`).
+#[inline]
+pub fn dbus_connect_retry_interval(elapsed: Duration) -> Duration {
+    if elapsed < DBUS_CONNECT_FAST_WINDOW {
+        DBUS_CONNECT_FAST_RETRY_INTERVAL
+    } else {
+        DBUS_CONNECT_RETRY_INTERVAL
+    }
+}
 
 /// Returns `true` when late-starting BlueZ (`cprx-bluez` connecting after direct-RFCOMM
 /// already brought up CarPlay or entered handoff) MUST NOT emit a spurious `BT_WAITING_HCI`
@@ -2300,14 +2317,18 @@ pub mod dbus_impl {
         on_status: Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
     ) {
         // Gracefully tolerate deferred `dbus-daemon` startup (e.g., host starts D-Bus + BlueZ
-        // calmly after splash/CarPlay bring-up): poll every 200 ms with zero spam or crash.
+        // asynchronously after early init): poll every 25 ms during the initial 10 s window, then
+        // step down to calm 200 ms backoff with zero spam or crash.
+        let dbus_wait_start = Instant::now();
         let conn = loop {
             if stop.load(Ordering::Relaxed) {
                 return;
             }
             match Connection::new_system() {
                 Ok(c) => break c,
-                Err(_) => thread::sleep(super::DBUS_CONNECT_RETRY_INTERVAL),
+                Err(_) => thread::sleep(super::dbus_connect_retry_interval(
+                    dbus_wait_start.elapsed(),
+                )),
             }
         };
 
@@ -2351,7 +2372,7 @@ pub mod dbus_impl {
                 }
                 next_hci_warn_at = now + super::HCI_WAIT_WARN_INTERVAL;
             }
-            thread::sleep(super::DBUS_CONNECT_RETRY_INTERVAL);
+            thread::sleep(super::dbus_connect_retry_interval(wait_start.elapsed()));
         };
 
         let pairing_tracker = Arc::new(Mutex::new(super::AdapterPairingTracker::new(
@@ -3808,7 +3829,25 @@ mod tests {
 
     #[test]
     fn late_bluez_attach_policy_and_dbus_retry_interval_are_calm_and_non_disruptive() {
+        assert_eq!(DBUS_CONNECT_FAST_RETRY_INTERVAL, Duration::from_millis(25));
+        assert_eq!(DBUS_CONNECT_FAST_WINDOW, Duration::from_secs(10));
         assert_eq!(DBUS_CONNECT_RETRY_INTERVAL, Duration::from_millis(200));
+        assert_eq!(
+            dbus_connect_retry_interval(Duration::ZERO),
+            DBUS_CONNECT_FAST_RETRY_INTERVAL
+        );
+        assert_eq!(
+            dbus_connect_retry_interval(Duration::from_millis(9_999)),
+            DBUS_CONNECT_FAST_RETRY_INTERVAL
+        );
+        assert_eq!(
+            dbus_connect_retry_interval(Duration::from_secs(10)),
+            DBUS_CONNECT_RETRY_INTERVAL
+        );
+        assert_eq!(
+            dbus_connect_retry_interval(Duration::from_secs(60)),
+            DBUS_CONNECT_RETRY_INTERVAL
+        );
         // Active Wi-Fi CarPlay or post-creds handoff pause MUST suppress spurious
         // `BT_WAITING_HCI` warnings & unsolicited pages when D-Bus/BlueZ boot late.
         assert!(late_bluez_suppress_wait_or_page(true, false));
