@@ -644,12 +644,14 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn on_duck_audio(&self, volume_db: f64, duration_ms: f64) {
-        if let Some(m) = self.state.audio_mixer() {
-            m.on_duck_audio(volume_db, duration_ms);
-        }
+        let hw_split_bypass = self
+            .state
+            .audio_mixer()
+            .map(|m| m.on_duck_audio(volume_db, duration_ms))
+            .unwrap_or(false);
         cprx_life!(
             "CARPLAY_AUDIO_DUCK",
-            "volume_db={volume_db:.1} duration_ms={duration_ms:.0}"
+            "volume_db={volume_db:.1} duration_ms={duration_ms:.0} hw_split_bypass={hw_split_bypass}"
         );
     }
 

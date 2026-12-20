@@ -141,7 +141,7 @@ impl MixerCallbacks for DaemonMixerCallbacks {
     fn on_audio_ring_stats(&self, s: AudioRingStats) {
         cprx_life!(
             "AUDIO_RING_STATS",
-            "depth_ms={} min_ms={} max_ms={} target_ms={} drift_ppm={} underruns={} alt_underruns={} trims={}",
+            "depth_ms={} min_ms={} max_ms={} target_ms={} drift_ppm={} underruns={} alt_underruns={} trims={} alt_max_ms={}",
             s.media_ring_ms,
             s.media_min_ms,
             s.media_max_ms,
@@ -149,7 +149,8 @@ impl MixerCallbacks for DaemonMixerCallbacks {
             s.media_drift_ppm,
             s.media_underruns,
             s.alt_underruns,
-            s.media_trims
+            s.media_trims,
+            s.alt_max_ms
         );
     }
 }

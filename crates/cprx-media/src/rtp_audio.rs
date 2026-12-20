@@ -7,9 +7,7 @@ use crate::codecs::{
     AudioCodecKind, AudioFormatSpec, DownlinkDecoder, Stereo48kResampler, UplinkEncoder,
     downsample_48k_to_mono,
 };
-use crate::mixer::{
-    AudioMixerHandle, MAIN_HIGH_PREFILL_FRAMES, MixerLane, PREFILL_FRAMES, classify_stream_lane,
-};
+use crate::mixer::{AudioMixerHandle, MediaLaneProfile, MixerLane, classify_stream_lane};
 use cprx_hap::aead;
 use cprx_hap::hkdf::derive_data_stream_keys;
 use std::io;
@@ -406,12 +404,12 @@ where
     let log_cb = Arc::new(on_log);
     let alt_underruns_start = mixer.alt_underrun_count();
 
-    let media_prefill = (lane == MixerLane::Media).then_some(if cfg.stream_type == 102 {
-        MAIN_HIGH_PREFILL_FRAMES
+    let media_profile = (lane == MixerLane::Media).then_some(if cfg.stream_type == 102 {
+        MediaLaneProfile::MainHighBurst
     } else {
-        PREFILL_FRAMES
+        MediaLaneProfile::MainLowLatency
     });
-    mixer.on_stream_opened_with_prefill(lane, media_prefill);
+    mixer.on_stream_opened_with_profile(lane, media_profile);
 
     // 1. Spawn Downlink RTP RX (+ optional RTCP controlPort) single-thread `poll(2)` worker
     let stop_rx = Arc::clone(&stop);

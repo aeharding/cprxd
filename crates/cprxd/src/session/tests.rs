@@ -2890,6 +2890,50 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
     assert_eq!(ports_101.control_port, None);
     cb.on_teardown_audio(101);
 
+    // Verify `CARPLAY_AUDIO_DUCK` logs explicit `hw_split_bypass=<bool>` and `AUDIO_RING_STATS`
+    // appends `alt_max_ms=<u32>` in always-on quiet-mode flight recorder!
+    // First clear the Siri speaking mode set above so hardware-split Nav bypass is eligible
+    // (after confirming Siri preemption forces `hw_split_bypass=false`).
+    st.handle_continuity_command(ContinuityCommand::SetNavSplit {
+        enabled: true,
+        hold: false,
+    });
+    cb.on_duck_audio(-12.0, 500.0); // Siri still active -> hw_split_bypass=false
+    let mut no_siri = active_audio.clone();
+    no_siri.speech_entity = 0;
+    no_siri.speech_mode = -1;
+    cb.on_modes_changed(&no_siri);
+
+    st.handle_continuity_command(ContinuityCommand::SetNavSplit {
+        enabled: false,
+        hold: false,
+    });
+    cb.on_duck_audio(-14.0, 500.0);
+    st.handle_continuity_command(ContinuityCommand::SetNavSplit {
+        enabled: true,
+        hold: false,
+    });
+    cb.on_duck_audio(-14.0, 500.0);
+    cb.on_duck_audio(-144.0, 200.0);
+    cb.on_unduck_audio(0.0, 200.0);
+
+    let mixer_cb = super::hid_sink::DaemonMixerCallbacks {
+        state: Arc::clone(&st),
+    };
+    mixer_cb.on_audio_ring_stats(cprx_media::mixer::AudioRingStats {
+        media_open: true,
+        alt_open: true,
+        media_ring_ms: 420,
+        media_min_ms: 215,
+        media_max_ms: 780,
+        media_target_ms: 600,
+        media_drift_ppm: 0,
+        media_underruns: 0,
+        media_trims: 0,
+        alt_underruns: 0,
+        alt_max_ms: 40,
+    });
+
     // Verify `on_session_ended` clears cached `nav_split.hold` (`g.1 = false`) while preserving `enabled`.
     st.handle_continuity_command(ContinuityCommand::SetNavSplit {
         enabled: true,
@@ -2933,6 +2977,36 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
             l.contains("CARPLAY_CLOSE_AUDIO: stream_type=101") && l.contains("alt_underruns=0")
         }),
         "AltAudio 101 teardown must record alt_underruns in CARPLAY_CLOSE_AUDIO"
+    );
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("CARPLAY_AUDIO_DUCK: volume_db=-12.0 duration_ms=500 hw_split_bypass=false")
+        }),
+        "Siri preemption must force hw_split_bypass=false even when nav_split is enabled"
+    );
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("CARPLAY_AUDIO_DUCK: volume_db=-14.0 duration_ms=500 hw_split_bypass=false")
+        }),
+        "non-split polite duck must log hw_split_bypass=false"
+    );
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("CARPLAY_AUDIO_DUCK: volume_db=-14.0 duration_ms=500 hw_split_bypass=true")
+        }),
+        "hardware-split polite duck must log hw_split_bypass=true"
+    );
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("CARPLAY_AUDIO_DUCK: volume_db=-144.0 duration_ms=200 hw_split_bypass=false")
+        }),
+        "hardware-split deep mute must log hw_split_bypass=false"
+    );
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("AUDIO_RING_STATS: depth_ms=420 min_ms=215 max_ms=780 target_ms=600 drift_ppm=0 underruns=0 alt_underruns=0 trims=0 alt_max_ms=40")
+        }),
+        "AUDIO_RING_STATS must append alt_max_ms=40"
     );
 
     stop.store(true, Ordering::SeqCst);
