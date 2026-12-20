@@ -15,6 +15,15 @@ pub const POST_WIFI_DISCONNECT_WAIT: Duration = Duration::from_millis(3_000);
 pub const BT_DISCONNECT_DBUS_TIMEOUT_MIN: Duration = Duration::from_millis(3_000);
 /// Hard upper cap for BlueZ `Device1.Disconnect()` D-Bus reply timeouts in `disconnect_peer_sync`.
 pub const BT_DISCONNECT_DBUS_TIMEOUT_MAX: Duration = Duration::from_millis(3_500);
+/// Maximum wait for the pre-BlueZ cold-boot direct `AF_BLUETOOTH` `BTPROTO_RFCOMM` fast path
+/// before falling back to BlueZ `ConnectProfile`.
+///
+/// Real-world Bluetooth BR/EDR `1.28–2.56 s` page-scan windows plus link-key encryption setup
+/// routinely take `2.1–3.4 s` on cold boot (within standard `5,120 ms` HCI `Page_Timeout`);
+/// `4,500 ms` lets the in-flight cold-boot page complete without sitting idle waiting for
+/// `bluez_profiles_ready`, while staying immediately abortable (`<= 50 ms` poll) via
+/// `is_suppressed()` on Wi-Fi connect, disconnect, pairing mode, or daemon stop.
+pub const DIRECT_RFCOMM_BOOT_TIMEOUT: Duration = Duration::from_millis(4_500);
 
 /// Clamps the D-Bus `Device1.Disconnect()` reply timeout to `[3,000 ms, 3,500 ms]` so
 /// `LMP_DETACH` never hits a premature D-Bus reply timeout while remaining tightly bounded.
@@ -2007,7 +2016,7 @@ pub mod dbus_impl {
             local_adapter_mac,
             peer_bytes,
             channel,
-            Duration::from_millis(2_500),
+            super::DIRECT_RFCOMM_BOOT_TIMEOUT,
             is_suppressed,
         ) {
             DirectRfcommOutcome::Connected(fd) => {
@@ -3771,5 +3780,13 @@ mod tests {
 
         cache.clear_all();
         assert!(!cache.is_refused("E4:53:41:B8:C2:05", 7));
+    }
+
+    #[test]
+    fn direct_rfcomm_boot_timeout_covers_bredr_page_scan_within_hci_page_timeout() {
+        const HCI_STANDARD_PAGE_TIMEOUT: Duration = Duration::from_millis(5_120);
+        assert_eq!(DIRECT_RFCOMM_BOOT_TIMEOUT, Duration::from_millis(4_500));
+        assert!(DIRECT_RFCOMM_BOOT_TIMEOUT >= Duration::from_millis(4_000));
+        assert!(DIRECT_RFCOMM_BOOT_TIMEOUT <= HCI_STANDARD_PAGE_TIMEOUT);
     }
 }

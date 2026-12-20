@@ -99,6 +99,14 @@ pub fn format_hex_prefix(bytes: &[u8], max_bytes: usize) -> String {
     out
 }
 
+/// Extracts the wire payload-type byte for decrypt-error logging: RTCP (`from_rtx == true`)
+/// carries an 8-bit packet type (e.g. `0xD6`), whereas RTP (`from_rtx == false`) masks off
+/// the high Marker bit (`hdr1 & 0x7F`, e.g. `0xE0 -> 0x60`).
+#[inline]
+pub fn wire_packet_type_for_log(hdr1: u8, from_rtx: bool) -> u8 {
+    if from_rtx { hdr1 } else { hdr1 & 0x7F }
+}
+
 /// Computes peak absolute PCM amplitude (`0..=32768`, handling `i16::MIN` without overflow).
 #[inline]
 pub fn peak_abs_i16(samples: &[i16]) -> u16 {
@@ -606,12 +614,12 @@ impl<FLog: Fn(&str)> RtpRxWorker<FLog> {
         if let Some(suppressed) = self.decrypt_err_lim.record(Instant::now()) {
             let hdr0 = raw_pkt.first().copied().unwrap_or(0);
             let hdr1 = raw_pkt.get(1).copied().unwrap_or(0);
+            let pt = wire_packet_type_for_log(hdr1, from_rtx);
             let hex_prefix = format_hex_prefix(raw_pkt, 16);
             (self.log)(&format!(
-                "AUDIO_RX_ERR: stream_type={} kind=decrypt from_rtx={from_rtx} pkt_len={} hdr0=0x{hdr0:02x} pt=0x{:02x} hex_prefix={hex_prefix} suppressed={suppressed}",
+                "AUDIO_RX_ERR: stream_type={} kind=decrypt from_rtx={from_rtx} pkt_len={} hdr0=0x{hdr0:02x} pt=0x{pt:02x} hex_prefix={hex_prefix} suppressed={suppressed}",
                 self.stype,
                 raw_pkt.len(),
-                hdr1 & 0x7F
             ));
         }
     }
@@ -2104,5 +2112,100 @@ mod tests {
         assert_eq!(snap.rtp_lost, 0);
         assert_eq!(snap.decrypt_errs, 0);
         assert_eq!(snap.decode_errs, 0);
+    }
+
+    #[test]
+    fn wire_packet_type_for_log_preserves_8bit_rtcp_and_masks_rtp_marker() {
+        // RTP (from_rtx=false): mask off Marker bit (bit 7)
+        assert_eq!(wire_packet_type_for_log(0xE0, false), 0x60);
+        assert_eq!(wire_packet_type_for_log(0x66, false), 0x66);
+        // RTCP (from_rtx=true): preserve full 8-bit RTCP packet type (0xD6, NOT 0x56!)
+        assert_eq!(
+            wire_packet_type_for_log(RTCP_PT_RETRANSMIT_RESP, true),
+            0xD6
+        );
+        assert_eq!(wire_packet_type_for_log(RTCP_PT_AUDIO_SYNC, true), 0xD4);
+
+        // End-to-end check: a bad-tag RTCP 0xD6 packet on controlPort logs `pt=0xd6` (not `0x56`)
+        use crate::alsa::StereoPlaybackSink;
+        use crate::mixer::{AudioMixerHandle, MixerCallbacks};
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex;
+
+        struct DummySink;
+        impl StereoPlaybackSink for DummySink {
+            fn ensure_open(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn is_open(&self) -> bool {
+                false
+            }
+            fn write_frames(&mut self, buf: &[i16]) -> io::Result<usize> {
+                Ok(buf.len() / 2)
+            }
+            fn delay_frames(&self) -> Option<isize> {
+                Some(0)
+            }
+            fn drop_and_prepare(&mut self) {}
+            fn close(&mut self) {}
+        }
+        struct DummyCb;
+        impl MixerCallbacks for DummyCb {
+            fn on_alt_audio_state(&self, _active: bool) {}
+            fn on_nav_split_state(&self, _active: bool) {}
+            fn on_audio_error(&self, _msg: &str) {}
+        }
+
+        let mixer_stop = Arc::new(AtomicBool::new(false));
+        let mixer =
+            AudioMixerHandle::spawn(false, DummySink, Arc::new(DummyCb), Arc::clone(&mixer_stop));
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_c = Arc::clone(&logs);
+        let cfg = RtpAudioStreamConfig {
+            stream_type: 102,
+            stream_connection_id: 2201,
+            audio_format: 1 << 22,
+            audio_type: "media".into(),
+            input: false,
+            spf: 1024,
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_scope_id: 0,
+            peer_data_port: None,
+            peer_control_port: None,
+            shared_secret: [0x11u8; 32],
+            alsa_dev: "null".into(),
+            mic_tx_sndbuf: 32_768,
+        };
+        let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
+            logs_c.lock().unwrap().push(msg.to_string());
+        })
+        .expect("spawn MainHighAudio 102");
+        let ctrl_port = ports.control_port.expect("MainHighAudio 102 controlPort");
+
+        let mut bad_d6 = vec![0u8; 4 + RTP_MIN_ENC_PACKET_LEN];
+        bad_d6[0] = 0x80;
+        bad_d6[1] = RTCP_PT_RETRANSMIT_RESP;
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        tx.send_to(&bad_d6, ("127.0.0.1", ctrl_port)).unwrap();
+
+        for _ in 0..40 {
+            if handle.stats_snapshot().decrypt_errs >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        handle.stop();
+        mixer_stop.store(true, Ordering::SeqCst);
+
+        let got = logs.lock().unwrap();
+        assert!(
+            got.iter().any(|l| {
+                l.contains("AUDIO_RX_ERR: stream_type=102 kind=decrypt from_rtx=true")
+                    && l.contains("pt=0xd6")
+                    && !l.contains("pt=0x56")
+            }),
+            "expected failed RTCP 0xD6 decrypt log with full 8-bit pt=0xd6, got: {got:?}"
+        );
     }
 }
