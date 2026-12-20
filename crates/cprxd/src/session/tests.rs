@@ -2969,14 +2969,16 @@ fn modes_transition_and_audio_diagnostics_log_loudly_without_spam() {
                 && l.contains("rx_pkts=0")
                 && l.contains("rx_frames=0")
                 && l.contains("max_peak_i16=0")
+                && l.contains("rtp_ooo=0 rtp_lost=0 rtp_rtx_tx=0 rtp_rtx_ok=0")
         }),
-        "on_teardown_audio must record CARPLAY_CLOSE_AUDIO rx totals in always-on flight recorder"
+        "on_teardown_audio must record CARPLAY_CLOSE_AUDIO rx + RTP recovery totals in always-on flight recorder"
     );
     assert!(
         diag.lines.iter().any(|l| {
-            l.contains("CARPLAY_CLOSE_AUDIO: stream_type=101") && l.contains("alt_underruns=0")
+            l.contains("CARPLAY_CLOSE_AUDIO: stream_type=101")
+                && l.contains("rtp_ooo=0 rtp_lost=0 rtp_rtx_tx=0 rtp_rtx_ok=0 alt_underruns=0")
         }),
-        "AltAudio 101 teardown must record alt_underruns in CARPLAY_CLOSE_AUDIO"
+        "AltAudio 101 teardown must record RTP recovery counters + alt_underruns in CARPLAY_CLOSE_AUDIO"
     );
     assert!(
         diag.lines.iter().any(|l| {

@@ -23,12 +23,12 @@ pub const PREFILL_FRAMES: usize = 3_360; // 70 ms @ 48 kHz
 /// 550 ms initial jitter prefill for `MainHighAudio (102)` AAC-LC `Media` streams
 /// (`JBL = 1000 ms`), absorbing iOS `420–450 ms` burst/quiet cycles with `>= 100 ms` margin.
 pub const MAIN_HIGH_PREFILL_FRAMES: usize = 26_400; // 550 ms @ 48 kHz
-/// 40 ms jitter prefill for `AltPrompt (101)` spoken nav/alerts (half of negotiated `80 ms`
-/// `latency_ms`, absorbing 2 delayed 20 ms Opus packets with zero audible lag).
-pub const ALT_PREFILL_FRAMES: usize = 1_920; // 40 ms @ 48 kHz
-/// Flush timeout for short `< 40 ms` `AltPrompt` alert chimes if no follow-up packet arrives
-/// while the stream remains open.
-pub const ALT_SHORT_CHIME_FLUSH_MS: u64 = 40;
+/// 80 ms jitter prefill for `AltPrompt (101)` spoken nav/alerts (matching iOS negotiated `80 ms`
+/// `latency_ms` so `50–80 ms` 2.4 GHz Wi-Fi jitter bursts never hitch spoken navigation).
+pub const ALT_PREFILL_FRAMES: usize = 3_840; // 80 ms @ 48 kHz
+/// Flush timeout for short `< 80 ms` `AltPrompt` alert chimes if no follow-up packet arrives
+/// while the stream remains open (short chimes also flush immediately on stream close).
+pub const ALT_SHORT_CHIME_FLUSH_MS: u64 = 80;
 /// Steady-state target `Media` ring depth for `MainAudio (100)` PCM streams (`100 ms @ 48 kHz`).
 pub const MEDIA_TARGET_FRAMES: usize = 4_800;
 /// Steady-state target `Media` ring depth for `MainHighAudio (102)` AAC-LC streams (`600 ms @ 48 kHz`).
@@ -97,6 +97,16 @@ pub enum MediaLaneProfile {
 }
 
 impl MediaLaneProfile {
+    /// Single-source mapping from AirPlay audio `stream_type` to its typed `Media` lane profile.
+    #[inline]
+    pub const fn for_stream_type(stream_type: u8) -> Self {
+        if stream_type == 102 {
+            Self::MainHighBurst
+        } else {
+            Self::MainLowLatency
+        }
+    }
+
     #[inline]
     pub const fn prefill_frames(self) -> usize {
         match self {
@@ -484,7 +494,7 @@ impl MixerCore {
 
     /// Registers an opened audio stream on `lane`, optionally configuring a typed
     /// [`MediaLaneProfile`] (`MainHighBurst` for `stream_type = 102`, `MainLowLatency` for
-    /// `stream_type = 100`; `AltPrompt` uses `ALT_PREFILL_FRAMES` = 40 ms jitter buffer, and
+    /// `stream_type = 100`; `AltPrompt` uses `ALT_PREFILL_FRAMES` = 80 ms jitter buffer, and
     /// `Voice` remains at 0 ms instant attack).
     pub fn on_stream_opened_with_profile(
         &mut self,
@@ -525,7 +535,7 @@ impl MixerCore {
             MixerLane::AltPrompt => {
                 self.open_alt_streams = self.open_alt_streams.saturating_sub(1);
                 if self.open_alt_streams == 0 {
-                    // Force-prime any short (< 40 ms) chime or final prompt syllable on close so
+                    // Force-prime any short (< 80 ms) chime or final prompt syllable on close so
                     // it always plays out completely.
                     self.alt.force_prime_if_nonempty();
                     if self.alt.is_empty() {
@@ -701,9 +711,9 @@ impl MixerCore {
         match lane {
             MixerLane::Media => self.media.push_stereo(stereo_48k),
             MixerLane::AltPrompt => {
-                // Accumulate `ALT_PREFILL_FRAMES` (40 ms) before draining so single 20–40 ms
-                // wireless gaps mid-sentence never hitch spoken navigation; short < 40 ms chimes
-                // flush via `on_stream_closed` or the 40 ms `ALT_SHORT_CHIME_FLUSH_MS` deadline.
+                // Accumulate `ALT_PREFILL_FRAMES` (80 ms) before draining so `50–80 ms` 2.4 GHz
+                // wireless gaps mid-sentence never hitch spoken navigation; short < 80 ms chimes
+                // flush via `on_stream_closed` or the 80 ms `ALT_SHORT_CHIME_FLUSH_MS` deadline.
                 self.alt.push_stereo(stereo_48k);
                 self.alt_win_max_frames = self.alt_win_max_frames.max(self.alt.len_frames());
                 self.alt_forced_flush = false;
@@ -832,7 +842,7 @@ impl MixerCore {
         1.0 + (ppm_f * 1e-6)
     }
 
-    /// Force-primes a short `< 40 ms` `AltPrompt` alert chime if no follow-up packet has arrived
+    /// Force-primes a short `< 80 ms` `AltPrompt` alert chime if no follow-up packet has arrived
     /// within `ALT_SHORT_CHIME_FLUSH_MS` so short chimes play out completely even when the stream
     /// stays open.
     fn maybe_flush_short_alt_chime(&mut self, now_ms: u64) {
@@ -1098,7 +1108,7 @@ impl MixerCore {
         }
 
         // Count one AltPrompt underrun episode whenever an open, primed AltPrompt stream starves
-        // mid-prompt (ignoring intentional short-chime 40 ms flushes and clean close drains).
+        // mid-prompt (ignoring intentional short-chime 80 ms flushes and clean close drains).
         if alt_was_primed && !self.alt.primed {
             if self.open_alt_streams > 0 && !self.alt_forced_flush {
                 self.alt_underruns = self.alt_underruns.saturating_add(1);
@@ -1657,7 +1667,7 @@ mod tests {
             "expected unity mono R=6000 under hardware split, got {r_mono}"
         );
 
-        // 3) Spoken AltPrompt arrives while pre-split is already at 1.0 -> once 40 ms jitter
+        // 3) Spoken AltPrompt arrives while pre-split is already at 1.0 -> once 80 ms jitter
         //    prefill accumulates, pure Nav on Ch 0 Left and unity mono Media on Ch 1 Right!
         m.on_stream_opened(MixerLane::AltPrompt, 125);
         let alt_pcm = vec![8_000i16; ALT_PREFILL_FRAMES * 2];
@@ -1675,13 +1685,13 @@ mod tests {
         );
 
         // 4) Host sets `hold=true` for post-prompt Volume HUD hold before prompt/duck ends:
-        //    drain remaining buffered AltPrompt tail cleanly, then AltAudioState drops to false,
-        //    YET split_alpha stays 1.0 so Ch 0 Left stays 0!
+        //    drain remaining buffered AltPrompt tail cleanly (7 periods left of 80 ms), then
+        //    AltAudioState drops to false, YET split_alpha stays 1.0 so Ch 0 Left stays 0!
         let _ = m.set_nav_split(true, true, 135);
         let _ = m.on_stream_closed(MixerLane::AltPrompt, 135);
         let _ = m.on_unduck_audio(0.0, 10.0, 135);
         let mut saw_alt_false = false;
-        for step in 0..5u64 {
+        for step in 0..9u64 {
             let (_, ed) = m.mix_period(&mut out, 140 + step * 10);
             if ed.alt_audio_state == Some(false) {
                 saw_alt_false = true;
@@ -1715,11 +1725,11 @@ mod tests {
 
         // 5) Host releases `hold=false` -> split_alpha smoothly ramps 1.0 -> 0.0 over 20 ms,
         //    restoring pure stereo (L=10000, R=2000)!
-        let e_rel = m.set_nav_split(true, false, 190);
+        let e_rel = m.set_nav_split(true, false, 230);
         assert_eq!(e_rel.nav_split_state, Some(false));
-        let _ = m.mix_period(&mut out, 200);
+        let _ = m.mix_period(&mut out, 240);
         assert!((m.split_alpha() - 0.5).abs() < 0.02);
-        let _ = m.mix_period(&mut out, 210);
+        let _ = m.mix_period(&mut out, 250);
         assert!(m.split_alpha() <= 0.001);
         assert!((out[(PERIOD_FRAMES - 1) * 2] - 10_000).abs() <= 10);
         assert!((out[(PERIOD_FRAMES - 1) * 2 + 1] - 2_000).abs() <= 10);
@@ -1915,7 +1925,7 @@ mod tests {
         thread::sleep(Duration::from_millis(30));
         assert_eq!(writes.load(Ordering::Acquire), 0);
 
-        // Push 40 ms prefill audio -> Condvar must wake well under 50 ms (vs 500 ms idle timeout)!
+        // Push 80 ms prefill audio -> Condvar must wake well under 50 ms (vs 500 ms idle timeout)!
         let t0 = Instant::now();
         let pcm = vec![2000i16; ALT_PREFILL_FRAMES * 2];
         mixer.push_pcm(MixerLane::AltPrompt, &pcm);
@@ -1937,9 +1947,18 @@ mod tests {
     }
 
     #[test]
-    fn lane_prefill_thresholds_media_70ms_alt_40ms_and_voice_immediate() {
+    fn lane_prefill_thresholds_media_70ms_alt_80ms_and_voice_immediate() {
         assert_eq!(PREFILL_FRAMES, 3_360);
-        assert_eq!(ALT_PREFILL_FRAMES, 1_920);
+        assert_eq!(ALT_PREFILL_FRAMES, 3_840);
+        assert_eq!(ALT_SHORT_CHIME_FLUSH_MS, 80);
+        assert_eq!(
+            MediaLaneProfile::for_stream_type(102),
+            MediaLaneProfile::MainHighBurst
+        );
+        assert_eq!(
+            MediaLaneProfile::for_stream_type(100),
+            MediaLaneProfile::MainLowLatency
+        );
         let mut out = [0i16; PERIOD_FRAMES * 2];
 
         // MainAudio (100) Media stays unprimed below 3,360 frames (70 ms @ 48 kHz).
@@ -1959,7 +1978,7 @@ mod tests {
         assert!(had_after);
         assert_eq!((out[0], out[1]), (3_000, 3_000));
 
-        // AltPrompt accumulates 40 ms (1,920 frames) jitter prefill before priming!
+        // AltPrompt accumulates 80 ms (3,840 frames) jitter prefill before priming!
         let mut m_alt = MixerCore::new(false);
         m_alt.on_stream_opened(MixerLane::AltPrompt, 100);
         let alt_below = vec![4_200i16; (ALT_PREFILL_FRAMES - 1) * 2];
@@ -2371,12 +2390,12 @@ mod tests {
     }
 
     #[test]
-    fn alt_prompt_40ms_prefill_short_chime_flush_and_underrun_telemetry() {
+    fn alt_prompt_80ms_prefill_short_chime_flush_and_underrun_telemetry() {
         let mut out = [0i16; PERIOD_FRAMES * 2];
 
-        // 1) Short < 40 ms chime while AltPrompt stream stays open:
-        //    stays unprimed for < 40 ms, schedules 40 ms Condvar wakeup, then flushes completely
-        //    at +40 ms with ZERO false alt_underruns!
+        // 1) Short < 80 ms chime while AltPrompt stream stays open:
+        //    stays unprimed for < 80 ms, schedules 80 ms Condvar wakeup, then flushes completely
+        //    at +80 ms with ZERO false alt_underruns!
         let mut m = MixerCore::new(false);
         m.on_stream_opened(MixerLane::AltPrompt, 1_000);
         let chime_20ms = vec![5_500i16; PERIOD_FRAMES * 4]; // 960 stereo frames = 20 ms
@@ -2385,61 +2404,77 @@ mod tests {
         assert_eq!(
             m.next_idle_wait(1_000),
             Some(Duration::from_millis(ALT_SHORT_CHIME_FLUSH_MS)),
-            "unprimed < 40 ms AltPrompt must schedule exact 40 ms Condvar wakeup"
+            "unprimed < 80 ms AltPrompt must schedule exact 80 ms Condvar wakeup"
         );
-        let (had_early, _) = m.mix_period(&mut out, 1_030);
+        let (had_early, _) = m.mix_period(&mut out, 1_070);
         assert!(
             !had_early,
-            "chime must wait full 40 ms before auto-flushing"
+            "chime must wait full 80 ms before auto-flushing"
         );
 
-        // At t = 1_040 (+40 ms), short chime auto-primes and drains both 10 ms periods cleanly!
-        let (had_p1, _) = m.mix_period(&mut out, 1_040);
+        // At t = 1_080 (+80 ms), short chime auto-primes and drains both 10 ms periods cleanly!
+        let (had_p1, _) = m.mix_period(&mut out, 1_080);
         assert!(had_p1);
         assert_eq!(out[0], 5_500);
-        let (had_p2, _) = m.mix_period(&mut out, 1_050);
+        let (had_p2, _) = m.mix_period(&mut out, 1_090);
         assert!(had_p2);
         assert_eq!(out[0], 5_500);
         // Period 3 observes empty ring and clears primed WITHOUT counting a false alt_underrun!
-        let (had_p3, _) = m.mix_period(&mut out, 1_060);
+        let (had_p3, _) = m.mix_period(&mut out, 1_100);
         assert!(!had_p3);
         assert_eq!(
             m.alt_underrun_count(),
             0,
-            "40 ms short-chime flush must NOT count as a mid-stream alt_underrun"
+            "80 ms short-chime flush must NOT count as a mid-stream alt_underrun"
         );
 
-        // 2) Full 40 ms prefill (2 × 20 ms Opus packets) primes immediately, then a > 40 ms
-        //    mid-stream Wi-Fi gap while open increments `alt_underruns == 1`!
+        // 2) Full 80 ms prefill (4 × 20 ms Opus packets) primes on packet #4, absorbs a 60 ms
+        //    Wi-Fi jitter gap with 0 underruns, and only increments `alt_underruns == 1` on a
+        //    > 80 ms starvation gap while open!
         let pkt_20ms = vec![7_000i16; PERIOD_FRAMES * 4]; // 960 frames = 20 ms
-        m.push_pcm(MixerLane::AltPrompt, &pkt_20ms, 2_000);
-        assert!(!m.has_drainable_audio(), "1st 20 ms packet stays unprimed");
-        m.push_pcm(MixerLane::AltPrompt, &pkt_20ms, 2_020);
+        for i in 0..3u64 {
+            m.push_pcm(MixerLane::AltPrompt, &pkt_20ms, 2_000 + i * 20);
+            assert!(
+                !m.has_drainable_audio(),
+                "packet #{} (< 80 ms) stays unprimed",
+                i + 1
+            );
+        }
+        m.push_pcm(MixerLane::AltPrompt, &pkt_20ms, 2_060);
         assert!(
             m.has_drainable_audio(),
-            "2nd 20 ms packet hits 40 ms prefill"
+            "4th 20 ms packet hits 80 ms prefill"
         );
 
-        // Drain 4 periods (40 ms buffered) + 1 starved period while stream stays open
-        for step in 0..4u64 {
-            let (had, _) = m.mix_period(&mut out, 2_020 + step * 10);
+        // Simulate a 60 ms Wi-Fi jitter burst (6 periods drain, 20 ms still buffered -> 0 underruns!)
+        for step in 0..6u64 {
+            let (had, _) = m.mix_period(&mut out, 2_060 + step * 10);
             assert!(had);
             assert_eq!(out[0], 7_000);
         }
-        assert_eq!(m.alt_underrun_count(), 0);
-        let (had_starved, _) = m.mix_period(&mut out, 2_060);
+        assert_eq!(
+            m.alt_underrun_count(),
+            0,
+            "60 ms Wi-Fi jitter burst must be fully absorbed by 80 ms AltPrompt prefill"
+        );
+        // Drain final 2 periods (total 80 ms) + 1 starved period while stream stays open
+        for step in 6..8u64 {
+            let (had, _) = m.mix_period(&mut out, 2_060 + step * 10);
+            assert!(had);
+        }
+        let (had_starved, _) = m.mix_period(&mut out, 2_140);
         assert!(!had_starved);
         assert_eq!(
             m.alt_underrun_count(),
             1,
-            "mid-stream starvation while AltPrompt is open must record alt_underruns=1"
+            "mid-stream starvation (> 80 ms) while AltPrompt is open must record alt_underruns=1"
         );
         let win1 = m.take_ring_stats_window();
         assert_eq!(win1.alt_underruns, 1);
         assert!(win1.alt_open);
         assert_eq!(
-            win1.alt_max_ms, 40,
-            "window high-water mark must report 40 ms peak AltPrompt jitter depth"
+            win1.alt_max_ms, 80,
+            "window high-water mark must report 80 ms peak AltPrompt jitter depth"
         );
         // Next window after drain resets `alt_max_ms` cleanly to 0 until more AltPrompt audio arrives.
         assert_eq!(
@@ -2449,13 +2484,13 @@ mod tests {
         );
 
         // 3) Clean close after re-priming (or short tail) drains completely with ZERO extra underruns!
-        m.push_pcm(MixerLane::AltPrompt, &pkt_20ms, 2_100);
+        m.push_pcm(MixerLane::AltPrompt, &pkt_20ms, 2_200);
         assert_eq!(m.ring_stats_snapshot().alt_max_ms, 20);
         assert!(!m.has_drainable_audio());
-        m.on_stream_closed(MixerLane::AltPrompt, 2_110);
+        m.on_stream_closed(MixerLane::AltPrompt, 2_210);
         assert!(m.has_drainable_audio(), "close must force-prime short tail");
         for step in 0..4u64 {
-            let _ = m.mix_period(&mut out, 2_110 + step * 10);
+            let _ = m.mix_period(&mut out, 2_210 + step * 10);
         }
         assert_eq!(
             m.alt_underrun_count(),

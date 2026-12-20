@@ -87,24 +87,32 @@ fn log_close_audio(
     if stream_type == 101 || lane == MixerLane::AltPrompt {
         cprx_life!(
             "CARPLAY_CLOSE_AUDIO",
-            "stream_type={stream_type} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={} alt_underruns={alt_underruns_delta}",
+            "stream_type={stream_type} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={} rtp_ooo={} rtp_lost={} rtp_rtx_tx={} rtp_rtx_ok={} alt_underruns={alt_underruns_delta}",
             s.rx_packets,
             s.rx_frames,
             s.ctrl_rx_packets,
             s.max_peak_i16,
             s.decrypt_errs,
-            s.decode_errs
+            s.decode_errs,
+            s.rtp_ooo,
+            s.rtp_lost,
+            s.rtp_rtx_tx,
+            s.rtp_rtx_ok
         );
     } else {
         cprx_life!(
             "CARPLAY_CLOSE_AUDIO",
-            "stream_type={stream_type} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={}",
+            "stream_type={stream_type} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={} rtp_ooo={} rtp_lost={} rtp_rtx_tx={} rtp_rtx_ok={}",
             s.rx_packets,
             s.rx_frames,
             s.ctrl_rx_packets,
             s.max_peak_i16,
             s.decrypt_errs,
-            s.decode_errs
+            s.decode_errs,
+            s.rtp_ooo,
+            s.rtp_lost,
+            s.rtp_rtx_tx,
+            s.rtp_rtx_ok
         );
     }
 }
