@@ -6,4 +6,5 @@ pub mod alsa;
 pub mod codecs;
 pub mod mixer;
 pub mod rtp_audio;
+pub mod rtp_reorder;
 pub mod screen;
