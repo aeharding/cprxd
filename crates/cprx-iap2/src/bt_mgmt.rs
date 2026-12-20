@@ -32,8 +32,26 @@ pub const MGMT_EV_CMD_STATUS: u16 = 0x0002;
 
 pub const MGMT_STATUS_SUCCESS: u8 = 0x00;
 pub const MGMT_STATUS_NOT_CONNECTED: u8 = 0x02;
+/// Returned by Linux 6.x/7.x `net/bluetooth/mgmt.c` `disconnect_sync()` via
+/// `mgmt_status(-ENOTCONN)` when the target peer ACL is already disconnected.
+pub const MGMT_STATUS_DISCONNECTED: u8 = 0x0E;
 pub const MGMT_STATUS_NOT_POWERED: u8 = 0x0F;
 pub const MGMT_STATUS_INVALID_INDEX: u8 = 0x11;
+
+/// Returns `true` when a Linux `MGMT_OP_DISCONNECT (0x0014)` completion status confirms
+/// the target peer has no active BR/EDR ACL link (`SUCCESS`, `NOT_CONNECTED`, `DISCONNECTED`,
+/// or `NOT_POWERED`). Real failures (e.g. `FAILED 0x03`, `TIMEOUT 0x08`, `INVALID_PARAMS 0x0D`)
+/// return `false`.
+#[inline]
+pub const fn is_mgmt_disconnect_confirmed(status: u8) -> bool {
+    matches!(
+        status,
+        MGMT_STATUS_SUCCESS
+            | MGMT_STATUS_NOT_CONNECTED
+            | MGMT_STATUS_DISCONNECTED
+            | MGMT_STATUS_NOT_POWERED
+    )
+}
 
 pub const MGMT_SETTING_POWERED: u32 = 1 << 0;
 pub const MGMT_SETTING_FAST_CONNECTABLE: u32 = 1 << 2;
@@ -593,10 +611,7 @@ pub mod linux {
         let params = encode_disconnect_params(mac);
         let (status, _) = mgmt_transact(sock.0, hci_index, MGMT_OP_DISCONNECT, &params, timeout)
             .map_err(|e| format!("MGMT DISCONNECT failed: {e}"))?;
-        let confirmed = matches!(
-            status,
-            MGMT_STATUS_SUCCESS | MGMT_STATUS_NOT_CONNECTED | MGMT_STATUS_NOT_POWERED
-        );
+        let confirmed = is_mgmt_disconnect_confirmed(status);
         Ok(MgmtDisconnectOutcome {
             confirmed,
             elapsed_ms: start.elapsed().as_millis() as u64,
@@ -877,6 +892,30 @@ mod tests {
                 status: MGMT_STATUS_NOT_CONNECTED,
             })
         );
+
+        // Linux 6.x/7.x `disconnect_sync()` returns MGMT_STATUS_DISCONNECTED (0x0E) via
+        // `mgmt_status(-ENOTCONN)` when the peer is already disconnected!
+        let cc_disc = [
+            0x01, 0x00, 0x00, 0x00, 0x0A, 0x00, 0x14, 0x00, 0x0E, 0xA9, 0x90, 0x45, 0x8F, 0xE2,
+            0x58, 0x00,
+        ];
+        assert_eq!(
+            decode_mgmt_frame(&cc_disc, 0),
+            Some(MgmtReply::CmdComplete {
+                cmd_opcode: MGMT_OP_DISCONNECT,
+                status: MGMT_STATUS_DISCONNECTED,
+                params: vec![0xA9, 0x90, 0x45, 0x8F, 0xE2, 0x58, 0x00],
+            })
+        );
+        assert!(is_mgmt_disconnect_confirmed(MGMT_STATUS_SUCCESS));
+        assert!(is_mgmt_disconnect_confirmed(MGMT_STATUS_NOT_CONNECTED));
+        assert!(is_mgmt_disconnect_confirmed(MGMT_STATUS_DISCONNECTED));
+        assert!(is_mgmt_disconnect_confirmed(MGMT_STATUS_NOT_POWERED));
+        assert!(!is_mgmt_disconnect_confirmed(0x03)); // MGMT_STATUS_FAILED
+        assert!(!is_mgmt_disconnect_confirmed(0x08)); // MGMT_STATUS_TIMEOUT
+        assert!(!is_mgmt_disconnect_confirmed(0x0B)); // MGMT_STATUS_REJECTED
+        assert!(!is_mgmt_disconnect_confirmed(0x0D)); // MGMT_STATUS_INVALID_PARAMS
+        assert!(!is_mgmt_disconnect_confirmed(MGMT_STATUS_INVALID_INDEX));
 
         // Parse READ_INFO & verify cold-power plan vs already-powered no-op plan
         let mut info_bytes = vec![0u8; 280];

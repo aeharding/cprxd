@@ -18,6 +18,42 @@ use std::time::Duration;
 pub const SCREEN_HDR_LEN: usize = 128;
 pub const MAX_VPU_FRAME_BYTES: usize = 4 * 1024 * 1024;
 pub const VPU_SOCK_SNDBUF: libc::c_int = 1_048_576;
+/// Active-motion inter-frame interval ceiling (`250 ms`); longer gaps are idle screen pauses.
+pub const SCREEN_ACTIVE_MAX_DT_US: u64 = 250_000;
+/// Multi-frame TCP burst clump threshold (`4 ms`): consecutive frames arriving `< 4 ms` apart
+/// indicate transport/radio batching rather than smooth 60 fps pacing.
+pub const SCREEN_CLUMP_US: u64 = 4_000;
+
+/// Extracts the raw 32.32 fixed-point NTP presentation timestamp (`params[0]`, `u64 LE`) from a
+/// 128-byte Screen `OPCODE_VIDEO_FRAME` header (`docs/WIRE_SPEC.md` §10.1).
+#[inline]
+pub fn screen_hdr_pts_ntp(hdr: &[u8; SCREEN_HDR_LEN]) -> u64 {
+    u64::from_le_bytes([
+        hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+    ])
+}
+
+/// Computes the monotonic presentation-timestamp delta in microseconds between two consecutive
+/// Screen `OPCODE_VIDEO_FRAME` 32.32 fixed-point NTP timestamps (`hdr[8..16]`).
+///
+/// Wrapping-safe across 32-bit NTP second rollovers, overflow-free in 64-bit arithmetic, and
+/// returns `None` if either timestamp is `0`, non-monotonic/duplicate, or exceeds
+/// `SCREEN_ACTIVE_MAX_DT_US` (`250 ms`) so idle pauses or zero-PTS peers never skew cadence stats.
+#[inline]
+pub fn ntp_pts_delta_us(prev_ntp: u64, cur_ntp: u64) -> Option<u32> {
+    if prev_ntp == 0 || cur_ntp == 0 {
+        return None;
+    }
+    let diff_ntp = cur_ntp.wrapping_sub(prev_ntp);
+    if (diff_ntp as i64) <= 0 || (diff_ntp >> 32) > 0 {
+        return None;
+    }
+    // `diff_ntp <= 0xFFFF_FFFF` -> `diff_ntp * 1_000_000 + 2^31 < 4.3e15 << u64::MAX`.
+    let dt_us = ((diff_ntp * 1_000_000 + (1u64 << 31)) >> 32) as u32;
+    (1..=(SCREEN_ACTIVE_MAX_DT_US as u32))
+        .contains(&dt_us)
+        .then_some(dt_us)
+}
 
 pub const OPCODE_VIDEO_FRAME: u8 = 0;
 pub const OPCODE_VIDEO_CONFIG: u8 = 1;
@@ -522,46 +558,60 @@ fn read_exact_stoppable(
     Ok(ReadExactOutcome::Complete)
 }
 
-/// Formats one 30 s `SCREEN_CADENCE` summary line including inter-frame percentiles, stall counts,
+/// Compact in-place shellsort (~80 B codegen vs ~8 KiB driftsort; <0.1 ms once/30s).
+fn shellsort_u32(vals: &mut [u32]) {
+    let n = vals.len();
+    let mut gap = n / 2;
+    while gap > 0 {
+        for i in gap..n {
+            let v = vals[i];
+            let mut j = i;
+            while j >= gap && vals[j - gap] > v {
+                vals[j] = vals[j - gap];
+                j -= gap;
+            }
+            vals[j] = v;
+        }
+        gap /= 2;
+    }
+}
+
+#[inline]
+fn percentile_tenths_ms(sorted: &[u32], pct: usize) -> (u32, u32) {
+    let n = sorted.len();
+    let idx = ((n - 1) * pct / 100).min(n - 1);
+    let tenths = sorted[idx] / 100;
+    (tenths / 10, tenths % 10)
+}
+
+/// Formats one 30 s `SCREEN_CADENCE` summary line including inter-frame arrival percentiles,
+/// stall & burst-clump counts (`gt25`, `gt35`, `gt50`, `clump4`), optional encoder presentation
+/// timestamp cadence (`pts_p50_ms`, `pts_p95_ms` when peer sends valid NTP 32.32 PTS),
 /// active-motion H.264 payload bitrate/size telemetry (`kbps`, `avg_bytes`, `max_bytes`), max VPU
 /// Unix-socket handoff write time (`vpu_max_ms`), and optional Linux `TCP_INFO` socket health
 /// (`rtt_ms`, `rttvar_ms`, `rcv_rtt_ms`, `rcv_space`, `retrans`, optional `ooo`).
 #[allow(clippy::too_many_arguments)]
 pub fn format_cadence_summary(
     dts: &mut [u32],
+    pts_dts: &mut [u32],
     gt25: u32,
     gt35: u32,
     gt50: u32,
+    clump_lt4: u32,
     active_us: u64,
     active_bytes: u64,
     max_bytes: u32,
     vpu_max_us: u32,
     tcp: Option<ScreenTcpMetrics>,
 ) -> String {
+    use std::fmt::Write as _;
+
     let n = dts.len();
     debug_assert!(n > 0);
-    // Compact shellsort (~80 B codegen vs ~8 KiB driftsort; <0.1 ms once/30s)
-    let mut gap = n / 2;
-    while gap > 0 {
-        for i in gap..n {
-            let v = dts[i];
-            let mut j = i;
-            while j >= gap && dts[j - gap] > v {
-                dts[j] = dts[j - gap];
-                j -= gap;
-            }
-            dts[j] = v;
-        }
-        gap /= 2;
-    }
-    let pct_tenths = |num: usize| -> (u32, u32) {
-        let idx = ((n - 1) * num / 100).min(n - 1);
-        let tenths = dts[idx] / 100;
-        (tenths / 10, tenths % 10)
-    };
-    let (p50_i, p50_f) = pct_tenths(50);
-    let (p95_i, p95_f) = pct_tenths(95);
-    let (p99_i, p99_f) = pct_tenths(99);
+    shellsort_u32(dts);
+    let (p50_i, p50_f) = percentile_tenths_ms(dts, 50);
+    let (p95_i, p95_f) = percentile_tenths_ms(dts, 95);
+    let (p99_i, p99_f) = percentile_tenths_ms(dts, 99);
     let max_t = dts[n - 1] / 100;
     let avg_bytes = active_bytes / (n as u64);
     // Clamp sub-frame burst durations (>= 1 frame @ 60 fps = 16,667 us) so tiny 2-frame TCP clumps
@@ -573,7 +623,7 @@ pub fn format_cadence_summary(
     let kbps = active_bytes.saturating_mul(8_000) / denom_us;
     let vpu_t = vpu_max_us / 100;
     let mut line = format!(
-        "frames={n} effective_fps={}.{} stutter25_pct={}.{} stutter50_pct={}.{} dt_p50_ms={p50_i}.{p50_f} dt_p95_ms={p95_i}.{p95_f} dt_p99_ms={p99_i}.{p99_f} dt_max_ms={}.{} gt25={gt25} gt35={gt35} gt50={gt50} kbps={kbps} avg_bytes={avg_bytes} max_bytes={max_bytes} vpu_max_ms={}.{}",
+        "frames={n} effective_fps={}.{} stutter25_pct={}.{} stutter50_pct={}.{} dt_p50_ms={p50_i}.{p50_f} dt_p95_ms={p95_i}.{p95_f} dt_p99_ms={p99_i}.{p99_f} dt_max_ms={}.{} gt25={gt25} gt35={gt35} gt50={gt50} clump4={clump_lt4}",
         eff_fps_t / 10,
         eff_fps_t % 10,
         st25_t / 10,
@@ -582,6 +632,19 @@ pub fn format_cadence_summary(
         st50_t % 10,
         max_t / 10,
         max_t % 10,
+    );
+    if !pts_dts.is_empty() {
+        shellsort_u32(pts_dts);
+        let (pp50_i, pp50_f) = percentile_tenths_ms(pts_dts, 50);
+        let (pp95_i, pp95_f) = percentile_tenths_ms(pts_dts, 95);
+        let _ = write!(
+            line,
+            " pts_p50_ms={pp50_i}.{pp50_f} pts_p95_ms={pp95_i}.{pp95_f}"
+        );
+    }
+    let _ = write!(
+        line,
+        " kbps={kbps} avg_bytes={avg_bytes} max_bytes={max_bytes} vpu_max_ms={}.{}",
         vpu_t / 10,
         vpu_t % 10
     );
@@ -589,7 +652,6 @@ pub fn format_cadence_summary(
         let rtt_t = m.rtt_us / 100;
         let var_t = m.rttvar_us / 100;
         let rcv_rtt_t = m.rcv_rtt_us / 100;
-        use std::fmt::Write as _;
         let _ = write!(
             line,
             " rtt_ms={}.{} rttvar_ms={}.{} rcv_rtt_ms={}.{} rcv_space={} retrans={}",
@@ -702,11 +764,14 @@ where
             let mut rx_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
             let mut vpu_buf: Vec<u8> = Vec::with_capacity(256 * 1024);
             let mut cadence_dts: Vec<u32> = Vec::with_capacity(2048);
+            let mut pts_dts: Vec<u32> = Vec::with_capacity(2048);
             let mut cadence_win_start_us: u64 = mono_us();
             let mut prev_frame_us: u64 = 0;
+            let mut prev_pts_ntp: u64 = 0;
             let mut gt25: u32 = 0;
             let mut gt35: u32 = 0;
             let mut gt50: u32 = 0;
+            let mut clump_lt4: u32 = 0;
             let mut win_active_us: u64 = 0;
             let mut win_active_bytes: u64 = 0;
             let mut win_max_bytes: u32 = 0;
@@ -863,17 +928,21 @@ where
                         }
                         frame_counter = frame_counter.wrapping_add(1);
                         let now_us = mono_us();
+                        let cur_pts_ntp = screen_hdr_pts_ntp(&hdr);
                         pll.observe_frame(now_us);
                         maybe_report_activity(now_us);
                         if prev_frame_us > 0 {
                             let dt_us = now_us.saturating_sub(prev_frame_us);
                             // Track active-motion inter-frame cadence & bitrate (ignore idle gaps > 250 ms)
-                            if dt_us <= 250_000 && cadence_dts.len() < 2048 {
+                            if dt_us <= SCREEN_ACTIVE_MAX_DT_US && cadence_dts.len() < 2048 {
                                 cadence_dts.push(dt_us as u32);
                                 win_active_us = win_active_us.saturating_add(dt_us);
                                 win_active_bytes = win_active_bytes.saturating_add(ct_len as u64);
                                 win_max_bytes =
                                     win_max_bytes.max(ct_len.min(u32::MAX as usize) as u32);
+                                if dt_us < SCREEN_CLUMP_US {
+                                    clump_lt4 += 1;
+                                }
                                 if dt_us > 25_000 {
                                     gt25 += 1;
                                 }
@@ -883,17 +952,25 @@ where
                                 if dt_us > 50_000 {
                                     gt50 += 1;
                                 }
+                                if pts_dts.len() < 2048
+                                    && let Some(pts_dt) = ntp_pts_delta_us(prev_pts_ntp, cur_pts_ntp)
+                                {
+                                    pts_dts.push(pts_dt);
+                                }
                             }
                         }
                         prev_frame_us = now_us;
+                        prev_pts_ntp = cur_pts_ntp;
                         if now_us.saturating_sub(cadence_win_start_us) >= 30_000_000 {
                             if !cadence_dts.is_empty() {
                                 let tcp_metrics = query_screen_tcp_metrics(stream.as_raw_fd());
                                 on_cadence(format_cadence_summary(
                                     &mut cadence_dts,
+                                    &mut pts_dts,
                                     gt25,
                                     gt35,
                                     gt50,
+                                    clump_lt4,
                                     win_active_us,
                                     win_active_bytes,
                                     win_max_bytes,
@@ -901,9 +978,11 @@ where
                                     tcp_metrics,
                                 ));
                                 cadence_dts.clear();
+                                pts_dts.clear();
                                 gt25 = 0;
                                 gt35 = 0;
                                 gt50 = 0;
+                                clump_lt4 = 0;
                                 win_active_us = 0;
                                 win_active_bytes = 0;
                                 win_max_bytes = 0;
@@ -1080,8 +1159,11 @@ mod tests {
     fn format_cadence_summary_reports_exact_bitrate_frame_sizes_and_tcp_info() {
         // 60 fps over 1 s: 60 frames @ 16,667 us each, 20,000 B avg (1,200,000 B total -> 9600 kbps)
         let mut dts = vec![16_667u32; 60];
+        let mut pts = vec![16_667u32; 60];
         let line = format_cadence_summary(
             &mut dts,
+            &mut pts,
+            0,
             0,
             0,
             0,
@@ -1103,6 +1185,11 @@ mod tests {
         assert!(line.contains("stutter25_pct=0.0 "), "got: {line}");
         assert!(line.contains("stutter50_pct=0.0 "), "got: {line}");
         assert!(line.contains("dt_p50_ms=16.6 "), "got: {line}");
+        assert!(line.contains("gt50=0 clump4=0 "), "got: {line}");
+        assert!(
+            line.contains("pts_p50_ms=16.6 pts_p95_ms=16.6 "),
+            "got: {line}"
+        );
         assert!(line.contains("kbps=9600 "), "got: {line}");
         assert!(line.contains("avg_bytes=20000 "), "got: {line}");
         assert!(line.contains("max_bytes=48500 "), "got: {line}");
@@ -1124,9 +1211,11 @@ mod tests {
         let active_us: u64 = stutter.iter().map(|&d| u64::from(d)).sum();
         let line_stut = format_cadence_summary(
             &mut stutter,
+            &mut [],
             15,
             15,
             5,
+            0,
             active_us,
             1_000_000,
             25_000,
@@ -1143,13 +1232,127 @@ mod tests {
         );
         assert!(line_stut.contains("stutter50_pct=5.0 "), "got: {line_stut}");
         assert!(line_stut.contains("dt_p50_ms=16.5 "), "got: {line_stut}");
+        assert!(line_stut.contains("clump4=0 "), "got: {line_stut}");
+        assert!(
+            !line_stut.contains("pts_p50_ms=") && !line_stut.contains("pts_p95_ms="),
+            "zero-PTS peer must omit pts_p50/pts_p95 cleanly: {line_stut}"
+        );
         assert!(line_stut.ends_with("vpu_max_ms=1.2"), "got: {line_stut}");
 
         // Tiny sub-frame burst duration (500 us) is clamped to 16,667 us so kbps does not explode
         let mut tiny = vec![500u32];
-        let line2 = format_cadence_summary(&mut tiny, 0, 0, 0, 500, 10_000, 10_000, 0, None);
+        let line2 =
+            format_cadence_summary(&mut tiny, &mut [], 0, 0, 0, 1, 500, 10_000, 10_000, 0, None);
+        assert!(line2.contains("clump4=1 "), "got: {line2}");
         assert!(line2.contains("kbps=4799 "), "got: {line2}");
         assert!(!line2.contains("rtt_ms="), "got: {line2}");
+    }
+
+    #[test]
+    fn screen_pts_ntp_decoding_and_burst_clump_vs_30fps_cadence_xray() {
+        let step_60fps_ntp: u64 = ((1u64 << 32) + 30) / 60; // ~16.667 ms in 32.32 NTP
+        let step_30fps_ntp: u64 = ((1u64 << 32) + 15) / 30; // ~33.333 ms in 32.32 NTP
+
+        // 1) Exact NTP 32.32 delta conversion, 128 B header extraction, rollover, and rejection rules
+        let base_ntp: u64 = (3_980_000_000u64 << 32) | 0x1000_0000;
+        let mut hdr = [0u8; SCREEN_HDR_LEN];
+        hdr[8..16].copy_from_slice(&base_ntp.to_le_bytes());
+        assert_eq!(screen_hdr_pts_ntp(&hdr), base_ntp);
+        assert_eq!(
+            ntp_pts_delta_us(base_ntp, base_ntp.wrapping_add(step_60fps_ntp)),
+            Some(16_667)
+        );
+        assert_eq!(
+            ntp_pts_delta_us(base_ntp, base_ntp.wrapping_add(step_30fps_ntp)),
+            Some(33_333)
+        );
+        // 32-bit NTP second rollover (`0xFFFF_FFFF` -> `0x0000_0000`) stays exact
+        let pre_wrap: u64 = (u64::from(u32::MAX) << 32) | 0xFD00_0000;
+        let post_wrap = pre_wrap.wrapping_add(step_60fps_ntp);
+        assert_eq!(post_wrap >> 32, 0);
+        assert_eq!(ntp_pts_delta_us(pre_wrap, post_wrap), Some(16_667));
+        // Zero, duplicate, backward, and >250 ms idle gaps are ignored cleanly
+        assert_eq!(ntp_pts_delta_us(0, base_ntp), None);
+        assert_eq!(ntp_pts_delta_us(base_ntp, 0), None);
+        assert_eq!(ntp_pts_delta_us(base_ntp, base_ntp), None);
+        assert_eq!(
+            ntp_pts_delta_us(base_ntp, base_ntp.wrapping_sub(step_60fps_ntp)),
+            None
+        );
+        assert_eq!(
+            ntp_pts_delta_us(base_ntp, base_ntp + (1u64 << 30)),
+            Some(250_000)
+        ); // exact 250 ms boundary
+        assert_eq!(
+            ntp_pts_delta_us(base_ntp, base_ntp + (1u64 << 30) + 4_295),
+            None
+        ); // 250,001 us > 250 ms
+        assert_eq!(ntp_pts_delta_us(base_ntp, base_ntp + (1u64 << 32)), None); // 1.0 s idle gap
+
+        // 2) Burst-clumped 60 fps peer: encoder PTS stays smooth 16.6 ms while TCP dumps 5-frame
+        //    clumps (83.3 ms gap followed by four 500 us bursts) -> pts_p50/p95=16.6, dt_p95=83.3, clump4=48!
+        let mut rx_clumped = Vec::with_capacity(60);
+        let mut pts_smooth = Vec::with_capacity(60);
+        let mut clump_lt4 = 0u32;
+        let mut gt50 = 0u32;
+        let mut cur_ntp = base_ntp;
+        for i in 0..60 {
+            let rx_dt = if i % 5 == 0 { 83_333u32 } else { 500u32 };
+            if u64::from(rx_dt) < SCREEN_CLUMP_US {
+                clump_lt4 += 1;
+            }
+            if rx_dt > 50_000 {
+                gt50 += 1;
+            }
+            rx_clumped.push(rx_dt);
+            let next_ntp = cur_ntp.wrapping_add(step_60fps_ntp);
+            pts_smooth.push(ntp_pts_delta_us(cur_ntp, next_ntp).unwrap());
+            cur_ntp = next_ntp;
+        }
+        let active_us: u64 = rx_clumped.iter().map(|&d| u64::from(d)).sum();
+        let line_clump = format_cadence_summary(
+            &mut rx_clumped,
+            &mut pts_smooth,
+            gt50,
+            gt50,
+            gt50,
+            clump_lt4,
+            active_us,
+            600_000,
+            20_000,
+            500,
+            None,
+        );
+        assert!(
+            line_clump.contains("dt_p95_ms=83.3 ") && line_clump.contains("clump4=48 "),
+            "expected burst clumping signature in arrival metrics: {line_clump}"
+        );
+        assert!(
+            line_clump.contains("pts_p50_ms=16.6 pts_p95_ms=16.6 "),
+            "expected smooth 60 fps encoder PTS cadence alongside clumped arrivals: {line_clump}"
+        );
+
+        // 3) True 30 fps peer: both arrival and PTS cadence show 33.3 ms with clump4=0
+        let mut rx_30 = vec![33_333u32; 30];
+        let mut pts_30 = vec![33_333u32; 30];
+        let line_30 = format_cadence_summary(
+            &mut rx_30,
+            &mut pts_30,
+            30,
+            0,
+            0,
+            0,
+            1_000_000,
+            500_000,
+            22_000,
+            400,
+            None,
+        );
+        assert!(
+            line_30.contains("dt_p50_ms=33.3 ")
+                && line_30.contains("clump4=0 pts_p50_ms=33.3 pts_p95_ms=33.3 "),
+            "expected 30 fps signature in both arrival and PTS: {line_30}"
+        );
     }
 
     #[test]

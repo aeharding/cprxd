@@ -359,6 +359,58 @@ pub struct BtAclDisconnectResult {
     pub error: Option<String>,
 }
 
+/// Checks whether the system D-Bus socket is reachable (either via an explicit
+/// `DBUS_SYSTEM_BUS_ADDRESS` override or `/run/dbus/system_bus_socket`).
+pub fn system_dbus_socket_ready() -> bool {
+    std::env::var_os("DBUS_SYSTEM_BUS_ADDRESS").is_some_and(|v| !v.is_empty())
+        || std::path::Path::new("/run/dbus/system_bus_socket").exists()
+}
+
+/// Resolves a synchronous BT ACL disconnect using Linux kernel `MGMT_OP_DISCONNECT` first,
+/// falling back to BlueZ D-Bus `Device1.Disconnect()` only when MGMT did not confirm the
+/// disconnect AND the system D-Bus socket is ready.
+///
+/// When `dbus_socket_ready == false` (early deferred boot before `dbus-daemon` starts):
+/// - A confirmed MGMT result (`0x00 SUCCESS`, `0x02 NOT_CONNECTED`, `0x0E DISCONNECTED`,
+///   `0x0F NOT_POWERED`) completes immediately with `via = "mgmt", confirmed = true, error = None`.
+/// - A real MGMT failure is surfaced loudly with `via = "mgmt", confirmed = false` instead of
+///   masking it behind a misleading `dbus connect failed: No such file or directory`.
+pub fn resolve_bt_disconnect_with<FDbus>(
+    peer_mac: &str,
+    mgmt_result: Option<Result<crate::bt_mgmt::MgmtDisconnectOutcome, String>>,
+    fallback_elapsed_ms: u64,
+    dbus_socket_ready: bool,
+    run_dbus: FDbus,
+) -> BtAclDisconnectResult
+where
+    FDbus: FnOnce() -> BtAclDisconnectResult,
+{
+    match mgmt_result {
+        Some(Ok(mgmt_res)) if mgmt_res.confirmed => BtAclDisconnectResult {
+            peer_mac: Some(peer_mac.to_string()),
+            confirmed: true,
+            elapsed_ms: mgmt_res.elapsed_ms,
+            via: "mgmt",
+            error: None,
+        },
+        Some(Ok(mgmt_res)) if !dbus_socket_ready => BtAclDisconnectResult {
+            peer_mac: Some(peer_mac.to_string()),
+            confirmed: false,
+            elapsed_ms: mgmt_res.elapsed_ms,
+            via: "mgmt",
+            error: Some(format!("MGMT DISCONNECT status=0x{:02x}", mgmt_res.status)),
+        },
+        Some(Err(mgmt_err)) if !dbus_socket_ready => BtAclDisconnectResult {
+            peer_mac: Some(peer_mac.to_string()),
+            confirmed: false,
+            elapsed_ms: fallback_elapsed_ms,
+            via: "mgmt",
+            error: Some(mgmt_err),
+        },
+        _ => run_dbus(),
+    }
+}
+
 /// Retry interval when polling for `/run/dbus/system_bus_socket` during early boot
 /// (allows host supervisors to defer `dbus-daemon` + `bluetoothd` behind splash/CarPlay bring-up).
 pub const DBUS_CONNECT_RETRY_INTERVAL: Duration = Duration::from_millis(200);
@@ -1546,72 +1598,75 @@ pub mod dbus_impl {
     ) -> super::BtAclDisconnectResult {
         let start = Instant::now();
         // Fast path: Linux kernel `MGMT_OP_DISCONNECT (0x0014)` tears down BR/EDR ACL directly
-        // in ~50–155 ms (bypassing BlueZ's 2 s `DISCONNECT_TIMER` and working even before
-        // `dbus-daemon` / `bluetoothd` start). Falls back cleanly to BlueZ D-Bus if unavailable.
+        // in ~15–155 ms (or confirms already-disconnected `0x02`/`0x0E` in <1 ms), bypassing
+        // BlueZ's 2 s `DISCONNECT_TIMER` and working even before `dbus-daemon`/`bluetoothd` start.
         #[cfg(target_os = "linux")]
-        if let Ok(mgmt_res) = crate::bt_mgmt::linux::mgmt_disconnect_acl(hci, peer_mac, timeout)
-            && mgmt_res.confirmed
-        {
-            return super::BtAclDisconnectResult {
-                peer_mac: Some(peer_mac.to_string()),
-                confirmed: true,
-                elapsed_ms: mgmt_res.elapsed_ms,
-                via: "mgmt",
-                error: None,
-            };
-        }
+        let mgmt_res = Some(crate::bt_mgmt::linux::mgmt_disconnect_acl(
+            hci, peer_mac, timeout,
+        ));
+        #[cfg(not(target_os = "linux"))]
+        let mgmt_res = None;
 
-        let dev_path = mac_to_device_path(hci, peer_mac);
-        let conn = match Connection::new_system() {
-            Ok(c) => c,
-            Err(e) => {
-                return super::BtAclDisconnectResult {
-                    peer_mac: Some(peer_mac.to_string()),
-                    confirmed: false,
-                    elapsed_ms: start.elapsed().as_millis() as u64,
-                    via: "dbus",
-                    error: Some(format!("dbus connect failed: {e}")),
+        super::resolve_bt_disconnect_with(
+            peer_mac,
+            mgmt_res,
+            start.elapsed().as_millis() as u64,
+            super::system_dbus_socket_ready(),
+            || {
+                let dev_path = mac_to_device_path(hci, peer_mac);
+                let conn = match Connection::new_system() {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return super::BtAclDisconnectResult {
+                            peer_mac: Some(peer_mac.to_string()),
+                            confirmed: false,
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                            via: "dbus",
+                            error: Some(format!("dbus connect failed: {e}")),
+                        };
+                    }
                 };
-            }
-        };
-        let rem_for_dbus = timeout.saturating_sub(start.elapsed());
-        let dbus_timeout = super::disconnect_dbus_timeout(rem_for_dbus);
-        let dev_proxy = conn.with_proxy("org.bluez", &dev_path, dbus_timeout);
-        if let Err(e) = dev_proxy.method_call::<(), _, _, _>("org.bluez.Device1", "Disconnect", ())
-        {
-            let msg = e.to_string();
-            if super::is_already_disconnected_dbus_err(&msg) {
-                return super::BtAclDisconnectResult {
+                let rem_for_dbus = timeout.saturating_sub(start.elapsed());
+                let dbus_timeout = super::disconnect_dbus_timeout(rem_for_dbus);
+                let dev_proxy = conn.with_proxy("org.bluez", &dev_path, dbus_timeout);
+                if let Err(e) =
+                    dev_proxy.method_call::<(), _, _, _>("org.bluez.Device1", "Disconnect", ())
+                {
+                    let msg = e.to_string();
+                    if super::is_already_disconnected_dbus_err(&msg) {
+                        return super::BtAclDisconnectResult {
+                            peer_mac: Some(peer_mac.to_string()),
+                            confirmed: true,
+                            elapsed_ms: start.elapsed().as_millis() as u64,
+                            via: "dbus",
+                            error: None,
+                        };
+                    }
+                    return super::BtAclDisconnectResult {
+                        peer_mac: Some(peer_mac.to_string()),
+                        confirmed: false,
+                        elapsed_ms: start.elapsed().as_millis() as u64,
+                        via: "dbus",
+                        error: Some(msg),
+                    };
+                }
+                let rem = timeout.saturating_sub(start.elapsed());
+                let (confirmed, _) =
+                    super::wait_for_bt_disconnect(rem, super::BT_DISCONNECT_POLL_INTERVAL, || {
+                        match dev_proxy.get::<bool>("org.bluez.Device1", "Connected") {
+                            Ok(conn_state) => conn_state,
+                            Err(e) => !super::is_already_disconnected_dbus_err(&e.to_string()),
+                        }
+                    });
+                super::BtAclDisconnectResult {
                     peer_mac: Some(peer_mac.to_string()),
-                    confirmed: true,
+                    confirmed,
                     elapsed_ms: start.elapsed().as_millis() as u64,
                     via: "dbus",
                     error: None,
-                };
-            }
-            return super::BtAclDisconnectResult {
-                peer_mac: Some(peer_mac.to_string()),
-                confirmed: false,
-                elapsed_ms: start.elapsed().as_millis() as u64,
-                via: "dbus",
-                error: Some(msg),
-            };
-        }
-        let rem = timeout.saturating_sub(start.elapsed());
-        let (confirmed, _) =
-            super::wait_for_bt_disconnect(rem, super::BT_DISCONNECT_POLL_INTERVAL, || {
-                match dev_proxy.get::<bool>("org.bluez.Device1", "Connected") {
-                    Ok(conn_state) => conn_state,
-                    Err(e) => !super::is_already_disconnected_dbus_err(&e.to_string()),
                 }
-            });
-        super::BtAclDisconnectResult {
-            peer_mac: Some(peer_mac.to_string()),
-            confirmed,
-            elapsed_ms: start.elapsed().as_millis() as u64,
-            via: "dbus",
-            error: None,
-        }
+            },
+        )
     }
 
     fn bluez_has_owner(conn: &Connection) -> bool {
@@ -3788,5 +3843,96 @@ mod tests {
         assert_eq!(DIRECT_RFCOMM_BOOT_TIMEOUT, Duration::from_millis(4_500));
         assert!(DIRECT_RFCOMM_BOOT_TIMEOUT >= Duration::from_millis(4_000));
         assert!(DIRECT_RFCOMM_BOOT_TIMEOUT <= HCI_STANDARD_PAGE_TIMEOUT);
+    }
+
+    #[test]
+    fn bt_disconnect_resolution_prefers_mgmt_0x0e_and_surfaces_mgmt_err_without_dbus_socket() {
+        use crate::bt_mgmt::{
+            MGMT_STATUS_DISCONNECTED, MGMT_STATUS_SUCCESS, MgmtDisconnectOutcome,
+            is_mgmt_disconnect_confirmed,
+        };
+
+        let mac = "58:E2:8F:45:90:A9";
+
+        // 1) MGMT confirms disconnect via 0x00 SUCCESS -> completes via="mgmt", D-Bus never called
+        let r1 = resolve_bt_disconnect_with(
+            mac,
+            Some(Ok(MgmtDisconnectOutcome {
+                confirmed: is_mgmt_disconnect_confirmed(MGMT_STATUS_SUCCESS),
+                elapsed_ms: 16,
+                status: MGMT_STATUS_SUCCESS,
+            })),
+            16,
+            false,
+            || panic!("D-Bus fallback must not run when MGMT confirms disconnect"),
+        );
+        assert_eq!(r1.via, "mgmt");
+        assert!(r1.confirmed);
+        assert_eq!(r1.error, None);
+        assert_eq!(r1.elapsed_ms, 16);
+
+        // 2) Early-boot already-disconnected peer (Linux 6.x/7.x `MGMT_STATUS_DISCONNECTED 0x0E`)
+        //    before `/run/dbus/system_bus_socket` exists -> confirmed=true, 0 spurious D-Bus ERROR!
+        let r2 = resolve_bt_disconnect_with(
+            mac,
+            Some(Ok(MgmtDisconnectOutcome {
+                confirmed: is_mgmt_disconnect_confirmed(MGMT_STATUS_DISCONNECTED),
+                elapsed_ms: 1,
+                status: MGMT_STATUS_DISCONNECTED,
+            })),
+            1,
+            false,
+            || panic!("D-Bus fallback must not run on MGMT_STATUS_DISCONNECTED (0x0E)"),
+        );
+        assert_eq!(r2.via, "mgmt");
+        assert!(r2.confirmed);
+        assert_eq!(r2.error, None);
+
+        // 3) Real MGMT non-confirmed status (0x03 FAILED) when D-Bus socket is absent -> fails
+        //    loudly with the true MGMT status instead of misleading missing-D-Bus error!
+        let r3 = resolve_bt_disconnect_with(
+            mac,
+            Some(Ok(MgmtDisconnectOutcome {
+                confirmed: is_mgmt_disconnect_confirmed(0x03),
+                elapsed_ms: 2,
+                status: 0x03,
+            })),
+            2,
+            false,
+            || panic!("D-Bus fallback must not run when system D-Bus socket is absent"),
+        );
+        assert_eq!(r3.via, "mgmt");
+        assert!(!r3.confirmed);
+        assert_eq!(r3.error.as_deref(), Some("MGMT DISCONNECT status=0x03"));
+
+        // 4) Real MGMT socket error (e.g. EPERM) when D-Bus socket is absent -> surfaces MGMT error
+        let r4 = resolve_bt_disconnect_with(
+            mac,
+            Some(Err("open MGMT socket failed: EPERM".into())),
+            3,
+            false,
+            || panic!("D-Bus fallback must not run when system D-Bus socket is absent"),
+        );
+        assert_eq!(r4.via, "mgmt");
+        assert!(!r4.confirmed);
+        assert_eq!(r4.error.as_deref(), Some("open MGMT socket failed: EPERM"));
+
+        // 5) Real MGMT error when D-Bus socket IS ready -> falls back cleanly to BlueZ D-Bus!
+        let r5 = resolve_bt_disconnect_with(
+            mac,
+            Some(Err("open MGMT socket failed: EPERM".into())),
+            3,
+            true,
+            || BtAclDisconnectResult {
+                peer_mac: Some(mac.to_string()),
+                confirmed: true,
+                elapsed_ms: 14,
+                via: "dbus",
+                error: None,
+            },
+        );
+        assert_eq!(r5.via, "dbus");
+        assert!(r5.confirmed);
+        assert_eq!(r5.error, None);
     }
 }
