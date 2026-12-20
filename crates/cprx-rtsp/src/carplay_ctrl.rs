@@ -43,10 +43,12 @@ pub fn build_connect_invite_http(port: u16, receiver_mac: [u8; 6]) -> Vec<u8> {
     .into_bytes()
 }
 
-/// Bounded per-address TCP connect timeout for local 1-hop AP `_carplay-ctrl._tcp` invites.
-/// Healthy AP links complete SYN-ACK in 2–25 ms; 350 ms avoids blocking 1,000+ ms on a stalled
-/// `fe80::` neighbor entry before failing over to IPv4.
-pub const CTRL_CONNECT_TIMEOUT: Duration = Duration::from_millis(350);
+/// Bounded per-batch TCP connect timeout for local 1-hop AP `_carplay-ctrl._tcp` invites.
+/// Because `connect_parallel_race()` already races IPv6 (`fe80::`) and IPv4 simultaneously at
+/// `t = 0 ms` (Happy Eyeballs), healthy AP links still complete SYN-ACK in `2–25 ms` with zero
+/// failover penalty, while clients waking from 802.11 Power Save (`400–900 ms`) complete cleanly
+/// without premature `RST` churn or ARP/ND `DELAY -> PROBE` retries.
+pub const CTRL_CONNECT_TIMEOUT: Duration = Duration::from_millis(1200);
 
 /// Cooldown after an HTTP `200 OK` `/ctrl-int/1/connect` invite on the same `(instance, port)`
 /// so follow-up mDNS packets adding extra addresses do not fire duplicate invites while iOS is
@@ -1193,8 +1195,7 @@ mod tests {
 
     #[test]
     fn sticky_demotion_preferred_ip_and_cooldown_survive_mdns_refreshes() {
-        assert_eq!(CTRL_CONNECT_TIMEOUT, Duration::from_millis(350));
-        assert!(CTRL_CONNECT_TIMEOUT <= Duration::from_millis(400));
+        assert_eq!(CTRL_CONNECT_TIMEOUT, Duration::from_millis(1200));
 
         let fe80 = IpAddr::V6(Ipv6Addr::new(
             0xfe80, 0, 0, 0, 0x04ee, 0x2e10, 0xf22c, 0xc03e,
@@ -1223,7 +1224,7 @@ mod tests {
             unreachable_ips: &[],
             failed_ips: &[fe80],
             aborted_by_state: false,
-            now: t0 + Duration::from_millis(350),
+            now: t0 + CTRL_CONNECT_TIMEOUT,
         });
         assert!(!remove);
         assert_eq!(rec.demoted_ips, vec![fe80]);
@@ -1231,7 +1232,7 @@ mod tests {
 
         // 2) Follow-up mDNS packet adds DHCP IPv4 alongside the timed-out fe80:: ->
         //    wakes immediately (next_try == now) AND orders IPv4 strictly ahead of demoted fe80::!
-        let t1 = t0 + Duration::from_millis(400);
+        let t1 = t0 + Duration::from_millis(1250);
         rec.on_refresh(
             CarPlayCtrlPeer {
                 instance: "iPhone._carplay-ctrl._tcp.local".into(),
@@ -1400,7 +1401,7 @@ mod tests {
         assert_eq!(batches, vec![vec![ll1, v4], vec![ll2]]);
 
         // Live loopback race: bind one closed port (refused) + one live HTTP 200 OK listener on IPv4;
-        // race them simultaneously in `connect_parallel_race` and verify < 100 ms win (zero 350 ms wait!).
+        // race them simultaneously in `connect_parallel_race` and verify < 150 ms win (zero 1,200 ms wait!).
         let dead_sock = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let dead_addr = dead_sock.local_addr().unwrap();
         drop(dead_sock);
@@ -1446,5 +1447,91 @@ mod tests {
             RaceConnectOutcome::Aborted { .. } => panic!("unexpected abort"),
         }
         let _ = srv.join();
+    }
+
+    #[test]
+    fn ctrl_inviter_completes_slow_power_save_peer_without_premature_abort() {
+        use std::net::TcpListener;
+        use std::sync::atomic::AtomicU32;
+
+        assert_eq!(CTRL_CONNECT_TIMEOUT, Duration::from_millis(1200));
+
+        // Simulate a client waking slowly from 802.11 Power Save (~450 ms, well above the old
+        // 350 ms ceiling yet comfortably inside CTRL_CONNECT_TIMEOUT = 1,200 ms).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+
+        let hits = Arc::new(AtomicU32::new(0));
+        let hits_srv = Arc::clone(&hits);
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop);
+        let srv = thread::spawn(move || {
+            while !stop_srv.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut s, _)) => {
+                        hits_srv.fetch_add(1, Ordering::SeqCst);
+                        let mut b = [0u8; 256];
+                        let _ = s.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = s.read(&mut b);
+                        thread::sleep(Duration::from_millis(450));
+                        let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+                    }
+                    Err(_) => thread::sleep(Duration::from_millis(5)),
+                }
+            }
+        });
+
+        let logs: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_cb = Arc::clone(&logs);
+        let inviter = CarPlayCtrlInviter::spawn(
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+            0,
+            ActiveSessionControl::new(),
+            Arc::clone(&stop),
+            || false,
+            move |msg| {
+                if let Ok(mut g) = logs_cb.lock() {
+                    g.push(msg.to_string());
+                }
+            },
+        );
+
+        inviter.on_peer(CarPlayCtrlPeer {
+            instance: "PowerSavePhone._carplay-ctrl._tcp.local".into(),
+            bt_id: None,
+            port,
+            addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let done = logs
+                .lock()
+                .ok()
+                .is_some_and(|g| g.iter().any(|l| l.contains("CARPLAY_CTRL_INVITE:")));
+            if done {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+
+        stop.store(true, Ordering::SeqCst);
+        let _ = srv.join();
+
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        let captured = logs.lock().unwrap();
+        assert!(
+            captured
+                .iter()
+                .any(|l| l.contains("CARPLAY_CTRL_INVITE:") && l.contains("200 OK")),
+            "expected HTTP 200 OK invite completion, got: {captured:?}"
+        );
+        assert!(
+            !captured
+                .iter()
+                .any(|l| l.contains("CARPLAY_CTRL_INVITE_ERR")),
+            "slow power-save peer must complete cleanly with zero errors, got: {captured:?}"
+        );
     }
 }

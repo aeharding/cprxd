@@ -19,7 +19,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 #[cfg(target_os = "linux")]
 use std::thread;
-#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 pub const MDNS_PORT: u16 = 5353;
@@ -919,7 +918,7 @@ impl MdnsControl {
     pub fn boost_discovery(&self) {
         self.goodbye_now.store(false, Ordering::SeqCst);
         if let Ok(mut g) = self.boost_until.lock() {
-            *g = Some(Instant::now() + Duration::from_secs(12));
+            *g = Some(Instant::now() + MDNS_BOOST_WINDOW);
         }
         self.trigger_now.store(true, Ordering::SeqCst);
     }
@@ -942,13 +941,14 @@ impl MdnsControl {
     }
 }
 
-/// Parsed Linux `NETLINK_ROUTE` events relevant to `wlan0` fast mDNS bring-up.
+/// Parsed Linux `NETLINK_ROUTE` events relevant to fast mDNS bring-up.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct NetlinkRouteWake {
     /// `RTM_NEWADDR` or `RTM_DELADDR` on `target_if_index` (e.g. `fe80::` or IPv4 just came up).
     pub iface_addr_changed: bool,
-    /// `RTM_NEWNEIGH` with an active neighbor state (`REACHABLE`/`STALE`/`DELAY`/`PROBE`/`PERMANENT`)
-    /// on `target_if_index` (e.g. iPhone STA joined AP and started ARP/NDP).
+    /// `RTM_NEWNEIGH` with `NUD_REACHABLE` (`0x02`) ONLY on `target_if_index` (e.g. peer STA
+    /// joined AP and completed ARP/NDP; excludes `STALE`/`DELAY`/`PROBE`/`PERMANENT` so ARP/ND
+    /// aging during TCP retries never re-triggers multicast bursts).
     pub neighbor_active: bool,
 }
 
@@ -959,12 +959,187 @@ impl NetlinkRouteWake {
     }
 }
 
+/// Bounded cold-boot / post-handoff mDNS announce+query burst offsets after `t = 0` (`[150, 500]` ms).
+/// Combined with `t = 0`, emits at most 3 bursts (`<= 12` dual-stack packets) in the first 500 ms.
+pub const MDNS_BURST_SCHEDULE_MS: [u64; 2] = [150, 500];
+/// Discovery boost window armed at startup and on explicit `boost_discovery()` calls.
+pub const MDNS_BOOST_WINDOW: Duration = Duration::from_secs(12);
+/// Shorter boost window armed by an idle `NUD_REACHABLE` Netlink neighbor event prior to discovery.
+pub const MDNS_NEIGH_BOOST_WINDOW: Duration = Duration::from_secs(4);
+/// Query/announce cadence while boosted (before `_carplay-ctrl._tcp` has been discovered).
+pub const MDNS_BOOSTED_QUERY_INTERVAL: Duration = Duration::from_millis(750);
+/// Low-rate steady idle `_carplay-ctrl._tcp` PTR browse cadence when not boosted.
+pub const MDNS_STEADY_QUERY_INTERVAL: Duration = Duration::from_millis(1500);
+/// Minimum cooldown between Netlink `NUD_REACHABLE` neighbor-triggered discovery bursts.
+pub const MDNS_NEIGH_BURST_COOLDOWN: Duration = Duration::from_secs(3);
+/// Minimum interval between immediate `_airplay._tcp` announcements triggered by peer discovery.
+pub const MDNS_CTRL_ANNOUNCE_THROTTLE: Duration = Duration::from_secs(1);
+
+/// Result of polling periodic discovery timers in [`MdnsDiscoveryState::poll_periodic`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct MdnsPeriodicAction {
+    pub send_announce: bool,
+    pub send_ctrl_query: bool,
+}
+
+/// Deterministic mDNS discovery burst/throttle state machine for `cprx-mdns`.
+///
+/// Prevents multicast TX-queue saturation on constrained embedded SoftAPs while preserving
+/// immediate cold-boot discovery:
+/// - limits initial/handoff bursts to `[150, 500]` ms and boosted queries to `750 ms`,
+/// - throttles Netlink `NUD_REACHABLE` bursts to `>= 3 s`,
+/// - immediately cancels active bursts and clears `boost_until` once a `_carplay-ctrl._tcp`
+///   peer is discovered (`ctrl_peer_discovered = true`), suppressing further Netlink re-bursts
+///   until reset by cache clear, explicit trigger, or goodbye, and
+/// - throttles peer-triggered `_airplay._tcp` announcements to `>= 1 s`.
+#[derive(Debug)]
+pub struct MdnsDiscoveryState {
+    pub burst_origin: Instant,
+    pub burst_idx: usize,
+    pub ctrl_peer_discovered: bool,
+    pub last_neigh_burst: Option<Instant>,
+    pub last_ctrl_announce: Option<Instant>,
+    pub last_ctrl_query: Instant,
+}
+
+impl MdnsDiscoveryState {
+    pub fn new(now: Instant) -> Self {
+        Self {
+            burst_origin: now,
+            burst_idx: 0,
+            ctrl_peer_discovered: false,
+            last_neigh_burst: None,
+            last_ctrl_announce: None,
+            last_ctrl_query: now,
+        }
+    }
+
+    pub fn on_clear_cache(&mut self) {
+        self.ctrl_peer_discovered = false;
+    }
+
+    pub fn on_goodbye(&mut self) {
+        self.ctrl_peer_discovered = false;
+        self.burst_idx = MDNS_BURST_SCHEDULE_MS.len();
+    }
+
+    /// Resets discovery state for a fresh boost burst. Returns `true` if caller should emit an
+    /// immediate `t = 0` announce + `_carplay-ctrl` query (`idle == true`).
+    pub fn on_trigger(&mut self, now: Instant, idle: bool) -> bool {
+        self.ctrl_peer_discovered = false;
+        self.burst_origin = now;
+        self.burst_idx = 0;
+        if idle {
+            self.last_ctrl_query = now;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Handles a Netlink `RTM_NEWNEIGH` (`NUD_REACHABLE`) event. Returns `true` if caller should
+    /// emit an immediate announce + `_carplay-ctrl` query and run the bounded burst schedule.
+    ///
+    /// Suppressed whenever `!idle`, a `_carplay-ctrl._tcp` peer has already been discovered, or
+    /// the `3 s` neighbor cooldown has not yet elapsed.
+    pub fn on_neighbor_active(
+        &mut self,
+        now: Instant,
+        idle: bool,
+        boost_until: &mut Option<Instant>,
+    ) -> bool {
+        if !idle || self.ctrl_peer_discovered {
+            return false;
+        }
+        if self
+            .last_neigh_burst
+            .is_some_and(|t| now.saturating_duration_since(t) < MDNS_NEIGH_BURST_COOLDOWN)
+        {
+            return false;
+        }
+        self.last_neigh_burst = Some(now);
+        self.burst_origin = now;
+        self.burst_idx = 0;
+        let min_until = now + MDNS_NEIGH_BOOST_WINDOW;
+        if boost_until.is_none_or(|u| u < min_until) {
+            *boost_until = Some(min_until);
+        }
+        self.last_ctrl_query = now;
+        true
+    }
+
+    /// Records that `peer_cache.ingest()` resolved a `_carplay-ctrl._tcp` peer.
+    ///
+    /// When `idle == false` (active CarPlay session or pairing/disconnect suppression), this is a
+    /// no-op so stray packets from an active or suppressed peer never poison discovery state.
+    ///
+    /// When `idle == true`, immediately halts any active multicast burst, clears `boost_until`,
+    /// resets the steady query interval so multicast stays quiet during the TCP
+    /// `/ctrl-int/1/connect` handshake, and returns `true` iff caller should send an immediate
+    /// `_airplay._tcp` announce (throttled to at most once per `MDNS_CTRL_ANNOUNCE_THROTTLE`).
+    pub fn on_ctrl_peer_discovered(
+        &mut self,
+        now: Instant,
+        idle: bool,
+        boost_until: &mut Option<Instant>,
+    ) -> bool {
+        if !idle {
+            return false;
+        }
+        self.ctrl_peer_discovered = true;
+        self.burst_idx = MDNS_BURST_SCHEDULE_MS.len();
+        *boost_until = None;
+        self.last_ctrl_query = now;
+        if self
+            .last_ctrl_announce
+            .is_none_or(|t| now.saturating_duration_since(t) >= MDNS_CTRL_ANNOUNCE_THROTTLE)
+        {
+            self.last_ctrl_announce = Some(now);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Evaluates periodic burst and steady query timers.
+    pub fn poll_periodic(&mut self, now: Instant, idle: bool, boosted: bool) -> MdnsPeriodicAction {
+        if !idle {
+            return MdnsPeriodicAction::default();
+        }
+        if self.burst_idx < MDNS_BURST_SCHEDULE_MS.len()
+            && now.saturating_duration_since(self.burst_origin)
+                >= Duration::from_millis(MDNS_BURST_SCHEDULE_MS[self.burst_idx])
+        {
+            self.burst_idx += 1;
+            self.last_ctrl_query = now;
+            return MdnsPeriodicAction {
+                send_announce: true,
+                send_ctrl_query: true,
+            };
+        }
+        let query_iv = if boosted {
+            MDNS_BOOSTED_QUERY_INTERVAL
+        } else {
+            MDNS_STEADY_QUERY_INTERVAL
+        };
+        if now.saturating_duration_since(self.last_ctrl_query) >= query_iv {
+            self.last_ctrl_query = now;
+            return MdnsPeriodicAction {
+                send_announce: boosted,
+                send_ctrl_query: true,
+            };
+        }
+        MdnsPeriodicAction::default()
+    }
+}
+
 const NLMSG_HDRLEN: usize = 16;
 const RTM_NEWADDR: u16 = 20;
 const RTM_DELADDR: u16 = 21;
 const RTM_NEWNEIGH: u16 = 28;
-// Active neighbor states: REACHABLE(0x02) | STALE(0x04) | DELAY(0x08) | PROBE(0x10) | PERMANENT(0x80)
-const NUD_ACTIVE_MASK: u16 = 0x02 | 0x04 | 0x08 | 0x10 | 0x80;
+// Strictly NUD_REACHABLE (0x02) ONLY: excludes STALE (0x04), DELAY (0x08), PROBE (0x10),
+// and PERMANENT (0x80) so ARP/ND aging during TCP retries never causes multicast feedback loops.
+const NUD_ACTIVE_MASK: u16 = 0x02;
 
 /// Bounds-checked parser for raw Linux `NETLINK_ROUTE` datagrams (`RTM_NEWADDR`, `RTM_DELADDR`,
 /// `RTM_NEWNEIGH`) filtered strictly to `target_if_index`.
@@ -1072,7 +1247,7 @@ where
     FPeer: Fn(CarPlayCtrlPeer) + Send + 'static,
     FIdle: Fn() -> bool + Send + 'static,
 {
-    let boost_until = Arc::new(Mutex::new(Some(Instant::now() + Duration::from_secs(12))));
+    let boost_until = Arc::new(Mutex::new(Some(Instant::now() + MDNS_BOOST_WINDOW)));
     let trigger_now = Arc::new(AtomicBool::new(false));
     let goodbye_now = Arc::new(AtomicBool::new(false));
     let clear_cache = Arc::new(AtomicBool::new(false));
@@ -1149,45 +1324,47 @@ where
             }
             on_announced(&info);
 
-            let mut burst_origin = Instant::now();
-            let mut burst_idx: usize = 0;
-            const BURST_SCHEDULE_MS: [u64; 4] = [50, 120, 250, 500];
+            let mut sched = MdnsDiscoveryState::new(Instant::now());
 
             let nl_sock = open_netlink_route_monitor();
             let mut nl_buf = [0u8; 4096];
-            let mut last_neigh_burst: Option<Instant> = None;
 
             let mut last_reannounce = Instant::now();
             let mut last_addr_refresh = Instant::now();
-            let mut last_ctrl_query = Instant::now();
-            let mut last_ctrl_announce: Option<Instant> = None;
             let mut peer_cache = MdnsPeerCache::default();
             peer_cache.set_local_ipv4(cur_ipv4_subnet);
             let mut buf = [0u8; 2048];
 
             while !stop.load(Ordering::Relaxed) {
                 let now = Instant::now();
+
+                if clear_cache.swap(false, Ordering::SeqCst) {
+                    peer_cache.clear();
+                    sched.on_clear_cache();
+                }
+                if goodbye_now.swap(false, Ordering::SeqCst) {
+                    sched.on_goodbye();
+                    send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, true);
+                }
+                if trigger_now.swap(false, Ordering::SeqCst) {
+                    {
+                        let mut g = boost_until.lock().unwrap_or_else(|e| e.into_inner());
+                        let min_until = now + MDNS_BOOST_WINDOW;
+                        if g.is_none_or(|u| u < min_until) {
+                            *g = Some(min_until);
+                        }
+                    }
+                    if sched.on_trigger(now, is_idle()) {
+                        send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                        send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+                    }
+                }
+
                 let boosted = boost_until
                     .lock()
                     .ok()
                     .and_then(|g| *g)
                     .is_some_and(|until| now < until);
-
-                if clear_cache.swap(false, Ordering::SeqCst) {
-                    peer_cache.clear();
-                }
-                if goodbye_now.swap(false, Ordering::SeqCst) {
-                    send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, true);
-                }
-                if trigger_now.swap(false, Ordering::SeqCst) {
-                    burst_origin = now;
-                    burst_idx = 0;
-                    if is_idle() {
-                        send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
-                        send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
-                        last_ctrl_query = now;
-                    }
-                }
 
                 // Poll sockets cleanly (25 ms while waiting for fe80:: or boosting cold-boot/Wi-Fi join)
                 let poll_ms = if (boosted && is_idle()) || cur_ipv6.is_none() {
@@ -1215,7 +1392,7 @@ where
                 let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 3, poll_ms) };
 
                 // Drain NETLINK_ROUTE socket (zero extra threads): instant wakeup on wlan0
-                // IPv4/IPv6 address ready OR STA neighbor arrival (`RTM_NEWNEIGH`).
+                // IPv4/IPv6 address ready OR STA neighbor arrival (`RTM_NEWNEIGH` `NUD_REACHABLE`).
                 // Also handle `POLLERR` (e.g., kernel `ENOBUFS` overflow) by draining `recv()`
                 // so `poll()` never busy-spins on an uncleared socket error!
                 let mut nl_wake = NetlinkRouteWake::default();
@@ -1250,23 +1427,16 @@ where
                         ));
                     }
                 }
-                if nl_wake.neighbor_active
-                    && is_idle()
-                    && last_neigh_burst.is_none_or(|t| t.elapsed() >= Duration::from_millis(300))
-                {
+                if nl_wake.neighbor_active {
                     let now_nl = Instant::now();
-                    last_neigh_burst = Some(now_nl);
-                    burst_origin = now_nl;
-                    burst_idx = 0;
-                    if let Ok(mut g) = boost_until.lock() {
-                        let min_until = now_nl + Duration::from_secs(4);
-                        if g.is_none_or(|u| u < min_until) {
-                            *g = Some(min_until);
-                        }
+                    let fire_nl = {
+                        let mut g = boost_until.lock().unwrap_or_else(|e| e.into_inner());
+                        sched.on_neighbor_active(now_nl, is_idle(), &mut g)
+                    };
+                    if fire_nl {
+                        send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                        send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
                     }
-                    send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
-                    send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
-                    last_ctrl_query = now_nl;
                 }
 
                 // Drain IPv6 socket
@@ -1280,16 +1450,17 @@ where
                                 let _ = s.send_to(&resp, dst);
                             }
                         } else if let Some(ctrl) = peer_cache.ingest(pkt, Some(peer.ip())) {
-                            // Announce `_airplay._tcp` immediately BEFORE triggering `/ctrl-int/1/connect`
-                            // so iOS `pendingAutoconnect` resolves in 0 ms with zero announce gap!
-                            if is_idle()
-                                && last_ctrl_announce
-                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
-                            {
+                            // Peer discovered: immediately stop multicast bursting & boost so TCP
+                            // `/ctrl-int/1/connect` never contends with multicast TX queues, while
+                            // sending 1 immediate `_airplay._tcp` announce (throttled >= 1 s).
+                            let do_announce = {
+                                let mut g = boost_until.lock().unwrap_or_else(|e| e.into_inner());
+                                sched.on_ctrl_peer_discovered(Instant::now(), is_idle(), &mut g)
+                            };
+                            if do_announce {
                                 send_announce(
                                     &sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false,
                                 );
-                                last_ctrl_announce = Some(Instant::now());
                             }
                             on_ctrl_peer(ctrl);
                         }
@@ -1306,16 +1477,14 @@ where
                                 let _ = s.send_to(&resp, dst);
                             }
                         } else if let Some(ctrl) = peer_cache.ingest(pkt, Some(peer.ip())) {
-                            // Announce `_airplay._tcp` immediately BEFORE triggering `/ctrl-int/1/connect`
-                            // so iOS `pendingAutoconnect` resolves in 0 ms with zero announce gap!
-                            if is_idle()
-                                && last_ctrl_announce
-                                    .is_none_or(|t| t.elapsed() >= Duration::from_millis(100))
-                            {
+                            let do_announce = {
+                                let mut g = boost_until.lock().unwrap_or_else(|e| e.into_inner());
+                                sched.on_ctrl_peer_discovered(Instant::now(), is_idle(), &mut g)
+                            };
+                            if do_announce {
                                 send_announce(
                                     &sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false,
                                 );
-                                last_ctrl_announce = Some(Instant::now());
                             }
                             on_ctrl_peer(ctrl);
                         }
@@ -1365,33 +1534,20 @@ where
                     }
                 }
 
-                // Aggressive initial/post-WiFi-handoff announce + `_carplay-ctrl` burst
-                // (50 / 120 / 250 / 500 ms), then 300 ms while boosted, 1500 ms steady idle.
-                if is_idle() {
-                    if burst_idx < BURST_SCHEDULE_MS.len()
-                        && burst_origin.elapsed()
-                            >= Duration::from_millis(BURST_SCHEDULE_MS[burst_idx])
-                    {
-                        burst_idx += 1;
-                        send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
-                        send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
-                        last_ctrl_query = Instant::now();
-                    } else {
-                        let query_iv = if boosted {
-                            Duration::from_millis(300)
-                        } else {
-                            Duration::from_millis(1500)
-                        };
-                        if last_ctrl_query.elapsed() >= query_iv {
-                            last_ctrl_query = Instant::now();
-                            if boosted {
-                                send_announce(
-                                    &sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false,
-                                );
-                            }
-                            send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
-                        }
-                    }
+                // Bounded initial/post-WiFi-handoff announce + `_carplay-ctrl` burst
+                // (`[150, 500]` ms), then `750 ms` while boosted, `1500 ms` steady idle.
+                let now_tick = Instant::now();
+                let boosted_now = boost_until
+                    .lock()
+                    .ok()
+                    .and_then(|g| *g)
+                    .is_some_and(|until| now_tick < until);
+                let action = sched.poll_periodic(now_tick, is_idle(), boosted_now);
+                if action.send_announce {
+                    send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
+                }
+                if action.send_ctrl_query {
+                    send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
                 }
 
                 if last_reannounce.elapsed() >= Duration::from_secs(30) {
@@ -1731,14 +1887,26 @@ mod tests {
         assert!(!w2.iface_addr_changed);
         assert!(w2.neighbor_active);
 
-        // NUD_FAILED(0x20) / NUD_INCOMPLETE(0x01) MUST NOT trigger spurious bursts
-        let mut ndm_fail = [0u8; 12];
-        ndm_fail[4..8].copy_from_slice(&2i32.to_ne_bytes());
-        ndm_fail[8..10].copy_from_slice(&0x21u16.to_ne_bytes());
-        assert_eq!(
-            parse_netlink_route_events(&build_nlmsg(RTM_NEWNEIGH, &ndm_fail), 2),
-            NetlinkRouteWake::default()
-        );
+        // NUD_STALE(0x04), NUD_DELAY(0x08), NUD_PROBE(0x10), NUD_PERMANENT(0x80),
+        // NUD_FAILED(0x20), and NUD_INCOMPLETE(0x01) MUST NOT trigger multicast bursts!
+        for non_reachable in [
+            0x01u16,
+            0x04,
+            0x08,
+            0x10,
+            0x20,
+            0x80,
+            0x04 | 0x08 | 0x10 | 0x80,
+        ] {
+            let mut ndm_non_reach = [0u8; 12];
+            ndm_non_reach[4..8].copy_from_slice(&2i32.to_ne_bytes());
+            ndm_non_reach[8..10].copy_from_slice(&non_reachable.to_ne_bytes());
+            assert_eq!(
+                parse_netlink_route_events(&build_nlmsg(RTM_NEWNEIGH, &ndm_non_reach), 2),
+                NetlinkRouteWake::default(),
+                "ndm_state=0x{non_reachable:02x} must not set neighbor_active"
+            );
+        }
 
         // 3) Multi-message buffer merges both flags cleanly
         let mut multi = build_nlmsg(RTM_DELADDR, &ifa);
@@ -1760,5 +1928,147 @@ mod tests {
             parse_netlink_route_events(&multi, 0),
             NetlinkRouteWake::default()
         );
+    }
+
+    #[test]
+    fn mdns_discovery_state_bounds_bursts_throttles_neighbor_and_stops_on_peer_discovery() {
+        assert_eq!(MDNS_BURST_SCHEDULE_MS, [150, 500]);
+        assert_eq!(MDNS_BOOSTED_QUERY_INTERVAL, Duration::from_millis(750));
+        assert_eq!(MDNS_STEADY_QUERY_INTERVAL, Duration::from_millis(1500));
+        assert_eq!(MDNS_NEIGH_BURST_COOLDOWN, Duration::from_secs(3));
+        assert_eq!(MDNS_CTRL_ANNOUNCE_THROTTLE, Duration::from_secs(1));
+
+        let t0 = Instant::now();
+        let mut boost_until = Some(t0 + MDNS_BOOST_WINDOW);
+        let mut sched = MdnsDiscoveryState::new(t0);
+
+        // 1) Bounded cold-boot burst fires strictly at +150 ms and +500 ms (NOT 50/120/250 ms)
+        assert_eq!(
+            sched.poll_periodic(t0 + Duration::from_millis(149), true, true),
+            MdnsPeriodicAction::default()
+        );
+        assert_eq!(
+            sched.poll_periodic(t0 + Duration::from_millis(150), true, true),
+            MdnsPeriodicAction {
+                send_announce: true,
+                send_ctrl_query: true,
+            }
+        );
+        assert_eq!(
+            sched.poll_periodic(t0 + Duration::from_millis(499), true, true),
+            MdnsPeriodicAction::default()
+        );
+        assert_eq!(
+            sched.poll_periodic(t0 + Duration::from_millis(500), true, true),
+            MdnsPeriodicAction {
+                send_announce: true,
+                send_ctrl_query: true,
+            }
+        );
+        assert_eq!(sched.burst_idx, MDNS_BURST_SCHEDULE_MS.len());
+
+        // 2) Boosted steady query interval is 750 ms (NOT 300 ms)
+        assert_eq!(
+            sched.poll_periodic(t0 + Duration::from_millis(1249), true, true),
+            MdnsPeriodicAction::default()
+        );
+        assert_eq!(
+            sched.poll_periodic(t0 + Duration::from_millis(1250), true, true),
+            MdnsPeriodicAction {
+                send_announce: true,
+                send_ctrl_query: true,
+            }
+        );
+
+        // 3) Netlink NUD_REACHABLE neighbor bursts enforce 3,000 ms cooldown
+        let t_nl1 = t0 + Duration::from_secs(2);
+        assert!(sched.on_neighbor_active(t_nl1, true, &mut boost_until));
+        assert_eq!(sched.burst_idx, 0);
+        assert!(
+            !sched.on_neighbor_active(t_nl1 + Duration::from_millis(2999), true, &mut boost_until),
+            "neighbor burst must be throttled for full 3 s cooldown"
+        );
+        let t_nl2 = t_nl1 + Duration::from_secs(3);
+        assert!(sched.on_neighbor_active(t_nl2, true, &mut boost_until));
+        assert_eq!(sched.burst_idx, 0);
+        assert!(boost_until.is_some());
+
+        // 4) Peer discovery immediately cancels active burst, clears boost_until, throttles
+        //    `_airplay._tcp` announce to >= 1,000 ms, and suppresses further Netlink bursts!
+        let t_disc = t_nl2 + Duration::from_millis(50);
+        assert!(sched.on_ctrl_peer_discovered(t_disc, true, &mut boost_until));
+        assert!(sched.ctrl_peer_discovered);
+        assert_eq!(sched.burst_idx, MDNS_BURST_SCHEDULE_MS.len());
+        assert_eq!(boost_until, None);
+
+        // Second sighting 999 ms later MUST NOT re-announce; 1,000 ms later MAY announce once
+        assert!(!sched.on_ctrl_peer_discovered(
+            t_disc + Duration::from_millis(999),
+            true,
+            &mut boost_until
+        ));
+        assert!(sched.on_ctrl_peer_discovered(
+            t_disc + Duration::from_secs(1),
+            true,
+            &mut boost_until
+        ));
+
+        // Even well past the 3 s cooldown, Netlink neighbor events MUST NOT re-burst or boost
+        // while a `_carplay-ctrl._tcp` peer is already discovered!
+        let t_late = t_disc + Duration::from_secs(10);
+        assert!(!sched.on_neighbor_active(t_late, true, &mut boost_until));
+        assert_eq!(boost_until, None);
+        assert_eq!(sched.burst_idx, MDNS_BURST_SCHEDULE_MS.len());
+
+        // Steady idle after peer discovery stays quiet for 1,500 ms and never sends boosted announces
+        let t_disc2 = t_disc + Duration::from_secs(1);
+        assert_eq!(
+            sched.poll_periodic(t_disc2 + Duration::from_millis(1499), true, false),
+            MdnsPeriodicAction::default()
+        );
+        assert_eq!(
+            sched.poll_periodic(t_disc2 + Duration::from_millis(1500), true, false),
+            MdnsPeriodicAction {
+                send_announce: false,
+                send_ctrl_query: true,
+            }
+        );
+
+        // 5) clear_cache / trigger / goodbye each reset ctrl_peer_discovered cleanly
+        sched.on_clear_cache();
+        assert!(!sched.ctrl_peer_discovered);
+        assert!(sched.on_neighbor_active(t_late, true, &mut boost_until));
+        assert!(boost_until.is_some());
+
+        // Goodbye cancels any in-flight burst and resets ctrl_peer_discovered
+        assert!(sched.on_ctrl_peer_discovered(
+            t_late + Duration::from_secs(2),
+            true,
+            &mut boost_until
+        ));
+        sched.on_goodbye();
+        assert!(!sched.ctrl_peer_discovered);
+        assert_eq!(sched.burst_idx, MDNS_BURST_SCHEDULE_MS.len());
+
+        // Explicit trigger resets ctrl_peer_discovered and re-arms [150, 500] ms burst
+        assert!(sched.on_ctrl_peer_discovered(
+            t_late + Duration::from_secs(4),
+            true,
+            &mut boost_until
+        ));
+        assert!(sched.on_trigger(t_late + Duration::from_secs(5), true));
+        assert!(!sched.ctrl_peer_discovered);
+        assert_eq!(sched.burst_idx, 0);
+
+        // Non-idle peer sighting (active session or suppression) does not poison discovery state
+        boost_until = Some(t_late + Duration::from_secs(17));
+        assert!(!sched.on_ctrl_peer_discovered(
+            t_late + Duration::from_secs(6),
+            false,
+            &mut boost_until
+        ));
+        assert!(!sched.ctrl_peer_discovered);
+        assert_eq!(sched.burst_idx, 0);
+        assert!(boost_until.is_some());
     }
 }
