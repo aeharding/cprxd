@@ -1331,8 +1331,124 @@ fn forget_device_prunes_hap_controller_via_bt_map_and_single_controller_fallback
     assert!(map_path.exists());
     st.handle_continuity_command(ContinuityCommand::ClearPairings);
     assert!(!map_path.exists());
+    assert_eq!(st.lookup_controller_for_mac(mac_a), None);
+    assert_eq!(st.lookup_mac_for_controller(cid_a), None);
     assert_eq!(store.lock().unwrap().paired_count(), 0);
     assert_eq!(std::fs::metadata(&cfg.homekit_path).unwrap().len(), 102);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bt_controller_map_cache_serves_lookups_without_disk_io_and_syncs_mutations() {
+    use super::bt_map::{BtControllerMap, map_path_for_homekit};
+
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-bt-map-cache-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    let map_path = map_path_for_homekit(&cfg.homekit_path);
+
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let cid_b = "22222222-2222-4222-8222-222222222222";
+    let mac_a = "AA:BB:CC:DD:EE:01";
+    let mac_b = "AA:BB:CC:DD:EE:02";
+
+    let mut store_init = PairingStore::load_or_init(&cfg.homekit_path).unwrap();
+    let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
+        .unwrap()
+        .public_key_bytes();
+    let pk_b = PairingStore::generate_fresh(dir.join("kb.bin"))
+        .unwrap()
+        .public_key_bytes();
+    store_init.upsert_controller(cid_a.into(), pk_a).unwrap();
+    store_init.upsert_controller(cid_b.into(), pk_b).unwrap();
+
+    // Pre-populate bt-controller-map.txt on disk BEFORE SharedRuntimeState::new()
+    let mut seed_map = BtControllerMap::default();
+    assert!(seed_map.upsert(mac_a, cid_a));
+    seed_map.save_atomic(&map_path).unwrap();
+
+    let store = Arc::new(Mutex::new(store_init));
+    let st = SharedRuntimeState::new(
+        cfg.clone(),
+        Arc::new(AtomicBool::new(false)),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        Arc::clone(&store),
+        ActiveSessionControl::new(),
+    );
+
+    // 1) Delete bt-controller-map.txt and replace it with an unreadable symlink (which
+    //    BtControllerMap::load strictly refuses). Lookups MUST still succeed purely from the
+    //    in-memory cache with ZERO disk access!
+    std::fs::remove_file(&map_path).unwrap();
+    let decoy = dir.join("decoy.txt");
+    std::fs::write(&decoy, "decoy\n").unwrap();
+    std::os::unix::fs::symlink(&decoy, &map_path).unwrap();
+    assert!(BtControllerMap::load(&map_path).is_err());
+    assert_eq!(st.lookup_controller_for_mac(mac_a).as_deref(), Some(cid_a));
+    assert_eq!(st.lookup_mac_for_controller(cid_a).as_deref(), Some(mac_a));
+    assert_eq!(st.lookup_controller_for_mac(mac_b), None);
+
+    // 2) Startup against a symlink/unreadable bt-controller-map.txt cleanly falls back to empty.
+    let st_fallback = SharedRuntimeState::new(
+        cfg.clone(),
+        Arc::new(AtomicBool::new(false)),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        Arc::clone(&store),
+        ActiveSessionControl::new(),
+    );
+    assert_eq!(st_fallback.lookup_controller_for_mac(mac_a), None);
+
+    // Remove the symlink so subsequent mutations can persist normally to disk.
+    std::fs::remove_file(&map_path).unwrap();
+
+    // 3) associate_verified_controller updates BOTH in-memory cache and on-disk file, and
+    //    lookups remain pure in-memory even if the file is removed afterwards.
+    st.record_bt_peer_mac(mac_b);
+    st.associate_verified_controller(cid_b);
+    assert_eq!(st.lookup_controller_for_mac(mac_a).as_deref(), Some(cid_a));
+    assert_eq!(st.lookup_controller_for_mac(mac_b).as_deref(), Some(cid_b));
+    assert_eq!(st.lookup_mac_for_controller(cid_b).as_deref(), Some(mac_b));
+    let persisted = BtControllerMap::load(&map_path).unwrap();
+    assert_eq!(persisted.lookup_by_mac(mac_a).as_deref(), Some(cid_a));
+    assert_eq!(persisted.lookup_by_mac(mac_b).as_deref(), Some(cid_b));
+
+    std::fs::remove_file(&map_path).unwrap();
+    assert_eq!(st.lookup_controller_for_mac(mac_b).as_deref(), Some(cid_b));
+    assert_eq!(st.lookup_mac_for_controller(cid_b).as_deref(), Some(mac_b));
+
+    // 4) ForgetDevice mutates BOTH the in-memory cache and disk atomically.
+    st.handle_continuity_command(ContinuityCommand::ForgetDevice {
+        bt_mac: Some(mac_a.into()),
+        controller_id: None,
+    });
+    assert_eq!(st.lookup_controller_for_mac(mac_a), None);
+    assert_eq!(st.lookup_mac_for_controller(cid_a), None);
+    assert_eq!(st.lookup_controller_for_mac(mac_b).as_deref(), Some(cid_b));
+    let after_forget = BtControllerMap::load(&map_path).unwrap();
+    assert_eq!(after_forget.lookup_by_mac(mac_a), None);
+    assert_eq!(after_forget.lookup_by_mac(mac_b).as_deref(), Some(cid_b));
+
+    // 5) ClearPairings clears BOTH the in-memory cache and on-disk file.
+    st.handle_continuity_command(ContinuityCommand::ClearPairings);
+    assert_eq!(st.lookup_controller_for_mac(mac_b), None);
+    assert_eq!(st.lookup_mac_for_controller(cid_b), None);
+    assert!(!map_path.exists());
 
     let _ = std::fs::remove_dir_all(&dir);
 }

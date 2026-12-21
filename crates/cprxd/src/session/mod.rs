@@ -426,7 +426,7 @@ pub struct SharedRuntimeState {
     pub session_gen: AtomicU32,
     pub continuity_out: ContinuityOutbox,
     pub store: Arc<Mutex<PairingStore>>,
-    pub(super) bt_controller_map_lock: Mutex<()>,
+    pub(super) bt_controller_map: Mutex<BtControllerMap>,
     pub(super) last_bt_peer_mac: Mutex<Option<(String, Instant)>>,
     #[cfg(target_os = "linux")]
     pub mdns_ctl: Mutex<Option<cprx_rtsp::mdns::MdnsControl>>,
@@ -464,6 +464,17 @@ impl SharedRuntimeState {
         let oem_label = cfg.oem_icon_label.clone();
         let coex_mode = cfg.bt_coex_mode.clone();
         let init_nav_split = cfg.bose_nav_split;
+        let map_path = map_path_for_homekit(&cfg.homekit_path);
+        let initial_bt_map = match BtControllerMap::load(&map_path) {
+            Ok(m) => m,
+            Err(e) => {
+                cprx_err!(
+                    "BT_CONTROLLER_MAP initial load failed ({}): {e}",
+                    map_path.display()
+                );
+                BtControllerMap::default()
+            }
+        };
         let hid_wake = match WakeNotifier::new() {
             Ok(w) => Some(Arc::new(w)),
             Err(e) => {
@@ -505,7 +516,7 @@ impl SharedRuntimeState {
             session_gen: AtomicU32::new(0),
             continuity_out: ContinuityOutbox::new(),
             store,
-            bt_controller_map_lock: Mutex::new(()),
+            bt_controller_map: Mutex::new(initial_bt_map),
             last_bt_peer_mac: Mutex::new(None),
             #[cfg(target_os = "linux")]
             mdns_ctl: Mutex::new(None),
@@ -651,16 +662,12 @@ impl SharedRuntimeState {
     }
 
     pub fn lookup_mac_for_controller(&self, controller_id: &str) -> Option<String> {
-        let map_path = map_path_for_homekit(&self.cfg.homekit_path);
-        let _guard = self.bt_controller_map_lock.lock().ok()?;
-        let map = BtControllerMap::load(&map_path).ok()?;
+        let map = self.bt_controller_map.lock().ok()?;
         map.lookup_mac_for_controller(controller_id)
     }
 
     pub fn lookup_controller_for_mac(&self, bt_mac: &str) -> Option<String> {
-        let map_path = map_path_for_homekit(&self.cfg.homekit_path);
-        let _guard = self.bt_controller_map_lock.lock().ok()?;
-        let map = BtControllerMap::load(&map_path).ok()?;
+        let map = self.bt_controller_map.lock().ok()?;
         map.lookup_by_mac(bt_mac)
     }
 
@@ -950,18 +957,8 @@ impl SharedRuntimeState {
             });
 
         let map_path = map_path_for_homekit(&self.cfg.homekit_path);
-        let Ok(_guard) = self.bt_controller_map_lock.lock() else {
+        let Ok(mut map) = self.bt_controller_map.lock() else {
             return;
-        };
-        let mut map = match BtControllerMap::load(&map_path) {
-            Ok(m) => m,
-            Err(e) => {
-                cprx_err!(
-                    "BT_CONTROLLER_MAP load failed ({}): {e}",
-                    map_path.display()
-                );
-                return;
-            }
         };
 
         let target_mac = if let Some(mac) = fresh_bt {

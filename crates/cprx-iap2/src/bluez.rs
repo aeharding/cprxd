@@ -1888,7 +1888,7 @@ pub mod dbus_impl {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn spawn_rfcomm_worker(
+    pub(super) fn spawn_rfcomm_worker(
         fd: RawFd,
         peer_mac: String,
         persist_bt_last: bool,
@@ -1903,15 +1903,6 @@ pub mod dbus_impl {
     ) {
         // Caller must have already claimed `active_rfcomm` via `compare_exchange(false, true)`.
         let active_guard = AtomicFlagResetGuard(Arc::clone(active_rfcomm));
-
-        if parse_mac(&peer_mac).is_some_and(|m| m != [0u8; 6])
-            && let Ok(mut g) = last_connected_mac.lock()
-        {
-            *g = Some(peer_mac.clone());
-        }
-        on_status(BtStatusEvent::AclConnected {
-            peer_mac: peer_mac.clone(),
-        });
 
         let serial = format!(
             "CP{:02X}{:02X}{:02X}{:02X}",
@@ -1936,13 +1927,14 @@ pub mod dbus_impl {
             enable_call_state: false,
         };
 
-        let peer_mac_for_cache = peer_mac.clone();
+        let peer_mac_post_spawn = peer_mac.clone();
         let mfi_t = Arc::clone(mfi);
         let stop_t = Arc::clone(stop);
         let on_status_t = Arc::clone(on_status);
         let pager_t = Arc::clone(pager);
-        // Spawn `cprx-iap2-bt` BEFORE any persistent `bt-last.txt` disk I/O so `iAP2_DETECT #1`
-        // hits the wire in < 1 ms even if storage is mid-remount or FTL-busy.
+        // Spawn `cprx-iap2-bt` BEFORE `on_status(AclConnected)` and any persistent `bt-last.txt`
+        // disk I/O so `iAP2_DETECT #1` hits the wire in < 1 ms regardless of callback or storage
+        // work, and `AclConnected` is skipped if thread spawn fails.
         if let Err(e) = thread::Builder::new()
             .name("cprx-iap2-bt".into())
             .spawn(move || {
@@ -1982,8 +1974,17 @@ pub mod dbus_impl {
             return;
         }
 
-        if super::should_persist_bt_last(persist_bt_last, &peer_mac_for_cache)
-            && let Err(e) = write_bt_last(&cfg.bt_cache_path, &peer_mac_for_cache)
+        if parse_mac(&peer_mac_post_spawn).is_some_and(|m| m != [0u8; 6])
+            && let Ok(mut g) = last_connected_mac.lock()
+        {
+            *g = Some(peer_mac_post_spawn.clone());
+        }
+        on_status(BtStatusEvent::AclConnected {
+            peer_mac: peer_mac_post_spawn.clone(),
+        });
+
+        if super::should_persist_bt_last(persist_bt_last, &peer_mac_post_spawn)
+            && let Err(e) = write_bt_last(&cfg.bt_cache_path, &peer_mac_post_spawn)
             && !is_read_only_fs_err(&e)
         {
             on_status(BtStatusEvent::Error(format!(
@@ -3999,5 +4000,120 @@ mod tests {
         assert_eq!(r5.via, "dbus");
         assert!(r5.confirmed);
         assert_eq!(r5.error, None);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+    #[test]
+    fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::path::PathBuf;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Mutex, mpsc};
+
+        let (worker_sock, peer_sock) = UnixStream::pair().unwrap();
+        peer_sock
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let peer_sock_slot = Arc::new(Mutex::new(Some(peer_sock)));
+        let peer_sock_cb = Arc::clone(&peer_sock_slot);
+
+        let dir =
+            std::env::temp_dir().join(format!("cprx-spawn-rfcomm-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bt_cache_path = dir.join("bt-last.txt");
+
+        let cfg = dbus_impl::BluezConfig {
+            hci: "hci0".into(),
+            alias: "cprxd-test".into(),
+            bt_cache_path: bt_cache_path.clone(),
+            bt_lib_dir: PathBuf::from("/nonexistent"),
+            explicit_bt_mac: None,
+            wifi_bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            wifi_ssid: "TestAP".into(),
+            wifi_passphrase: "test-passphrase".into(),
+            wifi_channel: 11,
+            firmware_version: "0.1.0".into(),
+            manage_agent: false,
+            manage_discoverable: false,
+        };
+        let adapter_mac_state = Arc::new(Mutex::new((
+            "02:11:22:33:44:56".to_string(),
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+        )));
+        let last_connected_mac = Arc::new(Mutex::new(None));
+        let mfi: Arc<dyn cprx_mfi::MfiProvider> = Arc::new(cprx_mfi::MockMfiProvider::new(
+            vec![0x30; 128],
+            vec![0xAA; 128],
+        ));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_cb = Arc::clone(&stop);
+        let active_rfcomm = Arc::new(AtomicBool::new(true));
+        let pager = Arc::new(Mutex::new(BtPagerState::new(Instant::now())));
+
+        let acl_seen = Arc::new(AtomicBool::new(false));
+        let acl_seen_cb = Arc::clone(&acl_seen);
+        let detect_bytes = Arc::new(Mutex::new(Vec::new()));
+        let detect_bytes_cb = Arc::clone(&detect_bytes);
+        let (closed_tx, closed_rx) = mpsc::channel::<String>();
+
+        let peer_mac = "58:E2:8F:45:90:A9";
+        let on_status: Arc<dyn Fn(dbus_impl::BtStatusEvent) + Send + Sync> =
+            Arc::new(move |ev| match ev {
+                dbus_impl::BtStatusEvent::AclConnected { peer_mac: mac } => {
+                    assert_eq!(mac, peer_mac);
+                    acl_seen_cb.store(true, Ordering::SeqCst);
+                    // Reading `iAP2_DETECT #1` directly INSIDE `AclConnected` proves
+                    // `cprx-iap2-bt` was already spawned BEFORE `on_status(AclConnected)` ran;
+                    // otherwise this read would time out waiting for a not-yet-spawned thread!
+                    if let Some(mut sock) = peer_sock_cb.lock().unwrap().take() {
+                        let mut buf = [0u8; 6];
+                        sock.read_exact(&mut buf).expect(
+                            "cprx-iap2-bt must write iAP2_DETECT #1 before AclConnected finishes",
+                        );
+                        *detect_bytes_cb.lock().unwrap() = buf.to_vec();
+                        stop_cb.store(true, Ordering::SeqCst);
+                        drop(sock);
+                    }
+                }
+                dbus_impl::BtStatusEvent::RfcommClosed { peer_mac: mac, .. } => {
+                    let _ = closed_tx.send(mac);
+                }
+                _ => {}
+            });
+
+        dbus_impl::spawn_rfcomm_worker(
+            worker_sock.into_raw_fd(),
+            peer_mac.to_string(),
+            false,
+            &cfg,
+            &adapter_mac_state,
+            &last_connected_mac,
+            &mfi,
+            &stop,
+            &active_rfcomm,
+            &pager,
+            &on_status,
+        );
+
+        assert!(acl_seen.load(Ordering::SeqCst));
+        assert_eq!(
+            *detect_bytes.lock().unwrap(),
+            vec![0xFF, 0x55, 0x02, 0x00, 0xEE, 0x10]
+        );
+        assert_eq!(
+            last_connected_mac.lock().unwrap().as_deref(),
+            Some(peer_mac)
+        );
+        assert!(!bt_cache_path.exists());
+        let closed_mac = closed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cprx-iap2-bt worker should exit cleanly after peer close");
+        assert_eq!(closed_mac, peer_mac);
+        assert!(!active_rfcomm.load(Ordering::SeqCst));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

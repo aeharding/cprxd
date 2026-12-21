@@ -333,18 +333,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             let mut matched = "none";
             let mut remaining_controllers = 0usize;
 
-            if let Ok(_map_guard) = state.bt_controller_map_lock.lock() {
-                let mut map = match BtControllerMap::load(&map_path) {
-                    Ok(m) => m,
-                    Err(e) => {
-                        cprx_err!(
-                            "ForgetDevice BT_CONTROLLER_MAP load failed ({}): {e}",
-                            map_path.display()
-                        );
-                        BtControllerMap::default()
-                    }
-                };
-
+            if let Ok(mut map) = state.bt_controller_map.lock() {
                 if let Ok(mut s) = state.store.lock() {
                     s.sync_from_disk();
                     let target_cid: Option<(String, &'static str)> = if let Some(ref cid) =
@@ -475,13 +464,14 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 *g = None;
             }
             let map_path = map_path_for_homekit(&state.cfg.homekit_path);
-            if let Ok(_map_guard) = state.bt_controller_map_lock.lock()
-                && let Err(e) = BtControllerMap::clear(&map_path)
-            {
-                cprx_err!(
-                    "ClearPairings BT_CONTROLLER_MAP clear failed ({}): {e}",
-                    map_path.display()
-                );
+            if let Ok(mut map) = state.bt_controller_map.lock() {
+                *map = BtControllerMap::default();
+                if let Err(e) = BtControllerMap::clear(&map_path) {
+                    cprx_err!(
+                        "ClearPairings BT_CONTROLLER_MAP clear failed ({}): {e}",
+                        map_path.display()
+                    );
+                }
             }
             if let Ok(mut s) = state.store.lock()
                 && let Err(e) = s.clear_controllers()
