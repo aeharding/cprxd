@@ -58,6 +58,7 @@ pub enum Entity {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub enum ModeTransferType {
     Take,
@@ -66,6 +67,7 @@ pub enum ModeTransferType {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub enum ResourceConstraint {
     Anytime,
@@ -74,6 +76,7 @@ pub enum ResourceConstraint {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(rename_all = "camelCase")]
 pub enum BorrowReason {
     ReverseCamera,
@@ -97,6 +100,7 @@ pub struct SpeechState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct ResourceTransfer {
     pub transfer: ModeTransferType,
     pub entity: Entity,
@@ -106,6 +110,7 @@ pub struct ResourceTransfer {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct ModeChangeRequest {
     pub screen: Option<ResourceTransfer>,
     pub main_audio: Option<ResourceTransfer>,
@@ -115,6 +120,7 @@ pub struct ModeChangeRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 pub struct ModeStateSnapshot {
     pub carplay_connected: bool,
     pub screen_owner: Entity,
@@ -130,6 +136,7 @@ pub struct ModeStateSnapshot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum CarPlayHidAction {
     AcHomePulse,
@@ -143,6 +150,7 @@ pub enum CarPlayHidAction {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct OemIconDescriptor {
     pub width_px: u16,
     pub height_px: u16,
@@ -152,6 +160,7 @@ pub struct OemIconDescriptor {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub enum GnssFixQuality {
     Invalid,
     GpsFix,
@@ -160,6 +169,7 @@ pub enum GnssFixQuality {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 pub struct GnssFix {
     pub timestamp_utc_ms: u64,
     pub latitude_deg: f64,
@@ -174,6 +184,7 @@ pub struct GnssFix {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 pub struct NmeaSentenceMask {
     pub gpgga: bool,
     pub gprmc: bool,
@@ -271,6 +282,7 @@ pub struct CarPlayRouteGuidance {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "snake_case")]
 pub enum CallStatus {
     #[default]
@@ -283,6 +295,7 @@ pub enum CallStatus {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "snake_case")]
 pub enum CallDirection {
     Incoming,
@@ -290,6 +303,7 @@ pub enum CallDirection {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 pub struct CarPlayCallState {
     pub status: CallStatus,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -304,6 +318,7 @@ pub struct CarPlayCallState {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "camelCase")]
 pub enum HidInputMode {
     #[default]
@@ -317,6 +332,7 @@ pub enum HidInputMode {
 /// Originating protocol source of a normalized phone-time observation (`docs/IPC_V1.md` §3.4).
 /// Each transport is reported independently — `cprxd` never silently picks a winner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "snake_case")]
 #[allow(dead_code)]
 pub enum TimeObservationSource {
@@ -356,6 +372,7 @@ impl PhoneTimeSample {
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize)]
+#[cfg_attr(test, derive(Serialize))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContinuityCommand {
     SetNightMode {
@@ -416,6 +433,7 @@ pub enum ContinuityCommand {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContinuityEvent {
     Hello {
@@ -1637,5 +1655,690 @@ mod tests {
         drop(srv);
         assert!(!gps_path.exists(), "Drop must clean up bound gps.sock");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ipc_v1_doc_matches_live_serde_schemas_and_golden_fixtures() {
+        use std::collections::BTreeSet;
+
+        #[derive(Deserialize)]
+        struct TestEventWire {
+            v: u16,
+            ts_ms: u64,
+            event: ContinuityEvent,
+        }
+
+        fn collect_keys(val: &serde_json::Value, out: &mut BTreeSet<String>) {
+            match val {
+                serde_json::Value::Object(map) => {
+                    for (k, v) in map {
+                        out.insert(k.clone());
+                        collect_keys(v, out);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for item in arr {
+                        collect_keys(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn assert_keys_survive(
+            orig: &serde_json::Value,
+            roundtrip: &serde_json::Value,
+            ctx: &str,
+            path: &str,
+        ) {
+            match (orig, roundtrip) {
+                (serde_json::Value::Object(om), serde_json::Value::Object(rm)) => {
+                    for (k, ov) in om {
+                        let rv = rm.get(k).unwrap_or_else(|| {
+                            panic!(
+                                "{ctx}: unknown/dropped JSON key `{path}.{k}` not present in live serde schema"
+                            )
+                        });
+                        assert_keys_survive(ov, rv, ctx, &format!("{path}.{k}"));
+                    }
+                }
+                (serde_json::Value::Array(oa), serde_json::Value::Array(ra)) => {
+                    assert_eq!(oa.len(), ra.len(), "{ctx}: array length mismatch at {path}");
+                    for (idx, (ov, rv)) in oa.iter().zip(ra.iter()).enumerate() {
+                        assert_keys_survive(ov, rv, ctx, &format!("{path}[{idx}]"));
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn assert_doc_token(doc: &str, token: &str, ctx: &str) {
+            let quoted = format!("\"{token}\"");
+            let backticked = format!("`{token}`");
+            assert!(
+                doc.contains(&quoted) || doc.contains(&backticked),
+                "docs/IPC_V1.md is missing {ctx} token {token:?} (expected {quoted} or {backticked})"
+            );
+        }
+
+        let doc = include_str!("../../../docs/IPC_V1.md");
+        let cmd_fixture = include_str!("../../../fixtures/ipc_v1_commands.ndjson");
+        let evt_fixture = include_str!("../../../fixtures/ipc_v1_events.ndjson");
+
+        // 1) Parse every golden command fixture line through live serde (`from_ndjson_line`),
+        //    assert every input key survives round-trip (zero unknown/typo keys), and verify
+        //    every command `type` and JSON field key appears in `docs/IPC_V1.md`.
+        let mut cmd_types = BTreeSet::new();
+        let mut cmd_keys = BTreeSet::new();
+        for (idx, line) in cmd_fixture
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .enumerate()
+        {
+            let env = ContinuityEnvelope::from_ndjson_line(line)
+                .unwrap_or_else(|e| panic!("command fixture line {} failed serde: {e}", idx + 1));
+            let ContinuityMessage::Command(ref cmd) = env.body else {
+                panic!("expected command envelope on line {}", idx + 1);
+            };
+            let orig_val: serde_json::Value = serde_json::from_str(line).unwrap();
+            let rt_cmd_val = serde_json::to_value(cmd).unwrap();
+            assert_keys_survive(
+                &orig_val["cmd"],
+                &rt_cmd_val,
+                &format!("fixtures/ipc_v1_commands.ndjson:{}", idx + 1),
+                "cmd",
+            );
+            let ctype = orig_val["cmd"]["type"]
+                .as_str()
+                .expect("command fixture missing cmd.type");
+            cmd_types.insert(ctype.to_string());
+            collect_keys(&orig_val["cmd"], &mut cmd_keys);
+            collect_keys(&rt_cmd_val, &mut cmd_keys);
+        }
+        assert_eq!(cmd_types.len(), 15, "expected all 15 v1 command types");
+        for ct in &cmd_types {
+            assert_doc_token(doc, ct, "command type");
+        }
+        for k in &cmd_keys {
+            assert_doc_token(doc, k, "command JSON key");
+        }
+
+        // 2) Parse every golden event fixture line through live `ContinuityEvent` serde,
+        //    assert exact wire round-trip equality (`to_ndjson_line`), and verify every event
+        //    `type` and JSON field key appears in `docs/IPC_V1.md`.
+        let mut evt_types = BTreeSet::new();
+        let mut evt_keys = BTreeSet::new();
+        for (idx, line) in evt_fixture
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .enumerate()
+        {
+            let orig_val: serde_json::Value = serde_json::from_str(line).unwrap();
+            let parsed: TestEventWire = serde_json::from_str(line).unwrap_or_else(|e| {
+                panic!(
+                    "event fixture line {} failed live ContinuityEvent parse: {e}",
+                    idx + 1
+                )
+            });
+            assert_eq!(parsed.v, CONTINUITY_API_VERSION);
+            let reencoded = ContinuityEnvelope::event(parsed.ts_ms, parsed.event)
+                .to_ndjson_line()
+                .unwrap();
+            let rt_val: serde_json::Value = serde_json::from_str(reencoded.trim()).unwrap();
+            assert_eq!(
+                rt_val,
+                orig_val,
+                "event fixture line {} drifted from live ContinuityEvent serialization",
+                idx + 1
+            );
+            let etype = orig_val["event"]["type"]
+                .as_str()
+                .expect("event fixture missing event.type");
+            evt_types.insert(etype.to_string());
+            collect_keys(&orig_val["event"], &mut evt_keys);
+        }
+        assert_eq!(evt_types.len(), 14, "expected all 14 v1 event types");
+        for et in &evt_types {
+            assert_doc_token(doc, et, "event type");
+        }
+        for k in &evt_keys {
+            assert_doc_token(doc, k, "event JSON key");
+        }
+
+        // 3) Exhaustive coverage of EVERY `ContinuityCommand` & `ContinuityEvent` variant and
+        //    fully-populated optional fields so adding a variant or field in `ipc.rs` forces a
+        //    compile or test failure until `docs/IPC_V1.md` is updated.
+        let all_commands = [
+            ContinuityCommand::SetNightMode { enabled: true },
+            ContinuityCommand::ChangeModes {
+                request: ModeChangeRequest {
+                    screen: Some(ResourceTransfer {
+                        transfer: ModeTransferType::Borrow,
+                        entity: Entity::Accessory,
+                        reason: Some(BorrowReason::ReverseCamera),
+                        take_constraint: Some(ResourceConstraint::UserInitiated),
+                        borrow_constraint: Some(ResourceConstraint::Anytime),
+                    }),
+                    main_audio: Some(ResourceTransfer {
+                        transfer: ModeTransferType::Take,
+                        entity: Entity::Accessory,
+                        reason: None,
+                        take_constraint: Some(ResourceConstraint::Never),
+                        borrow_constraint: None,
+                    }),
+                    turn_by_turn: Some(Some(Entity::Controller)),
+                    phone_call: Some(Some(Entity::Controller)),
+                    speech: Some(Some(SpeechState {
+                        entity: Entity::Controller,
+                        mode: SpeechMode::Speaking,
+                    })),
+                },
+            },
+            ContinuityCommand::RequestUi {
+                url: "maps:".into(),
+            },
+            ContinuityCommand::RequestKeyframe,
+            ContinuityCommand::SendHid {
+                action: CarPlayHidAction::AcBack { pressed: true },
+            },
+            ContinuityCommand::SetOemIcons {
+                label: "Home".into(),
+                icons: vec![OemIconDescriptor {
+                    width_px: 120,
+                    height_px: 120,
+                    prerendered: true,
+                    byte_len: 1024,
+                    path: Some("/usr/share/icon.png".into()),
+                }],
+            },
+            ContinuityCommand::SendLocation {
+                fix: Some(GnssFix {
+                    timestamp_utc_ms: 1_700_000_000_000,
+                    latitude_deg: 37.334_6,
+                    longitude_deg: -122.009_0,
+                    altitude_m: 15.0,
+                    geoid_separation_m: -32.0,
+                    speed_kph: 42.0,
+                    heading_deg: 90.0,
+                    satellites: 10,
+                    hdop: 0.9,
+                    fix_quality: GnssFixQuality::GpsFix,
+                }),
+                nmea_sentences: vec![
+                    "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47".into(),
+                ],
+            },
+            ContinuityCommand::SetNavGain { gain_db: -3.0 },
+            ContinuityCommand::SetNavSplit {
+                enabled: true,
+                hold: true,
+            },
+            ContinuityCommand::DisconnectSession {
+                clear_bt_last: true,
+                bt_mac: Some("02:00:00:00:00:01".into()),
+            },
+            ContinuityCommand::ConnectSession {
+                bt_mac: Some("02:00:00:00:00:01".into()),
+            },
+            ContinuityCommand::SetPairingMode { active: true },
+            ContinuityCommand::ForgetDevice {
+                bt_mac: Some("02:00:00:00:00:01".into()),
+                controller_id: Some("02:00:00:00:00:01".into()),
+            },
+            ContinuityCommand::ClearPairings,
+            ContinuityCommand::DumpDiag,
+        ];
+        let mut rich_cmd_keys = BTreeSet::new();
+        for cmd in &all_commands {
+            match cmd {
+                ContinuityCommand::SetNightMode { .. }
+                | ContinuityCommand::ChangeModes { .. }
+                | ContinuityCommand::RequestUi { .. }
+                | ContinuityCommand::RequestKeyframe
+                | ContinuityCommand::SendHid { .. }
+                | ContinuityCommand::SetOemIcons { .. }
+                | ContinuityCommand::SendLocation { .. }
+                | ContinuityCommand::SetNavGain { .. }
+                | ContinuityCommand::SetNavSplit { .. }
+                | ContinuityCommand::DisconnectSession { .. }
+                | ContinuityCommand::ConnectSession { .. }
+                | ContinuityCommand::SetPairingMode { .. }
+                | ContinuityCommand::ForgetDevice { .. }
+                | ContinuityCommand::ClearPairings
+                | ContinuityCommand::DumpDiag => {}
+            }
+            let v = serde_json::to_value(cmd).unwrap();
+            assert_doc_token(doc, v["type"].as_str().unwrap(), "ContinuityCommand type");
+            collect_keys(&v, &mut rich_cmd_keys);
+        }
+        for k in &rich_cmd_keys {
+            assert_doc_token(doc, k, "rich serialized command key");
+        }
+
+        let all_events = [
+            hello_event(),
+            ContinuityEvent::SessionState {
+                connected: true,
+                device_name: Some("Phone".into()),
+                wireless: true,
+                peer_ip: Some("192.0.2.10".into()),
+                bt_mac: Some("02:00:00:00:00:01".into()),
+            },
+            ContinuityEvent::ModesChanged {
+                snapshot: ModeStateSnapshot {
+                    carplay_connected: true,
+                    screen_owner: Entity::Controller,
+                    screen_permanent_owner: Entity::Controller,
+                    screen_borrowed: false,
+                    main_audio_owner: Entity::Accessory,
+                    main_audio_permanent_owner: Entity::Accessory,
+                    main_audio_borrowed: false,
+                    turn_by_turn: Some(Entity::Controller),
+                    phone_call: Some(Entity::Controller),
+                    speech: Some(SpeechState {
+                        entity: Entity::Controller,
+                        mode: SpeechMode::Recognizing,
+                    }),
+                    reverse_active: true,
+                },
+            },
+            ContinuityEvent::RouteGuidance {
+                guidance: CarPlayRouteGuidance {
+                    route_state: CarPlayRouteState::Active,
+                    maneuver: CarPlayManeuverType::RoundaboutExit { exit_number: 2 },
+                    distance_to_maneuver_m: Some(250),
+                    distance_units: Some(DistanceUnits::Meters),
+                    road_name: Some("Main St".into()),
+                    current_road_name: Some("Oak Ave".into()),
+                    destination_name: Some("Downtown".into()),
+                    speed_limit_kph: Some(50),
+                    eta_seconds: Some(420),
+                    distance_display: Some("250 m".into()),
+                    maneuver_state: Some(2),
+                    driving_side_left: Some(false),
+                    junction_type: Some(1),
+                    junction_exit_angle_deg: Some(-90),
+                    maneuver_raw_code: Some(29),
+                },
+            },
+            ContinuityEvent::CallState {
+                call: CarPlayCallState {
+                    status: CallStatus::Active,
+                    call_uuid: Some("00000000-0000-4000-8000-000000000001".into()),
+                    display_name: Some("Caller".into()),
+                    started_mono_ms: Some(500),
+                    direction: Some(CallDirection::Outgoing),
+                    muted: true,
+                },
+            },
+            ContinuityEvent::OemIconRequested {
+                sizes_px: vec![120],
+            },
+            ContinuityEvent::LocationControl {
+                active: true,
+                mask: NmeaSentenceMask {
+                    gpgga: true,
+                    gprmc: true,
+                    gpvtg: true,
+                    gphdt: true,
+                },
+            },
+            ContinuityEvent::NightModeAck { enabled: true },
+            ContinuityEvent::HidSetInputMode {
+                uuid: "00000000-0000-4000-8000-000000000002".into(),
+                mode: HidInputMode::Scrolling,
+            },
+            ContinuityEvent::DisableBluetooth {
+                device_id: "02:00:00:00:00:01".into(),
+            },
+            ContinuityEvent::AltAudioState { active: true },
+            ContinuityEvent::RadioPriority {
+                wifi_priority: true,
+            },
+            ContinuityEvent::DiagDump {
+                uptime_ms: 100,
+                errors: 0,
+                audio_trims: 0,
+                alsa_xruns: 1,
+                coex_watchdogs: 0,
+                sessions_connected: 1,
+                ring_bytes: 0,
+                truncated: false,
+                lines: Vec::new(),
+            },
+            ContinuityEvent::TimeObservation {
+                source: TimeObservationSource::Iap2DeviceTime,
+                valid: true,
+                observed_mono_ms: 1000,
+                utc_ms: Some(1_700_000_000_000),
+                utc_offset_min: Some(-300),
+                dst_offset_min: Some(60),
+                uncertainty_ms: Some(1000),
+            },
+        ];
+        let mut rich_evt_keys = BTreeSet::new();
+        for ev in &all_events {
+            match ev {
+                ContinuityEvent::Hello { capabilities, .. } => {
+                    for cap in capabilities {
+                        assert_doc_token(doc, cap, "hello capability");
+                    }
+                }
+                ContinuityEvent::SessionState { .. }
+                | ContinuityEvent::ModesChanged { .. }
+                | ContinuityEvent::RouteGuidance { .. }
+                | ContinuityEvent::CallState { .. }
+                | ContinuityEvent::OemIconRequested { .. }
+                | ContinuityEvent::LocationControl { .. }
+                | ContinuityEvent::NightModeAck { .. }
+                | ContinuityEvent::HidSetInputMode { .. }
+                | ContinuityEvent::DisableBluetooth { .. }
+                | ContinuityEvent::AltAudioState { .. }
+                | ContinuityEvent::RadioPriority { .. }
+                | ContinuityEvent::DiagDump { .. }
+                | ContinuityEvent::TimeObservation { .. } => {}
+            }
+            let v = serde_json::to_value(ev).unwrap();
+            assert_doc_token(doc, v["type"].as_str().unwrap(), "ContinuityEvent type");
+            collect_keys(&v, &mut rich_evt_keys);
+        }
+        for k in &rich_evt_keys {
+            assert_doc_token(doc, k, "rich serialized event key");
+        }
+
+        // 4) Exhaustive live-serde enum coverage: adding or renaming ANY wire enum variant in
+        //    `ipc.rs` forces a compile or test failure until `docs/IPC_V1.md` is updated.
+        for e in [Entity::Controller, Entity::Accessory] {
+            match e {
+                Entity::Controller | Entity::Accessory => {}
+            }
+            let s = serde_json::to_value(e).unwrap();
+            assert_doc_token(doc, s.as_str().unwrap(), "Entity");
+        }
+        for s in ["take", "borrow", "unborrow"] {
+            let parsed: ModeTransferType = serde_json::from_str(&format!("\"{s}\"")).unwrap();
+            match parsed {
+                ModeTransferType::Take | ModeTransferType::Borrow | ModeTransferType::Unborrow => {}
+            }
+            assert_doc_token(doc, s, "ModeTransferType");
+        }
+        for s in ["anytime", "userInitiated", "never"] {
+            let parsed: ResourceConstraint = serde_json::from_str(&format!("\"{s}\"")).unwrap();
+            match parsed {
+                ResourceConstraint::Anytime
+                | ResourceConstraint::UserInitiated
+                | ResourceConstraint::Never => {}
+            }
+            assert_doc_token(doc, s, "ResourceConstraint");
+        }
+        for s in [
+            "reverseCamera",
+            "phoneCall",
+            "speech",
+            "navPrompt",
+            "transientUi",
+        ] {
+            let parsed: BorrowReason = serde_json::from_str(&format!("\"{s}\"")).unwrap();
+            match parsed {
+                BorrowReason::ReverseCamera
+                | BorrowReason::PhoneCall
+                | BorrowReason::Speech
+                | BorrowReason::NavPrompt
+                | BorrowReason::TransientUi => {}
+            }
+            assert_doc_token(doc, s, "BorrowReason");
+        }
+        for m in [SpeechMode::Speaking, SpeechMode::Recognizing] {
+            match m {
+                SpeechMode::Speaking | SpeechMode::Recognizing => {}
+            }
+            let s = serde_json::to_value(m).unwrap();
+            assert_doc_token(doc, s.as_str().unwrap(), "SpeechMode");
+        }
+        for (kind, json_raw) in [
+            ("acHomePulse", r#"{"kind":"acHomePulse"}"#),
+            ("acBack", r#"{"kind":"acBack","pressed":true}"#),
+            ("siriVoicePulse", r#"{"kind":"siriVoicePulse"}"#),
+            ("playPausePulse", r#"{"kind":"playPausePulse"}"#),
+            ("nextTrackPulse", r#"{"kind":"nextTrackPulse"}"#),
+            ("prevTrackPulse", r#"{"kind":"prevTrackPulse"}"#),
+            ("callAnswerPulse", r#"{"kind":"callAnswerPulse"}"#),
+            ("callHangupPulse", r#"{"kind":"callHangupPulse"}"#),
+        ] {
+            let parsed: CarPlayHidAction = serde_json::from_str(json_raw).unwrap();
+            match parsed {
+                CarPlayHidAction::AcHomePulse
+                | CarPlayHidAction::AcBack { .. }
+                | CarPlayHidAction::SiriVoicePulse
+                | CarPlayHidAction::PlayPausePulse
+                | CarPlayHidAction::NextTrackPulse
+                | CarPlayHidAction::PrevTrackPulse
+                | CarPlayHidAction::CallAnswerPulse
+                | CarPlayHidAction::CallHangupPulse => {}
+            }
+            assert_doc_token(doc, kind, "CarPlayHidAction");
+        }
+        for q in ["Invalid", "GpsFix", "DgpsFix", "DeadReckoning"] {
+            let parsed: GnssFixQuality = serde_json::from_str(&format!("\"{q}\"")).unwrap();
+            match parsed {
+                GnssFixQuality::Invalid
+                | GnssFixQuality::GpsFix
+                | GnssFixQuality::DgpsFix
+                | GnssFixQuality::DeadReckoning => {}
+            }
+            assert_doc_token(doc, q, "GnssFixQuality");
+        }
+        for st in [
+            CarPlayRouteState::NotSet,
+            CarPlayRouteState::Active,
+            CarPlayRouteState::Rerouting,
+            CarPlayRouteState::Arrived,
+            CarPlayRouteState::Paused,
+            CarPlayRouteState::Cancelled,
+        ] {
+            match st {
+                CarPlayRouteState::NotSet
+                | CarPlayRouteState::Active
+                | CarPlayRouteState::Rerouting
+                | CarPlayRouteState::Arrived
+                | CarPlayRouteState::Paused
+                | CarPlayRouteState::Cancelled => {}
+            }
+            let s = serde_json::to_value(st).unwrap();
+            assert_doc_token(doc, s.as_str().unwrap(), "CarPlayRouteState");
+        }
+        for u in [
+            DistanceUnits::Kilometers,
+            DistanceUnits::Miles,
+            DistanceUnits::Meters,
+            DistanceUnits::Yards,
+            DistanceUnits::Feet,
+        ] {
+            match u {
+                DistanceUnits::Kilometers
+                | DistanceUnits::Miles
+                | DistanceUnits::Meters
+                | DistanceUnits::Yards
+                | DistanceUnits::Feet => {}
+            }
+            let s = serde_json::to_value(u).unwrap();
+            assert_doc_token(doc, s.as_str().unwrap(), "DistanceUnits");
+        }
+        for mv in [
+            CarPlayManeuverType::NoTurn,
+            CarPlayManeuverType::Straight,
+            CarPlayManeuverType::SlightLeft,
+            CarPlayManeuverType::Left,
+            CarPlayManeuverType::SharpLeft,
+            CarPlayManeuverType::SlightRight,
+            CarPlayManeuverType::Right,
+            CarPlayManeuverType::SharpRight,
+            CarPlayManeuverType::UTurnLeft,
+            CarPlayManeuverType::UTurnRight,
+            CarPlayManeuverType::RoundaboutExit { exit_number: 1 },
+            CarPlayManeuverType::MergeLeft,
+            CarPlayManeuverType::MergeRight,
+            CarPlayManeuverType::KeepLeft,
+            CarPlayManeuverType::KeepRight,
+            CarPlayManeuverType::OffRampLeft,
+            CarPlayManeuverType::OffRampRight,
+            CarPlayManeuverType::Arrive,
+            CarPlayManeuverType::ArriveLeft,
+            CarPlayManeuverType::ArriveRight,
+            CarPlayManeuverType::OffRoute,
+        ] {
+            match mv {
+                CarPlayManeuverType::NoTurn
+                | CarPlayManeuverType::Straight
+                | CarPlayManeuverType::SlightLeft
+                | CarPlayManeuverType::Left
+                | CarPlayManeuverType::SharpLeft
+                | CarPlayManeuverType::SlightRight
+                | CarPlayManeuverType::Right
+                | CarPlayManeuverType::SharpRight
+                | CarPlayManeuverType::UTurnLeft
+                | CarPlayManeuverType::UTurnRight
+                | CarPlayManeuverType::RoundaboutExit { .. }
+                | CarPlayManeuverType::MergeLeft
+                | CarPlayManeuverType::MergeRight
+                | CarPlayManeuverType::KeepLeft
+                | CarPlayManeuverType::KeepRight
+                | CarPlayManeuverType::OffRampLeft
+                | CarPlayManeuverType::OffRampRight
+                | CarPlayManeuverType::Arrive
+                | CarPlayManeuverType::ArriveLeft
+                | CarPlayManeuverType::ArriveRight
+                | CarPlayManeuverType::OffRoute => {}
+            }
+            let v = serde_json::to_value(mv).unwrap();
+            assert_doc_token(doc, v["kind"].as_str().unwrap(), "CarPlayManeuverType");
+        }
+        for cs in [
+            CallStatus::Idle,
+            CallStatus::Dialing,
+            CallStatus::Incoming,
+            CallStatus::Active,
+            CallStatus::Holding,
+            CallStatus::Disconnecting,
+        ] {
+            match cs {
+                CallStatus::Idle
+                | CallStatus::Dialing
+                | CallStatus::Incoming
+                | CallStatus::Active
+                | CallStatus::Holding
+                | CallStatus::Disconnecting => {}
+            }
+            let s = serde_json::to_value(cs).unwrap();
+            assert_doc_token(doc, s.as_str().unwrap(), "CallStatus");
+        }
+        for dir in [CallDirection::Incoming, CallDirection::Outgoing] {
+            match dir {
+                CallDirection::Incoming | CallDirection::Outgoing => {}
+            }
+            let s = serde_json::to_value(dir).unwrap();
+            assert_doc_token(doc, s.as_str().unwrap(), "CallDirection");
+        }
+        for hm in [
+            HidInputMode::Default,
+            HidInputMode::Character,
+            HidInputMode::Scrolling,
+            HidInputMode::ScrollingWithCharacters,
+            HidInputMode::DialPad,
+        ] {
+            match hm {
+                HidInputMode::Default
+                | HidInputMode::Character
+                | HidInputMode::Scrolling
+                | HidInputMode::ScrollingWithCharacters
+                | HidInputMode::DialPad => {}
+            }
+            let s = serde_json::to_value(hm).unwrap();
+            assert_doc_token(doc, s.as_str().unwrap(), "HidInputMode");
+        }
+        for ts in [
+            TimeObservationSource::Iap2DeviceTime,
+            TimeObservationSource::AirplayTimesync,
+        ] {
+            match ts {
+                TimeObservationSource::Iap2DeviceTime | TimeObservationSource::AirplayTimesync => {}
+            }
+            let s = serde_json::to_value(ts).unwrap();
+            assert_doc_token(doc, s.as_str().unwrap(), "TimeObservationSource");
+        }
+
+        // 5) Validate EVERY concrete single-line `{"v":1,...}` NDJSON example embedded in
+        //    `docs/IPC_V1.md` against live serde (skipping `...` placeholder meta-templates),
+        //    requiring exact round-trip for events, zero unknown/typo keys for commands, and
+        //    complete coverage of all 15 command types and all 14 event types.
+        let mut doc_cmd_types = BTreeSet::new();
+        let mut doc_evt_types = BTreeSet::new();
+        let mut validated_doc_cmds = 0usize;
+        let mut validated_doc_evts = 0usize;
+        let mut pos = 0usize;
+        while let Some(rel) = doc[pos..].find(r#"{"v":1,"#) {
+            let start = pos + rel;
+            let rest = &doc[start..];
+            let end_offset = rest.find(['`', '\n', '\r']).unwrap_or(rest.len());
+            let candidate = rest[..end_offset].trim();
+            pos = start + end_offset;
+            if candidate.contains("...") {
+                continue;
+            }
+            if candidate.contains(r#""cmd":{"#) {
+                let env = ContinuityEnvelope::from_ndjson_line(candidate).unwrap_or_else(|e| {
+                    panic!("docs/IPC_V1.md command example failed live parse: {candidate} -> {e}")
+                });
+                let ContinuityMessage::Command(ref cmd) = env.body else {
+                    panic!("expected command envelope for doc example: {candidate}");
+                };
+                let orig_val: serde_json::Value = serde_json::from_str(candidate).unwrap();
+                let rt_cmd_val = serde_json::to_value(cmd).unwrap();
+                assert_keys_survive(&orig_val["cmd"], &rt_cmd_val, candidate, "cmd");
+                let ct = orig_val["cmd"]["type"].as_str().unwrap();
+                doc_cmd_types.insert(ct.to_string());
+                validated_doc_cmds += 1;
+            } else if candidate.contains(r#""event":{"#) {
+                let orig_val: serde_json::Value =
+                    serde_json::from_str(candidate).unwrap_or_else(|e| {
+                        panic!("docs/IPC_V1.md event example failed JSON parse: {candidate} -> {e}")
+                    });
+                let parsed: TestEventWire = serde_json::from_str(candidate).unwrap_or_else(|e| {
+                    panic!(
+                        "docs/IPC_V1.md event example failed live ContinuityEvent parse: {candidate} -> {e}"
+                    )
+                });
+                assert_eq!(parsed.v, CONTINUITY_API_VERSION);
+                let reencoded = ContinuityEnvelope::event(parsed.ts_ms, parsed.event)
+                    .to_ndjson_line()
+                    .unwrap();
+                let rt_val: serde_json::Value = serde_json::from_str(reencoded.trim()).unwrap();
+                assert_eq!(
+                    rt_val, orig_val,
+                    "docs/IPC_V1.md event example drifted from live ContinuityEvent serialization: {candidate}"
+                );
+                let et = orig_val["event"]["type"].as_str().unwrap();
+                doc_evt_types.insert(et.to_string());
+                validated_doc_evts += 1;
+            }
+        }
+        assert_eq!(
+            doc_cmd_types, cmd_types,
+            "docs/IPC_V1.md concrete command examples must cover every v1 command type"
+        );
+        assert_eq!(
+            doc_evt_types, evt_types,
+            "docs/IPC_V1.md concrete event examples must cover every v1 event type"
+        );
+        assert!(
+            validated_doc_cmds >= 15,
+            "expected >= 15 live-validated command examples in docs/IPC_V1.md, found {validated_doc_cmds}"
+        );
+        assert!(
+            validated_doc_evts >= 14,
+            "expected >= 14 live-validated event examples in docs/IPC_V1.md, found {validated_doc_evts}"
+        );
     }
 }

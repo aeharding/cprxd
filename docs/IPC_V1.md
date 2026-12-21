@@ -8,7 +8,7 @@
 
 1. **Video Stream Client (`--vpu-sock`)** — Binary `[u32_le len][H.264 Annex-B]` frames written to a host-owned Unix `SOCK_STREAM` video decoder socket (e.g., `/run/mzd/vpu-stream.sock` or `/run/cprxd/vpu-stream.sock`).
 2. **Control & Metadata Server (`/run/cprxd/control.sock`)** — `cprxd`-bound Unix `SOCK_STREAM` (`0660`) speaking versioned `v=1` UTF-8 NDJSON (`<= 16 KiB/line`).
-3. **Low-Latency HID Bridge (`/run/cprxd/hid.sock`)** — `cprxd`-bound Unix `SOCK_DGRAM` (`0660`) receiving compact ASCII touch/knob/mode datagrams (`<= 128 B/datagram`).
+3. **Low-Latency HID Bridge (`/run/cprxd/hid.sock`)** — `cprxd`-bound Unix `SOCK_DGRAM` (`0660`) receiving compact ASCII touch/knob datagrams (`<= 128 B/datagram`; `T`, `MT`, `K` only).
 4. **Raw Vehicle GNSS NMEA Ingress (`/run/cprxd/gps.sock`)** — `cprxd`-bound Unix `SOCK_DGRAM` (`0660`) receiving raw ASCII NMEA-0183 datagrams (`<= 1,024 B/datagram`) for CarPlay `LocationInformation` (`0xFFFB`).
 
 ---
@@ -97,66 +97,197 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 - Body key: `"cmd"` (`client → cprxd`) or `"event"` (`cprxd → client`), internally tagged by `"type"` (`snake_case`).
 - Lines exceeding `16,384` B or containing invalid UTF-8 disconnect the offending client without unbounded allocation; malformed/rejected valid-framed JSON lines are dropped fail-closed without disturbing the stream.
 
+#### Wire Casing Conventions (Read Carefully Before Writing a Client)
+
+`cprxd` `v1` uses distinct serde casing conventions across structs and enums. Clients **must** match these exact wire strings:
+
+| Category | Exact JSON Casing | Applies To |
+|---|---|---|
+| Envelope & all struct field names | **`snake_case`** | `v`, `ts_ms`, `cmd`, `event`, `type`, `screen_owner`, `take_constraint`, `distance_to_maneuver_m`, `call_uuid`, etc. |
+| Command & Event `"type"` tags | **`snake_case`** | All 15 `cmd.type` variants (`set_night_mode`, `change_modes`, …) and all 14 `event.type` variants (`hello`, `modes_changed`, …) |
+| Mode, Transfer, Borrow, Speech, & HID enums | **`camelCase`** | `Entity`, `ModeTransferType`, `ResourceConstraint` (`"userInitiated"`), `BorrowReason` (`"reverseCamera"`, `"phoneCall"`, `"navPrompt"`, `"transientUi"`), `SpeechMode`, `CarPlayHidAction.kind` (`"acHomePulse"`, `"acBack"`, …), `HidInputMode` (`"scrollingWithCharacters"`, `"dialPad"`) |
+| Route Guidance, Call State, & Phone-Time enums | **`snake_case`** | `CarPlayRouteState` (`"not_set"`), `DistanceUnits`, `CarPlayManeuverType.kind` (`"roundabout_exit"`, `"u_turn_left"`, …), `CallStatus`, `CallDirection`, `TimeObservationSource` |
+| GNSS Fix Quality (`GnssFix.fix_quality`) | **`PascalCase`** | `"Invalid"`, `"GpsFix"`, `"DgpsFix"`, `"DeadReckoning"` |
+
 ### 3.3 Commands (`client → cprxd`) — Complete 15-Variant Schema
 
-1. **`set_night_mode`** — `{"v":1,"ts_ms":1001,"cmd":{"type":"set_night_mode","enabled":true}}`  
+1. **`set_night_mode`** — Required field: `enabled` (`bool`).  
+   `{"v":1,"ts_ms":1001,"cmd":{"type":"set_night_mode","enabled":true}}`  
    Caches `nightMode` for `/info`, forwards AirPlay `/command setNightMode` if live, and replies with `night_mode_ack`.
-2. **`change_modes`** — `{"v":1,"ts_ms":1002,"cmd":{"type":"change_modes","request":{...}}}`  
-   Optional fields inside `request`: `screen`, `main_audio` (`transfer`: `"take"|"borrow"|"unborrow"`, `entity`: `"controller"|"accessory"`, optional `reason`, `take_constraint`, `borrow_constraint`), `turn_by_turn`, `phone_call` (`null|"controller"|"accessory"`), `speech` (`null|{"entity":...,"mode":"speaking"|"recognizing"}`).
-3. **`request_ui`** — `{"v":1,"ts_ms":1003,"cmd":{"type":"request_ui","url":"maps:"}}`  
-   Validates `url.len() <= 256` and no control chars; sends AirPlay `/command requestUI`.
-4. **`request_keyframe`** — `{"v":1,"ts_ms":1004,"cmd":{"type":"request_keyframe"}}`  
+2. **`change_modes`** — Required field: `request` (`ModeChangeRequest`, schema in [§3.3.1](#331-modechangerequest--resourcetransfer-schema)).  
+   Forwards AirPlay `/command changeModes` for MainScreen, MainAudio, Turn-by-Turn, PhoneCall, and Speech ownership transfers.  
+   - Borrow screen (reverse camera) + take main audio (matches `fixtures/ipc_v1_commands.ndjson`):  
+     `{"v":1,"ts_ms":1002,"cmd":{"type":"change_modes","request":{"screen":{"transfer":"borrow","entity":"accessory","reason":"reverseCamera","take_constraint":"never","borrow_constraint":"never"},"main_audio":{"transfer":"take","entity":"accessory","take_constraint":"anytime","borrow_constraint":"anytime"},"turn_by_turn":null,"phone_call":null,"speech":null}}}`
+   - Unborrow screen (exit reverse camera, return to permanent owner):  
+     `{"v":1,"ts_ms":1028,"cmd":{"type":"change_modes","request":{"screen":{"transfer":"unborrow","entity":"accessory"}}}}`
+   - Take screen permanently (host leaves CarPlay to native UI):  
+     `{"v":1,"ts_ms":1029,"cmd":{"type":"change_modes","request":{"screen":{"transfer":"take","entity":"accessory","take_constraint":"userInitiated","borrow_constraint":"anytime"}}}}`
+   - Untake screen (release permanent ownership back to iPhone CarPlay):  
+     `{"v":1,"ts_ms":1030,"cmd":{"type":"change_modes","request":{"screen":{"transfer":"take","entity":"controller","take_constraint":"anytime","borrow_constraint":"anytime"}}}}`
+3. **`request_ui`** — Required field: `url` (`string`, `<= 256` B, no control chars; `""` requests default CarPlay home UI).  
+   `{"v":1,"ts_ms":1003,"cmd":{"type":"request_ui","url":"maps:"}}`  
+   Sends AirPlay `/command requestUI`.
+4. **`request_keyframe`** — No payload fields.  
+   `{"v":1,"ts_ms":1004,"cmd":{"type":"request_keyframe"}}`  
    Triggers AirPlay `forceKeyFrame` and arms `SPS+PPS` prepend on the Screen pipeline.
-5. **`send_hid`** — `{"v":1,"ts_ms":1005,"cmd":{"type":"send_hid","action":{"kind":"acHomePulse"}}}`  
-   `"action"` (`"kind"`, `camelCase`): `acHomePulse` (`>= 100 ms` hold), `acBack { pressed }`, `siriVoicePulse`, `playPausePulse`, `nextTrackPulse`, `prevTrackPulse`, `callAnswerPulse`, `callHangupPulse`.
-6. **`set_oem_icons`** — `{"v":1,"ts_ms":1013,"cmd":{"type":"set_oem_icons","label":"Car","icons":[...]}}`  
-   Fail-closed validation: `label <= 64 B` (no control chars), `<= 8` icons, each path `<= 256 B`, no `..`, regular file (`O_NOFOLLOW`), `<= 512 KiB`, valid PNG signature/IHDR/CRC-32 (`bit_depth = 8`, `interlace = 0`, `color_type` in `2 | 3 | 6`; `color_type = 3` requires a single valid `PLTE` chunk of `3..=768` bytes divisible by `3` strictly before the first `IDAT`), square `120`/`180`/`256` px. Immediately re-warms the pre-serialized `GET /info` binary plist cache.
-7. **`send_location`** — `{"v":1,"ts_ms":1014,"cmd":{"type":"send_location","fix":{...},"nmea_sentences":[...]}}` (`fix` optional for NMEA-only feeders; `<= 16` sentences/batch)  
+5. **`send_hid`** — Required field: `action` (`CarPlayHidAction`, internally tagged by `"kind"` in **`camelCase`**, schema in [§3.3.2](#332-carplayhidaction-schema)).  
+   - Home pulse: `{"v":1,"ts_ms":1005,"cmd":{"type":"send_hid","action":{"kind":"acHomePulse"}}}`
+   - Back press/release: `{"v":1,"ts_ms":1006,"cmd":{"type":"send_hid","action":{"kind":"acBack","pressed":true}}}`
+   - Siri pulse: `{"v":1,"ts_ms":1007,"cmd":{"type":"send_hid","action":{"kind":"siriVoicePulse"}}}`
+   - Media / call pulses: `"playPausePulse"`, `"nextTrackPulse"`, `"prevTrackPulse"`, `"callAnswerPulse"`, `"callHangupPulse"`.
+6. **`set_oem_icons`** — Required fields: `label` (`string`, `<= 64` B, no control chars), `icons` (`OemIconDescriptor[]`, `<= 8` entries; schema in [§3.3.3](#333-oemicondescriptor--gnssfix-schemas)).  
+   `{"v":1,"ts_ms":1013,"cmd":{"type":"set_oem_icons","label":"Car","icons":[{"width_px":120,"height_px":120,"prerendered":true,"byte_len":9412,"path":"/usr/share/cprxd/assets/oem-120.png"}]}}`  
+   Fail-closed validation: each `path` `<= 256` B, no `..`, regular file (`O_NOFOLLOW`), `<= 512 KiB`, valid PNG signature/IHDR/CRC-32 (`bit_depth = 8`, `interlace = 0`, `color_type` in `2 | 3 | 6`; `color_type = 3` requires a single valid `PLTE` chunk of `3..=768` bytes divisible by `3` strictly before the first `IDAT`), square `120`/`180`/`256` px. Immediately re-warms the pre-serialized `GET /info` binary plist cache.
+7. **`send_location`** — Required field: `nmea_sentences` (`string[]`, `<= 16` sentences/batch); optional field: `fix` (`GnssFix | null`, schema in [§3.3.3](#333-oemicondescriptor--gnssfix-schemas)).  
+   `{"v":1,"ts_ms":1014,"cmd":{"type":"send_location","fix":{"timestamp_utc_ms":1700000000000,"latitude_deg":37.3349,"longitude_deg":-122.0090,"altitude_m":20.0,"geoid_separation_m":-32.0,"speed_kph":48.0,"heading_deg":90.0,"satellites":9,"hdop":0.9,"fix_quality":"GpsFix"},"nmea_sentences":["$GPGGA,120000.00,3720.0940,N,12200.5400,W,1,09,0.9,20.0,M,-32.0,M,,*64\r\n"]}}`  
    Validates NMEA-0183 `*HH` XOR checksums, normalizes multi-GNSS `$GN` talkers to `$GP` (recomputing checksums), enforces `\r\n` framing, filters against iOS's active `LocationMask` (`$GPGGA`, `$GPRMC`, `$GPHDT`; cleanly ignores `$GPVTG`), rate-limits per sentence kind to `<= 2 Hz`, and forwards over Wi-Fi iAP2 `LocationInformation` (`0xFFFB`) only while iOS location is active. Never synthesizes mock GNSS unless `CPRX_BENCH_GPS=1`.
-8. **`set_nav_gain`** — `{"v":1,"ts_ms":1015,"cmd":{"type":"set_nav_gain","gain_db":-3.0}}`  
-   Finite gain strictly within `-24.0..=+12.0` dB applied smoothly to spoken navigation (`AltPrompt`) PCM.
-9. **`disconnect_session`** — `{"v":1,"ts_ms":1016,"cmd":{"type":"disconnect_session","clear_bt_last":true,"bt_mac":"02:00:00:00:00:01"}}`  
+8. **`set_nav_gain`** — Required field: `gain_db` (`f32`, finite, strictly within `-24.0..=+12.0` dB).  
+   `{"v":1,"ts_ms":1015,"cmd":{"type":"set_nav_gain","gain_db":-3.0}}`  
+   Applied smoothly to spoken navigation (`AltPrompt`) PCM.
+9. **`disconnect_session`** — Optional fields: `clear_bt_last` (`bool`, defaults to `false`), `bt_mac` (`string | null`, `1..=32` chars, no control chars).  
+   `{"v":1,"ts_ms":1016,"cmd":{"type":"disconnect_session","clear_bt_last":true,"bt_mac":"02:00:00:00:00:01"}}`  
    Tears down active CarPlay session, clears cached `_carplay-ctrl` invite peers, broadcasts an RFC 6762 `TTL=0` mDNS goodbye, restores balanced radio coex, and removes `bt-last.txt` if `clear_bt_last == true`.
    - **Standalone explicit user disconnect** (when `set_pairing_mode` is not active): suppresses unsolicited Bluetooth paging, inbound per-peer Bluetooth re-triggers, `_airplay._tcp` / `_carplay-ctrl` invites, and incoming Wi-Fi RTSP auto-reconnects **indefinitely** (never auto-reconnecting after 25 s) until explicit `connect_session`, a *different* peer connecting/pairing via Bluetooth (`WifiCredentialsSent`), or daemon restart.
    - **Paired with active `set_pairing_mode { active: true }` (*Pair New Phone*):** records the disconnected peer MAC inside the bounded pairing window so canceling `set_pairing_mode { active: false }` or letting the 180 s timeout expire resumes discovery cleanly.
-10. **`set_pairing_mode`** — `{"v":1,"ts_ms":1017,"cmd":{"type":"set_pairing_mode","active":true}}`  
+10. **`set_pairing_mode`** — Required field: `active` (`bool`).  
+    `{"v":1,"ts_ms":1017,"cmd":{"type":"set_pairing_mode","active":true}}`  
     Explicitly opens/closes a bounded (`180 s` safety timeout) Bluetooth pairing window: when `active: true`, immediately disconnects any live CarPlay session, clears cached `_carplay-ctrl` peers, sends an mDNS goodbye, restores balanced Wi-Fi/BT coex (`RadioPriority { wifi_priority: false }` / `bt_coex_state=1`), suppresses `_airplay._tcp` mDNS ads / `_carplay-ctrl` invites, refuses incoming Wi-Fi TCP/RTSP auto-reconnects, and holds off the previous BT peer (while immediately allowing any newly paired peer); when `active: false` (or on `WifiCredentialsSent` / timeout expiry), clears the bounded pairing hold and resumes discovery unless a pre-existing standalone `disconnect_session` hold is active.
-11. **`forget_device`** — `{"v":1,"ts_ms":1019,"cmd":{"type":"forget_device","bt_mac":"02:00:00:00:00:01","controller_id":"11111111-2222-4333-8444-555555555555"}}`  
-    Both `bt_mac` (`1..=32` chars) and `controller_id` (`1..=128` chars) are optional. Tears down active session with indefinite user-disconnect suppression (never auto-reconnecting the forgotten peer after 25 s), clears cached `_carplay-ctrl` peers + `bt-last.txt`, disconnects BT ACL, sends mDNS goodbye, removes `controller_id` from the HAP `PairingStore` if provided, and restores balanced radio coex.
-12. **`clear_pairings`** — `{"v":1,"ts_ms":1021,"cmd":{"type":"clear_pairings"}}`  
+11. **`forget_device`** — Optional fields: `bt_mac` (`string | null`, `1..=32` chars, no control chars), `controller_id` (`string | null`, `1..=128` chars, no control chars).  
+    `{"v":1,"ts_ms":1019,"cmd":{"type":"forget_device","bt_mac":"02:00:00:00:00:01","controller_id":"11111111-2222-4333-8444-555555555555"}}`  
+    Minimal form: `{"v":1,"ts_ms":1020,"cmd":{"type":"forget_device"}}`  
+    Tears down active session with indefinite user-disconnect suppression (never auto-reconnecting the forgotten peer after 25 s), clears cached `_carplay-ctrl` peers + `bt-last.txt`, disconnects BT ACL, sends mDNS goodbye, removes `controller_id` from the HAP `PairingStore` if provided (or resolves via `bt-controller-map.txt` / single-controller fallback), and restores balanced radio coex.
+12. **`clear_pairings`** — No payload fields.  
+    `{"v":1,"ts_ms":1021,"cmd":{"type":"clear_pairings"}}`  
     Tears down active session with indefinite user-disconnect suppression (while still immediately allowing any newly paired phone during a pairing window), clears cached `_carplay-ctrl` peers + `bt-last.txt`, clears **all** paired controllers from the HAP `PairingStore` atomically on disk, invalidates `/info` cache, sends mDNS goodbye, and restores balanced radio coex.
-13. **`dump_diag`** — `{"v":1,"ts_ms":1022,"cmd":{"type":"dump_diag"}}`  
+13. **`dump_diag`** — No payload fields.  
+    `{"v":1,"ts_ms":1022,"cmd":{"type":"dump_diag"}}`  
     Dumps the full bounded ~64 KiB flight recorder ring + counters to `stderr` AND emits a bounded `diag_dump` event (`<= 16 KiB` serialized) on `control.sock`.
-14. **`connect_session`** — `{"v":1,"ts_ms":1023,"cmd":{"type":"connect_session","bt_mac":"02:00:00:00:00:01"}}` (`bt_mac` optional, `1..=32` chars, no control chars)  
+14. **`connect_session`** — Optional field: `bt_mac` (`string | null`, `1..=32` chars, no control chars).  
+    `{"v":1,"ts_ms":1024,"cmd":{"type":"connect_session","bt_mac":"02:00:00:00:00:01"}}`  
+    Untargeted form: `{"v":1,"ts_ms":1023,"cmd":{"type":"connect_session"}}`  
     Explicitly clears user-disconnect and pairing-mode suppression, pins outbound Bluetooth paging strictly to `bt_mac` when supplied (never round-robining onto displaced bonded peers, with a `120 s` inbound/Wi-Fi target affinity window refreshed on `AclConnected` / `WifiCredentialsSent`), and boosts mDNS discovery if idle so CarPlay reconnects on demand.
-15. **`set_nav_split`** — `{"v":1,"ts_ms":1025,"cmd":{"type":"set_nav_split","enabled":true,"hold":false}}` (`hold` optional, defaults to `false`)  
+15. **`set_nav_split`** — Required field: `enabled` (`bool`); optional field: `hold` (`bool`, defaults to `false`).  
+    `{"v":1,"ts_ms":1025,"cmd":{"type":"set_nav_split","enabled":true,"hold":false}}`  
     Dynamically enables/disables external-amplifier L/R navigation channel splitting (`enabled`, seeded at startup from `--bose-split` / `CPRX_BOSE_SPLIT` default `false`) and post-prompt channel hold (`hold`). When `enabled && !siri_or_call`, `cprxd` pre-splits active Media off Ch 0 Left over `20 ms` (`split_alpha: 0.0 -> 1.0`, or immediately when Media is idle) **before** emitting `alt_audio_state { active: true }` so Ch 0 Left carries `0.000` Media before the external amplifier raises Ch 0 gain; while hardware split is active, polite AirPlay ducks (`> -40 dB`, e.g. `-14 dB`) keep Media at unity `1.0` on Ch 1 Right so the external amplifier applies its single hardware duck without double-ducking (while deep/full-mute ducks `<= -40 dB` remain software-honored); when `enabled && hold && !siri_or_call`, `split_alpha` remains locked at `1.0` after `AltPrompt` finishes (keeping Music off Ch 0 Left during a host Volume HUD hold) until `hold: false` smoothly crossfades back to stereo over `20 ms`.
+
+#### 3.3.1 `ModeChangeRequest` & `ResourceTransfer` Schema
+
+**`ModeChangeRequest` fields** (all fields optional; omitting a field or passing `null` leaves that resource/app state untouched):
+
+| JSON Field | Type | Optionality | Notes |
+|---|---|---|---|
+| `screen` | `ResourceTransfer \| null` | Optional | MainScreen (`resourceID = 1`) ownership transfer |
+| `main_audio` | `ResourceTransfer \| null` | Optional | MainAudio (`resourceID = 2`) ownership transfer |
+| `turn_by_turn` | `Entity \| null` | Optional | Turn-by-Turn (`appStateID = 3`): `"controller"` \| `"accessory"` |
+| `phone_call` | `Entity \| null` | Optional | PhoneCall (`appStateID = 2`): `"controller"` \| `"accessory"` |
+| `speech` | `SpeechState \| null` | Optional | Speech (`appStateID = 1`): `{"entity": Entity, "mode": SpeechMode}` |
+
+**`ResourceTransfer` fields:**
+
+| JSON Field | Type | Optionality | Exact Wire Values / Semantics |
+|---|---|---|---|
+| `transfer` | `ModeTransferType` (**`camelCase`**) | Required | `"take"` \| `"borrow"` \| `"unborrow"` |
+| `entity` | `Entity` (**`camelCase`**) | Required | `"controller"` (iPhone) \| `"accessory"` (host head unit) |
+| `reason` | `BorrowReason \| null` (**`camelCase`**) | Optional | `"reverseCamera"` \| `"phoneCall"` \| `"speech"` \| `"navPrompt"` \| `"transientUi"` |
+| `take_constraint` | `ResourceConstraint \| null` (**`camelCase`**) | Optional | `"anytime"` (AirPlay `100`, default) \| `"userInitiated"` (`500`) \| `"never"` (`1000`) |
+| `borrow_constraint` | `ResourceConstraint \| null` (**`camelCase`**) | Optional | `"anytime"` (AirPlay `100`, default) \| `"userInitiated"` (`500`) \| `"never"` (`1000`) |
+
+**AirPlay `transferType` mapping for `(transfer, entity)`:**
+- `("take", "accessory")` → AirPlay `Take` (`1`): host takes permanent ownership (also marks Screen TCP EOF expected when applied to `screen`).
+- `("take", "controller")` → AirPlay `Untake` (`2`): host releases permanent ownership back to iPhone CarPlay.
+- `("borrow", _)` → AirPlay `Borrow` (`3`): host temporarily borrows the resource (e.g. reverse camera; marks Screen TCP EOF expected when applied to `screen`).
+- `("unborrow", _)` → AirPlay `Unborrow` (`4`): host ends its temporary borrow and returns the resource to the permanent owner.
+
+**`SpeechState` object** (used in both `ModeChangeRequest.speech` and `ModeStateSnapshot.speech`):
+
+| JSON Field | Type | Exact Wire Values (**`camelCase`**) |
+|---|---|---|
+| `entity` | `Entity` | `"controller"` \| `"accessory"` |
+| `mode` | `SpeechMode` | `"speaking"` (AirPlay `1`) \| `"recognizing"` (AirPlay `2`) |
+
+#### 3.3.2 `CarPlayHidAction` Schema
+
+Internally tagged by `"kind"` in **`camelCase`** inside `send_hid.action`:
+
+| `"kind"` Value (**`camelCase`**) | Additional Fields | Semantics |
+|---|---|---|
+| `"acHomePulse"` | *(none)* | CarPlay Home pulse (`>= 100 ms` hold, per `CPRX_AC_HOME_MODE`) |
+| `"acBack"` | `pressed`: `bool` (required) | Consumer AC Back press (`true`) or release (`false`) |
+| `"siriVoicePulse"` | *(none)* | Siri / voice assistant activation pulse |
+| `"playPausePulse"` | *(none)* | Media Play/Pause pulse |
+| `"nextTrackPulse"` | *(none)* | Media Next Track pulse |
+| `"prevTrackPulse"` | *(none)* | Media Previous Track pulse |
+| `"callAnswerPulse"` | *(none)* | Telephony Answer / Hook Switch pulse |
+| `"callHangupPulse"` | *(none)* | Telephony Hangup / Drop pulse |
+
+#### 3.3.3 `OemIconDescriptor` & `GnssFix` Schemas
+
+**`OemIconDescriptor`** (elements of `set_oem_icons.icons`):
+
+| JSON Field | Type | Optionality | Notes |
+|---|---|---|---|
+| `width_px` | `u16` | Required | Must equal `height_px` and be `120`, `180`, or `256` |
+| `height_px` | `u16` | Required | Must equal `width_px` |
+| `prerendered` | `bool` | Required | Advertised as `prerendered` in AirPlay `GET /info` |
+| `byte_len` | `usize` | Required | Expected PNG file size (`<= 524,288` B) |
+| `path` | `string \| null` | Optional | Regular PNG file path (`<= 256` B, no `..`, `O_NOFOLLOW`) |
+
+**`GnssFix`** (optional `send_location.fix`):
+
+| JSON Field | Type | Required | Notes |
+|---|---|---|---|
+| `timestamp_utc_ms` | `u64` | Yes | UTC fix timestamp in milliseconds |
+| `latitude_deg` | `f64` | Yes | WGS84 latitude (degrees) |
+| `longitude_deg` | `f64` | Yes | WGS84 longitude (degrees) |
+| `altitude_m` | `f32` | Yes | Altitude above MSL (meters) |
+| `geoid_separation_m` | `f32` | Yes | Geoid separation (meters) |
+| `speed_kph` | `f32` | Yes | Ground speed (km/h) |
+| `heading_deg` | `f32` | Yes | True track / heading (degrees) |
+| `satellites` | `u8` | Yes | Satellites in use |
+| `hdop` | `f32` | Yes | Horizontal dilution of precision |
+| `fix_quality` | `GnssFixQuality` (**`PascalCase`**) | Yes | `"Invalid"` \| `"GpsFix"` \| `"DgpsFix"` \| `"DeadReckoning"` |
 
 ### 3.4 Events (`cprxd → client`) — Complete 14-Variant Schema
 
-1. **`hello`** — Emitted immediately on every accepted client connection (`rx_version`, `capabilities`: `["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]`).
-2. **`session_state`** — `{ "connected": bool, "device_name"?: string, "wireless": bool, "peer_ip"?: string, "bt_mac"?: string }` (`peer_ip` and `bt_mac` are additive optional fields populated when `connected: true` and omitted when disconnected/unknown).
-3. **`modes_changed`** — `{ "snapshot": ModeStateSnapshot }`. On OEM Return Icon tap in hot-screen mode (`CPRX_OEM_RETURN_TAKE_SCREEN=0`), overrides only `screen_owner` to `"accessory"` while preserving active `phone_call`, `turn_by_turn`, `speech`, and `main_audio`.
-4. **`route_guidance`** — `{ "guidance": CarPlayRouteGuidance }` (from Wi-Fi iAP2 `0x5200..0x5203`, including additive optional fields `distance_display`, `maneuver_state`, `driving_side_left`, `junction_type`, `junction_exit_angle_deg`, and `maneuver_raw_code`).
-5. **`call_state`** — `{ "call": CarPlayCallState }` (from Wi-Fi iAP2 `0x4154..0x4156`).
-6. **`oem_icon_requested`** — `{ "sizes_px": [120, 180, 256] }`.
-7. **`location_control`** — `{ "active": bool, "mask": { "gpgga", "gprmc", "gpvtg", "gphdt" } }`.
-8. **`night_mode_ack`** — `{ "enabled": bool }`.
-9. **`hid_set_input_mode`** — `{ "uuid": string, "mode": "default"|"character"|"scrolling"|"scrollingWithCharacters"|"dialPad" }`.
-10. **`disable_bluetooth`** — `{ "device_id": string }`.
-11. **`alt_audio_state`** — `{ "active": bool }` (spoken navigation / alert classifier edge).
-12. **`radio_priority`** — `{"v":1,"ts_ms":1200,"event":{"type":"radio_priority","wifi_priority":true}}`  
+1. **`hello`** — Emitted immediately on every accepted client connection.  
+   `{"v":1,"ts_ms":100,"event":{"type":"hello","rx_version":"cprxd-0.1.0","capabilities":["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]}}`
+   - `rx_version` (`string`), `capabilities` (`string[]`).
+2. **`session_state`** — `{ "connected": bool, "device_name"?: string, "wireless": bool, "peer_ip"?: string, "bt_mac"?: string }` (`device_name`, `peer_ip`, and `bt_mac` are omitted when `None` / disconnected).  
+   - Connected: `{"v":1,"ts_ms":200,"event":{"type":"session_state","connected":true,"device_name":"Test Phone","wireless":true}}`
+   - Disconnected: `{"v":1,"ts_ms":201,"event":{"type":"session_state","connected":false,"wireless":true}}`
+3. **`modes_changed`** — `{ "snapshot": ModeStateSnapshot }` (full schema in [§3.4.1](#341-modestatesnapshot-schema)).  
+   `{"v":1,"ts_ms":300,"event":{"type":"modes_changed","snapshot":{"carplay_connected":true,"screen_owner":"controller","screen_permanent_owner":"controller","screen_borrowed":false,"main_audio_owner":"controller","main_audio_permanent_owner":"controller","main_audio_borrowed":false,"turn_by_turn":null,"phone_call":null,"speech":null,"reverse_active":false}}}`  
+   On OEM Return Icon tap in hot-screen mode (`CPRX_OEM_RETURN_TAKE_SCREEN=0`), overrides only `screen_owner` to `"accessory"` while preserving active `phone_call`, `turn_by_turn`, `speech`, and `main_audio`.
+4. **`route_guidance`** — `{ "guidance": CarPlayRouteGuidance }` (from Wi-Fi iAP2 `0x5200..0x5203`; full schema & all 21 maneuver kinds in [§3.4.2](#342-carplayrouteguidance-schema)).  
+   `{"v":1,"ts_ms":400,"event":{"type":"route_guidance","guidance":{"route_state":"active","maneuver":{"kind":"roundabout_exit","exit_number":2},"distance_to_maneuver_m":250,"distance_units":"meters","road_name":"Main St","current_road_name":"Oak Ave","destination_name":"Downtown","speed_limit_kph":50,"eta_seconds":420}}}`
+5. **`call_state`** — `{ "call": CarPlayCallState }` (from Wi-Fi iAP2 `0x4154..0x4156`; full schema in [§3.4.3](#343-carplaycallstate--callstatus-schema)).  
+   `{"v":1,"ts_ms":500,"event":{"type":"call_state","call":{"status":"active","call_uuid":"00000000-0000-4000-8000-000000000001","display_name":"Caller","started_mono_ms":500,"direction":"incoming","muted":false}}}`
+6. **`oem_icon_requested`** — `{ "sizes_px": u16[] }`.  
+   `{"v":1,"ts_ms":600,"event":{"type":"oem_icon_requested","sizes_px":[120,180,256]}}`
+7. **`location_control`** — `{ "active": bool, "mask": { "gpgga": bool, "gprmc": bool, "gpvtg": bool, "gphdt": bool } }`.  
+   `{"v":1,"ts_ms":700,"event":{"type":"location_control","active":true,"mask":{"gpgga":true,"gprmc":true,"gpvtg":false,"gphdt":true}}}`
+8. **`night_mode_ack`** — `{ "enabled": bool }`.  
+   `{"v":1,"ts_ms":800,"event":{"type":"night_mode_ack","enabled":true}}`
+9. **`hid_set_input_mode`** — `{ "uuid": string, "mode": HidInputMode }` (`mode` in **`camelCase`**: `"default"` | `"character"` | `"scrolling"` | `"scrollingWithCharacters"` | `"dialPad"`).  
+   `{"v":1,"ts_ms":900,"event":{"type":"hid_set_input_mode","uuid":"9a2b3c4d-1111-4222-8333-000000000002","mode":"scrolling"}}`
+10. **`disable_bluetooth`** — `{ "device_id": string }`.  
+    `{"v":1,"ts_ms":1000,"event":{"type":"disable_bluetooth","device_id":"02:00:00:00:00:01"}}`
+11. **`alt_audio_state`** — `{ "active": bool }` (spoken navigation / alert classifier edge).  
+    `{"v":1,"ts_ms":1100,"event":{"type":"alt_audio_state","active":true}}`
+12. **`radio_priority`** — `{ "wifi_priority": bool }`.  
+    `{"v":1,"ts_ms":1200,"event":{"type":"radio_priority","wifi_priority":true}}`  
     Emitted on every logical Wi-Fi/BT radio priority transition — **including when `--bt-coex-path=none`** — preserving sub-9 s cold-boot Wi-Fi handoff when an external supervisor owns sysfs:
     - `wifi_priority: true`: after BT iAP2 `WifiCredentialsSent` RFCOMM close + synchronous BT ACL `LMP_DETACH` (`<= 3,000 ms`, while pausing outbound BT paging `45 s` for first-time unpaired phones / `20 s` for already-HAP-paired phones without clearing on same-MAC `Device1.Connected`), on `mdns_ctrl_found` / `rtsp_accept` / `pair_verify_ok` (deferred while a `post_wifi_creds` detach is in flight), `session_live`, or `set_pairing_mode(false)` while live.
     - `wifi_priority: false`: `10 s` post-creds connect watchdog expiry (calm coex restore without waking BT paging), `set_pairing_mode(true)` / BlueZ `Adapter1.Discoverable`, `disconnect_session`, `forget_device`, `clear_pairings`, `session_ended`, or daemon `shutdown`.
-13. **`diag_dump`** — `{"v":1,"ts_ms":1300,"event":{"type":"diag_dump","uptime_ms":...,"errors":0,"audio_trims":0,"coex_watchdogs":0,"sessions_connected":1,"ring_bytes":...,"truncated":false,"lines":[...]}}` (optional `"alsa_xruns":N` emitted when `> 0`)  
+13. **`diag_dump`** — `{ "uptime_ms": u64, "errors": u32, "audio_trims": u32, "alsa_xruns"?: u32, "coex_watchdogs": u32, "sessions_connected": u32, "ring_bytes": u32, "truncated": bool, "lines": string[] }` (`alsa_xruns` omitted when `0`).  
+    `{"v":1,"ts_ms":1300,"event":{"type":"diag_dump","uptime_ms":1300,"errors":0,"audio_trims":1,"coex_watchdogs":0,"sessions_connected":1,"ring_bytes":128,"truncated":false,"lines":["BOOT_STAGE stage=mdns_announced ts_us=50000 detail=_airplay._tcp"]}}`  
     Bounded tail snapshot of the 64 KiB flight recorder (`<= 10 KiB` raw payload so NDJSON stays safely under the `16 KiB` line cap).
 14. **`time_observation`** — Normalized phone wall-clock observation following the signals-not-decisions boundary (`cprxd` **never** calls `clock_settime()` or arbitrates across time sources; all `cprxd` internal timers remain strictly `CLOCK_MONOTONIC`):
     - Valid observation (e.g. UTC + TZ + DST): `{"v":1,"ts_ms":1400,"event":{"type":"time_observation","source":"iap2_device_time","valid":true,"observed_mono_ms":1395,"utc_ms":1765315200000,"utc_offset_min":-360,"dst_offset_min":0,"uncertainty_ms":1000}}`
     - Valid UTC-only observation: `{"v":1,"ts_ms":1401,"event":{"type":"time_observation","source":"airplay_timesync","valid":true,"observed_mono_ms":1400,"utc_ms":1765315200123,"uncertainty_ms":4}}`
     - Source invalidation / session teardown: `{"v":1,"ts_ms":1402,"event":{"type":"time_observation","source":"iap2_device_time","valid":false,"observed_mono_ms":1402}}`
     - **Fields:**
-      - `source`: `"iap2_device_time"` | `"airplay_timesync"` — each protocol transport is reported independently.
+      - `source`: `"iap2_device_time"` | `"airplay_timesync"` (**`snake_case`**) — each protocol transport is reported independently.
       - `valid`: `bool` — `true` on fresh wire sample; emitted with `valid: false` (omitting `utc_ms` / offsets / uncertainty) on source loss or session teardown so hosts clear stale phone-time state.
       - `observed_mono_ms`: `u64` — `CLOCK_MONOTONIC` milliseconds at wire RX (immune to `CLOCK_REALTIME` steps, allowing exact freshness calculation and drift-free forward projection).
       - `utc_ms`: optional `i64` — signed Unix epoch milliseconds (`1970-01-01T00:00:00Z`; zero opinionated year bounds).
@@ -165,6 +296,60 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
       - `uncertainty_ms`: optional `u32` — estimated ±half-width uncertainty in milliseconds.
     - **Replay:** Newly accepted `control.sock` clients receive the latest valid `time_observation` per active source immediately after `Hello`, `RadioPriority`, and `SessionState` whenever a CarPlay session is live.
     - **Provenance status:** The `v1` NDJSON schema, golden fixtures (`fixtures/ipc_v1_events.ndjson`), multi-source replay, and teardown invalidation are unit-tested; live iAP2 `DeviceTimeUpdate` and RTCP TimeSync wire producers remain gated on live iPhone silicon verification before `"phone_time"` is advertised in `Hello.capabilities`.
+
+#### 3.4.1 `ModeStateSnapshot` Schema
+
+All 11 fields are always serialized on every `modes_changed` event (`null` when optional fields are inactive):
+
+| JSON Field | Type | Always Present | Exact Wire Values / Semantics |
+|---|---|---|---|
+| `carplay_connected` | `bool` | Yes | `true` while RTSP session is live |
+| `screen_owner` | `Entity` (**`camelCase`**) | Yes | `"controller"` (iPhone) \| `"accessory"` (host) |
+| `screen_permanent_owner` | `Entity` (**`camelCase`**) | Yes | `"controller"` \| `"accessory"` |
+| `screen_borrowed` | `bool` | Yes | `true` when `screen_owner != screen_permanent_owner` |
+| `main_audio_owner` | `Entity` (**`camelCase`**) | Yes | `"controller"` \| `"accessory"` |
+| `main_audio_permanent_owner` | `Entity` (**`camelCase`**) | Yes | `"controller"` \| `"accessory"` |
+| `main_audio_borrowed` | `bool` | Yes | `true` when `main_audio_owner != main_audio_permanent_owner` |
+| `turn_by_turn` | `Entity \| null` | Yes (`null` if inactive) | `"controller"` \| `"accessory"` \| `null` |
+| `phone_call` | `Entity \| null` | Yes (`null` if inactive) | `"controller"` \| `"accessory"` \| `null` |
+| `speech` | `SpeechState \| null` | Yes (`null` if inactive) | `{"entity":"controller"\|"accessory","mode":"speaking"\|"recognizing"}` \| `null` |
+| `reverse_active` | `bool` | Yes | Host reverse-camera flag (`false` when driven from iOS modes) |
+
+#### 3.4.2 `CarPlayRouteGuidance` Schema
+
+Optional fields marked **Omitted if `None`** use `skip_serializing_if = "Option::is_none"` and are absent from JSON when unknown:
+
+| JSON Field | Type | Presence | Exact Wire Values / Units |
+|---|---|---|---|
+| `route_state` | `CarPlayRouteState` (**`snake_case`**) | Always | `"not_set"` \| `"active"` \| `"rerouting"` \| `"arrived"` \| `"paused"` \| `"cancelled"` |
+| `maneuver` | `CarPlayManeuverType` (**`snake_case`**, tagged by `"kind"`) | Always | Object `{"kind":"<variant>"}` (plus `"exit_number": <u8>` when `"kind":"roundabout_exit"`) |
+| `distance_to_maneuver_m` | `u32` | Omitted if `None` | Meters to next maneuver |
+| `distance_units` | `DistanceUnits` (**`snake_case`**) | Omitted if `None` | `"kilometers"` \| `"miles"` \| `"meters"` \| `"yards"` \| `"feet"` |
+| `road_name` | `string` | Omitted if `None` | After-maneuver road name (iAP2 `0x5202` param `0x0004`) |
+| `current_road_name` | `string` | Omitted if `None` | Current road name (iAP2 `0x5201` param `0x0003`) |
+| `destination_name` | `string` | Omitted if `None` | Destination name (iAP2 `0x5201` param `0x0004`) |
+| `speed_limit_kph` | `u16` | Omitted if `None` | Posted speed limit in km/h (if available) |
+| `eta_seconds` | `u32` | Omitted if `None` | Remaining seconds to destination (iAP2 `0x5201` param `0x0006`) |
+| `distance_display` | `string` | Omitted if `None` | Pre-formatted next-maneuver distance string (iAP2 `0x5201` param `0x000B`, e.g. `"250 m"`) |
+| `maneuver_state` | `u8` | Omitted if `None` | iAP2 `0x5201` param `0x0002`: `0` Continue, `1` Initial, `2` Prepare, `3` Execute |
+| `driving_side_left` | `bool` | Omitted if `None` | iAP2 `0x5202` param `0x0008`: `false` right-hand traffic, `true` left-hand traffic |
+| `junction_type` | `u8` | Omitted if `None` | iAP2 `0x5202` param `0x0009`: `0` Intersection, `1` Roundabout |
+| `junction_exit_angle_deg` | `i16` | Omitted if `None` | iAP2 `0x5202` param `0x000B`: signed exit angle in degrees (`-180..=+180`) |
+| `maneuver_raw_code` | `u16` | Omitted if `None` | Raw Apple iAP2 `ManeuverType` code (`0..=53`) |
+
+**Complete `CarPlayManeuverType` `"kind"` values (21 variants, `snake_case`):**  
+`"no_turn"`, `"straight"`, `"slight_left"`, `"left"`, `"sharp_left"`, `"slight_right"`, `"right"`, `"sharp_right"`, `"u_turn_left"`, `"u_turn_right"`, `"roundabout_exit"` (carries `"exit_number": <u8>`), `"merge_left"`, `"merge_right"`, `"keep_left"`, `"keep_right"`, `"off_ramp_left"`, `"off_ramp_right"`, `"arrive"`, `"arrive_left"`, `"arrive_right"`, `"off_route"`.
+
+#### 3.4.3 `CarPlayCallState` & `CallStatus` Schema
+
+| JSON Field | Type | Presence | Exact Wire Values / Semantics |
+|---|---|---|---|
+| `status` | `CallStatus` (**`snake_case`**) | Always | `"idle"` \| `"dialing"` \| `"incoming"` \| `"active"` \| `"holding"` \| `"disconnecting"` |
+| `call_uuid` | `string` | Omitted if `None` | Call UUID from iAP2 `0x4155` |
+| `display_name` | `string` | Omitted if `None` | Caller / contact display name |
+| `started_mono_ms` | `u64` | Omitted if `None` | `CLOCK_MONOTONIC` milliseconds populated when `status == "active"` |
+| `direction` | `CallDirection` (**`snake_case`**) | Omitted if `None` | `"incoming"` \| `"outgoing"` |
+| `muted` | `bool` | Always | Current call mute state |
 
 ---
 
@@ -176,11 +361,11 @@ Single-line ASCII datagrams (`<= 128` bytes, reject control characters other tha
 
 | Prefix | Exact ASCII Wire Grammar | Semantics & Bounds |
 |---|---|---|
-| `T` | `T <down:0\|1> <x:0..=width> <y:0..=height>` | Single-finger slot `0` touch (`down=1` press/move, `down=0` lift). Bounds match `--width` / `--height` (default `800×480`). Fed into 50→60 Hz PWL-EMA resampler (§5). |
+| `T` | `T <down:0\|1> <x:0..=width> <y:0..=height>` | Single-finger slot `0` touch (`down=1` press/move, `down=0` lift). Bounds match `--width` / `--height` (default `800×480`). Fed into 0 ms passthrough (default) or opt-in 50→60 Hz PWL-EMA resampler (§5). |
 | `MT` | `MT <count:1..=4> <slot0:0..=3> <down0:0\|1> <x0> <y0> [...]` | 1..4 simultaneous multi-touch contacts (pinch/zoom/pan), encoding the 24-byte 4-finger Multi-Touch HID report (`WIRE_SPEC.md §9.1`). |
 | `K` | `K <sel:0\|1> <back:0\|1> <home:0\|1> <dx:i8> <dy:i8> <wheel:i8>` | Rotary/D-pad knob input routed through the Rotary Knob Coalescer (§6.1). Neutral release is `K 0 0 0 0 0 0`. |
 
-*(Mode changes and keyframe requests belong strictly on `control.sock` via `change_modes` / `request_keyframe` — non-HID datagrams are dropped fail-closed.)*
+**Strict Channel Boundary:** `hid.sock` accepts **strictly** `T`, `MT`, and `K` datagrams. Mode changes (`change_modes`) and IDR keyframe requests (`request_keyframe`) live strictly on `control.sock` (§3.3) — any non-`T`/`MT`/`K` datagram sent to `hid.sock` is dropped fail-closed and logged via `HID_PARSE_ERR`.
 
 ### 4.1 Channel 4 — Raw NMEA-0183 Vehicle GNSS Ingress (`/run/cprxd/gps.sock`)
 
