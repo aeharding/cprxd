@@ -362,7 +362,7 @@ pub struct CallStateUpdateData {
     pub call_uuid: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub enum Iap2Event {
     Authenticated,
     AuthFailed,
@@ -389,6 +389,27 @@ pub enum Iap2Event {
         msg_id: u16,
         param_summary: Vec<(u16, usize)>,
     },
+}
+
+impl std::fmt::Debug for Iap2Event {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Authenticated => f.write_str("Authenticated"),
+            Self::AuthFailed => f.write_str("AuthFailed"),
+            Self::Identified => f.write_str("Identified"),
+            Self::IdentificationRejected => f.write_str("IdentificationRejected"),
+            Self::WifiCredentialsSent => f.write_str("WifiCredentialsSent"),
+            Self::LocationControl { active, .. } => write!(f, "LocationControl(active={active})"),
+            Self::RouteGuidance(rg) => write!(f, "RouteGuidance(state={})", rg.route_state),
+            Self::RouteGuidanceManeuverCached { index, .. } => {
+                write!(f, "RouteGuidanceManeuverCached(idx={index})")
+            }
+            Self::CallState(cs) => write!(f, "CallState(status={})", cs.status),
+            Self::UnhandledMessage { msg_id, .. } => {
+                write!(f, "UnhandledMessage(0x{msg_id:04x})")
+            }
+        }
+    }
 }
 
 /// Stateful iAP2 Control Session handler for both BT bootstrap and Wi-Fi CarPlay sessions.
@@ -632,7 +653,7 @@ impl Iap2ControlSession {
                 if let Some(src) = msg.find_str(0x0010) {
                     self.last_guidance.source_name = non_empty_str(src);
                 }
-                if let Some(sup) = msg.find_u8(0x0011) {
+                if let Some(sup) = msg.find_u16_flex(0x0011) {
                     self.last_guidance.source_supports_route_guidance = Some(sup != 0);
                 }
                 self.last_guidance.raw_msg_id = MSG_ROUTE_GUIDANCE_UPDATE;
@@ -1282,7 +1303,33 @@ mod tests {
         assert_eq!(rg_new.maneuver_type, None);
         assert_eq!(rg_new.road_name, None);
 
-        // 7) Unknown msg_id emits UnhandledMessage with bounded param summary
+        // 7) 0x5201 param 0x0011 (SourceSupportsRouteGuidance) accepts both 2-byte u16 (iOS 15.8)
+        //    and 1-byte u8 encodings cleanly via find_u16_flex.
+        let mut sup_u16_true = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+        sup_u16_true.push_u16(0x0011, 1);
+        let (_, evs_sup1) = sess.handle_message(&sup_u16_true.encode(), &mfi).unwrap();
+        let Iap2Event::RouteGuidance(rg_sup1) = &evs_sup1[0] else {
+            panic!("expected RouteGuidance");
+        };
+        assert_eq!(rg_sup1.source_supports_route_guidance, Some(true));
+
+        let mut sup_u16_false = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+        sup_u16_false.push_u16(0x0011, 0);
+        let (_, evs_sup0) = sess.handle_message(&sup_u16_false.encode(), &mfi).unwrap();
+        let Iap2Event::RouteGuidance(rg_sup0) = &evs_sup0[0] else {
+            panic!("expected RouteGuidance");
+        };
+        assert_eq!(rg_sup0.source_supports_route_guidance, Some(false));
+
+        let mut sup_u8_true = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+        sup_u8_true.push_u8(0x0011, 1);
+        let (_, evs_sup8) = sess.handle_message(&sup_u8_true.encode(), &mfi).unwrap();
+        let Iap2Event::RouteGuidance(rg_sup8) = &evs_sup8[0] else {
+            panic!("expected RouteGuidance");
+        };
+        assert_eq!(rg_sup8.source_supports_route_guidance, Some(true));
+
+        // 8) Unknown msg_id emits UnhandledMessage with bounded param summary
         let mut unk = CsmMessage::new(0x5999);
         unk.push_u16(0x0000, 1234);
         unk.push_u8(0x0005, 7);

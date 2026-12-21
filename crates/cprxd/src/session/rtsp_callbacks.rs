@@ -20,6 +20,7 @@ use cprx_rtsp::rtsp_wire::SessionLivenessSnapshot;
 use cprx_rtsp::server::{
     AudioStreamPorts, AudioStreamSetup, RtspCallbacks, ScreenStreamSetup, WireModesState,
 };
+use cprx_rtsp::timesync::TimeSyncConfig;
 use std::io;
 use std::net::IpAddr;
 use std::sync::Arc;
@@ -190,6 +191,10 @@ impl RtspCallbacks for DaemonRtspCallbacks {
 
     fn ev_stop_wait(&self) -> bool {
         self.state.cfg.ev_stop_wait
+    }
+
+    fn timesync_config(&self) -> TimeSyncConfig {
+        self.state.cfg.timesync_cfg
     }
 
     fn oem_return_take_screen(&self) -> bool {
@@ -494,6 +499,9 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                 log::emit_boot_stage("vpu_client_attach", Some(mode));
                 cprx_life!("VPU_ATTACHED", "mode={mode}");
             },
+            |accepted| {
+                cprx_life!("SCREEN_ACCEPTED", "{accepted}");
+            },
             move |idr_bytes| {
                 log::emit_boot_stage("screen_first_idr", Some(&format!("{idr_bytes}B")));
                 log::emit_boot_stage("first_idr", Some("screen"));
@@ -502,7 +510,12 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                     state_idr.session_ctl.start_wifi_iap2();
                 }
             },
-            move |cadence| {
+            move |is_early, cadence| {
+                let tag = if is_early {
+                    "SCREEN_CADENCE_EARLY"
+                } else {
+                    "SCREEN_CADENCE"
+                };
                 let (kplv_rx, ts_rx) = state_cad
                     .session_ctl
                     .liveness_snapshot()
@@ -512,7 +525,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                     let avg_t = avg_us / 100;
                     let max_t = max_us / 100;
                     cprx_life!(
-                        "SCREEN_CADENCE",
+                        tag,
                         "{cadence} kplv_rx={kplv_rx} ts_rx={ts_rx} ts_rtt_ms={}.{} ts_rtt_max_ms={}.{}",
                         avg_t / 10,
                         avg_t % 10,
@@ -520,10 +533,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                         max_t % 10
                     );
                 } else {
-                    cprx_life!(
-                        "SCREEN_CADENCE",
-                        "{cadence} kplv_rx={kplv_rx} ts_rx={ts_rx}"
-                    );
+                    cprx_life!(tag, "{cadence} kplv_rx={kplv_rx} ts_rx={ts_rx}");
                 }
             },
             move || {

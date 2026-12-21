@@ -9,8 +9,9 @@
 
 use crate::bplist::{self, Plist};
 use crate::rtsp_wire::{
-    EventTcpInfo, RtspConn, SessionLiveness, SessionStopSignal, StopReason, bind_dual_stack_tcp,
-    encode_rtsp_request, query_event_tcp_info, set_socket_qos, set_tcp_keepalive, set_tcp_quickack,
+    EventTcpInfo, RtspConn, SessionLiveness, SessionStopSignal, StopReason,
+    bind_dual_stack_tcp_qos, encode_rtsp_request, query_event_tcp_info, set_socket_qos,
+    set_tcp_keepalive, set_tcp_quickack,
 };
 use cprx_hap::HapError;
 use cprx_hap::hkdf::derive_event_keys;
@@ -606,7 +607,7 @@ pub fn spawn_reverse_event_channel(
     hid_ack_wake: Option<Arc<WakeNotifier>>,
     on_event_log: Option<EventTelemetryCallback>,
 ) -> io::Result<(u16, ReverseEventSender)> {
-    let listener = bind_dual_stack_tcp(0)?;
+    let listener = bind_dual_stack_tcp_qos(0, ac_vo_enabled.then_some(0xC0))?;
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
 

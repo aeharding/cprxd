@@ -1088,6 +1088,58 @@ impl RefusedRfcommCache {
     }
 }
 
+/// Tracks peer BT MACs whose BR/EDR ACL disconnect has already been confirmed so subsequent
+/// redundant disconnect triggers (`CARPLAY_CTRL_INVITE`, `disableBluetooth`) do not wake the
+/// shared BT controller with duplicate `MGMT_OP_DISCONNECT` HCI commands until a fresh
+/// `AclConnected` / `Device1.Connected=true` event clears the latch.
+#[derive(Debug, Default)]
+pub struct AclDisconnectTracker {
+    disconnected_macs: Vec<[u8; 6]>,
+}
+
+impl AclDisconnectTracker {
+    const MAX_ENTRIES: usize = 8;
+
+    fn normalize(mac: &str) -> Option<[u8; 6]> {
+        let bytes = crate::bt_cache::parse_mac(mac)?;
+        (bytes != [0u8; 6]).then_some(bytes)
+    }
+
+    pub fn should_execute_disconnect(&self, mac: &str) -> bool {
+        let Some(norm) = Self::normalize(mac) else {
+            return true;
+        };
+        !self.disconnected_macs.contains(&norm)
+    }
+
+    pub fn record_disconnect_result(&mut self, mac: &str, confirmed: bool, has_error: bool) {
+        if !confirmed || has_error {
+            return;
+        }
+        let Some(norm) = Self::normalize(mac) else {
+            return;
+        };
+        if self.disconnected_macs.contains(&norm) {
+            return;
+        }
+        if self.disconnected_macs.len() >= Self::MAX_ENTRIES {
+            self.disconnected_macs.remove(0);
+        }
+        self.disconnected_macs.push(norm);
+    }
+
+    pub fn on_acl_connected(&mut self, mac: &str) {
+        let Some(norm) = Self::normalize(mac) else {
+            return;
+        };
+        self.disconnected_macs.retain(|m| *m != norm);
+    }
+
+    pub fn clear(&mut self) {
+        self.disconnected_macs.clear();
+    }
+}
+
 #[cfg(feature = "bluez-dbus")]
 pub mod dbus_impl {
     use crate::bt_cache::{
@@ -1242,6 +1294,7 @@ pub mod dbus_impl {
         last_connected_mac: Arc<Mutex<Option<String>>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
         disconnect_req: DisconnectReqSlot,
+        acl_disconnected: Arc<Mutex<super::AclDisconnectTracker>>,
         disable_bt_for_session: Arc<AtomicBool>,
         pager: Arc<Mutex<super::BtPagerState>>,
         refused_rfcomm: Arc<Mutex<super::RefusedRfcommCache>>,
@@ -1342,10 +1395,15 @@ pub mod dbus_impl {
             if let Ok(mut p) = self.pause_paging.lock() {
                 p.clear();
             }
-            if let Some(m) = valid_target
-                && let Ok(mut g) = self.last_connected_mac.lock()
-            {
-                *g = Some(m);
+            if let Some(m) = valid_target {
+                if let Ok(mut ad) = self.acl_disconnected.lock() {
+                    ad.on_acl_connected(&m);
+                }
+                if let Ok(mut g) = self.last_connected_mac.lock() {
+                    *g = Some(m);
+                }
+            } else if let Ok(mut ad) = self.acl_disconnected.lock() {
+                ad.clear();
             }
             if let Ok(mut pg) = self.pager.lock() {
                 pg.reset_and_arm_triggered(now, Duration::ZERO);
@@ -1428,30 +1486,12 @@ pub mod dbus_impl {
             // fire immediate kernel `MGMT_OP_DISCONNECT` directly without waiting for BlueZ!
             if !self.bluez_online.load(Ordering::Acquire) {
                 if let Some(target_mac) = resolved_before_clear {
-                    let hci = self.hci.clone();
-                    let on_status_disc = Arc::clone(&self.on_status);
-                    if let Err(e) =
-                        thread::Builder::new()
-                            .name("cprx-bt-disc".into())
-                            .spawn(move || {
-                                let res = disconnect_peer_sync(
-                                    &hci,
-                                    &target_mac,
-                                    super::POST_WIFI_DISCONNECT_WAIT,
-                                );
-                                on_status_disc(BtStatusEvent::AclDisconnected {
-                                    peer_mac: target_mac,
-                                    confirmed: res.confirmed,
-                                    elapsed_ms: res.elapsed_ms,
-                                    via: res.via,
-                                    error: res.error,
-                                });
-                            })
-                    {
-                        (self.on_status)(BtStatusEvent::Error(format!(
-                            "spawn cprx-bt-disc thread failed: {e}"
-                        )));
-                    }
+                    dispatch_async_disconnect(
+                        &self.hci,
+                        target_mac,
+                        &self.acl_disconnected,
+                        &self.on_status,
+                    );
                 }
                 return;
             }
@@ -1512,7 +1552,25 @@ pub mod dbus_impl {
                     error: None,
                 };
             };
-            disconnect_peer_sync(&self.hci, &peer_mac, timeout)
+            let already_disc = self
+                .acl_disconnected
+                .lock()
+                .map(|ad| !ad.should_execute_disconnect(&peer_mac))
+                .unwrap_or(false);
+            if already_disc {
+                return super::BtAclDisconnectResult {
+                    peer_mac: Some(peer_mac),
+                    confirmed: true,
+                    elapsed_ms: 0,
+                    via: "skipped_already_disconnected",
+                    error: None,
+                };
+            }
+            let res = disconnect_peer_sync(&self.hci, &peer_mac, timeout);
+            if let Ok(mut ad) = self.acl_disconnected.lock() {
+                ad.record_disconnect_result(&peer_mac, res.confirmed, res.error.is_some());
+            }
+            res
         }
 
         /// Disconnects the target BT peer and arms explicit user-disconnect suppression:
@@ -1617,6 +1675,51 @@ pub mod dbus_impl {
             hci,
             mac.to_ascii_uppercase().replace(':', "_")
         )
+    }
+
+    fn dispatch_async_disconnect(
+        hci: &str,
+        mac: String,
+        acl_disconnected: &Arc<Mutex<super::AclDisconnectTracker>>,
+        on_status: &Arc<dyn Fn(BtStatusEvent) + Send + Sync>,
+    ) {
+        let already_disc = acl_disconnected
+            .lock()
+            .map(|ad| !ad.should_execute_disconnect(&mac))
+            .unwrap_or(false);
+        if already_disc {
+            on_status(BtStatusEvent::AclDisconnected {
+                peer_mac: mac,
+                confirmed: true,
+                elapsed_ms: 0,
+                via: "skipped_already_disconnected",
+                error: None,
+            });
+            return;
+        }
+        let hci = hci.to_string();
+        let acl_disc_t = Arc::clone(acl_disconnected);
+        let on_status_disc = Arc::clone(on_status);
+        if let Err(e) = thread::Builder::new()
+            .name("cprx-bt-disc".into())
+            .spawn(move || {
+                let res = disconnect_peer_sync(&hci, &mac, super::POST_WIFI_DISCONNECT_WAIT);
+                if let Ok(mut ad) = acl_disc_t.lock() {
+                    ad.record_disconnect_result(&mac, res.confirmed, res.error.is_some());
+                }
+                on_status_disc(BtStatusEvent::AclDisconnected {
+                    peer_mac: mac,
+                    confirmed: res.confirmed,
+                    elapsed_ms: res.elapsed_ms,
+                    via: res.via,
+                    error: res.error,
+                });
+            })
+        {
+            on_status(BtStatusEvent::Error(format!(
+                "spawn cprx-bt-disc thread failed: {e}"
+            )));
+        }
     }
 
     fn disconnect_peer_sync(
@@ -1898,6 +2001,7 @@ pub mod dbus_impl {
         cfg: &BluezConfig,
         adapter_mac_state: &Arc<Mutex<(String, [u8; 6])>>,
         last_connected_mac: &Arc<Mutex<Option<String>>>,
+        acl_disconnected: &Arc<Mutex<super::AclDisconnectTracker>>,
         mfi: &Arc<dyn MfiProvider>,
         stop: &Arc<AtomicBool>,
         active_rfcomm: &Arc<AtomicBool>,
@@ -1984,10 +2088,13 @@ pub mod dbus_impl {
             return;
         }
 
-        if parse_mac(&peer_mac_post_spawn).is_some_and(|m| m != [0u8; 6])
-            && let Ok(mut g) = last_connected_mac.lock()
-        {
-            *g = Some(peer_mac_post_spawn.clone());
+        if parse_mac(&peer_mac_post_spawn).is_some_and(|m| m != [0u8; 6]) {
+            if let Ok(mut ad) = acl_disconnected.lock() {
+                ad.on_acl_connected(&peer_mac_post_spawn);
+            }
+            if let Ok(mut g) = last_connected_mac.lock() {
+                *g = Some(peer_mac_post_spawn.clone());
+            }
         }
         on_status(BtStatusEvent::AclConnected {
             peer_mac: peer_mac_post_spawn.clone(),
@@ -2017,6 +2124,7 @@ pub mod dbus_impl {
         explicit_pairing_until: Arc<Mutex<Option<Instant>>>,
         pause_paging: Arc<Mutex<super::PagingPauseState>>,
         last_connected_mac: Arc<Mutex<Option<String>>>,
+        acl_disconnected: Arc<Mutex<super::AclDisconnectTracker>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
         adapter_mac_state: Arc<Mutex<(String, [u8; 6])>>,
         active_rfcomm: Arc<AtomicBool>,
@@ -2141,6 +2249,7 @@ pub mod dbus_impl {
                     &cfg,
                     &adapter_mac_state,
                     &last_connected_mac,
+                    &acl_disconnected,
                     &mfi,
                     &stop,
                     &active_rfcomm,
@@ -2207,6 +2316,7 @@ pub mod dbus_impl {
         let last_connected_mac: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
         let disconnect_hold = Arc::new(Mutex::new(super::DisconnectHoldState::default()));
         let disconnect_req: DisconnectReqSlot = Arc::new(Mutex::new(None));
+        let acl_disconnected = Arc::new(Mutex::new(super::AclDisconnectTracker::default()));
         let disable_bt_for_session = Arc::new(AtomicBool::new(false));
         let pager = Arc::new(Mutex::new(super::BtPagerState::new(Instant::now())));
         let refused_rfcomm = Arc::new(Mutex::new(super::RefusedRfcommCache::default()));
@@ -2231,6 +2341,7 @@ pub mod dbus_impl {
             last_connected_mac: Arc::clone(&last_connected_mac),
             disconnect_hold: Arc::clone(&disconnect_hold),
             disconnect_req: Arc::clone(&disconnect_req),
+            acl_disconnected: Arc::clone(&acl_disconnected),
             disable_bt_for_session: Arc::clone(&disable_bt_for_session),
             pager: Arc::clone(&pager),
             refused_rfcomm: Arc::clone(&refused_rfcomm),
@@ -2248,6 +2359,7 @@ pub mod dbus_impl {
             let exp_d = Arc::clone(&explicit_pairing_until);
             let pause_d = Arc::clone(&pause_paging);
             let last_d = Arc::clone(&last_connected_mac);
+            let acl_d = Arc::clone(&acl_disconnected);
             let hold_d = Arc::clone(&disconnect_hold);
             let ad_d = Arc::clone(&adapter_mac_state);
             let rf_d = Arc::clone(&active_rfcomm);
@@ -2259,8 +2371,8 @@ pub mod dbus_impl {
                 .name("cprx-bt-direct".into())
                 .spawn(move || {
                     run_direct_rfcomm_boot_fast_path(
-                        cfg_d, mfi_d, stop_d, wifi_d, exp_d, pause_d, last_d, hold_d, ad_d, rf_d,
-                        pif_d, pg_d, ref_d, cb_d,
+                        cfg_d, mfi_d, stop_d, wifi_d, exp_d, pause_d, last_d, acl_d, hold_d, ad_d,
+                        rf_d, pif_d, pg_d, ref_d, cb_d,
                     );
                 })
             {
@@ -2284,6 +2396,7 @@ pub mod dbus_impl {
                     last_connected_mac,
                     disconnect_hold,
                     disconnect_req,
+                    acl_disconnected,
                     disable_bt_for_session,
                     adapter_mac_state,
                     active_rfcomm,
@@ -2336,6 +2449,7 @@ pub mod dbus_impl {
         last_connected_mac: Arc<Mutex<Option<String>>>,
         disconnect_hold: Arc<Mutex<super::DisconnectHoldState>>,
         disconnect_req: DisconnectReqSlot,
+        acl_disconnected: Arc<Mutex<super::AclDisconnectTracker>>,
         disable_bt_for_session: Arc<AtomicBool>,
         adapter_mac_state: Arc<Mutex<(String, [u8; 6])>>,
         active_rfcomm: Arc<AtomicBool>,
@@ -2474,6 +2588,7 @@ pub mod dbus_impl {
         {
             let pager_sig = Arc::clone(&pager);
             let last_mac_sig = Arc::clone(&last_connected_mac);
+            let acl_disc_sig = Arc::clone(&acl_disconnected);
             let active_rf_sig = Arc::clone(&active_rfcomm);
             let wifi_sig = Arc::clone(&wifi_carplay_active);
             let exp_pair_sig = Arc::clone(&explicit_pairing_until);
@@ -2514,6 +2629,12 @@ pub mod dbus_impl {
                             if !arr.next() {
                                 break;
                             }
+                        }
+                        if (saw_connected || saw_services_resolved)
+                            && let Some(mac) = msg.path().and_then(|p| device_path_to_mac(&p))
+                            && let Ok(mut ad) = acl_disc_sig.lock()
+                        {
+                            ad.on_acl_connected(&mac);
                         }
                         if (saw_connected || saw_services_resolved)
                             && !wifi_sig.load(Ordering::Relaxed)
@@ -2612,6 +2733,7 @@ pub mod dbus_impl {
             let pairing_tr_nc = Arc::clone(&pairing_tracker);
             let manage_disc_nc = cfg.manage_discoverable;
             let last_mac_c = Arc::clone(&last_connected_mac);
+            let acl_disc_nc = Arc::clone(&acl_disconnected);
             let pager_c = Arc::clone(&pager);
             let hold_nc = Arc::clone(&disconnect_hold);
             let refused_nc = Arc::clone(&refused_rfcomm);
@@ -2750,6 +2872,7 @@ pub mod dbus_impl {
                                         &cfg_c,
                                         &adapter_mac_c,
                                         &last_mac_c,
+                                        &acl_disc_nc,
                                         &mfi_c,
                                         &stop_c,
                                         &active_rfcomm_c,
@@ -2909,6 +3032,7 @@ pub mod dbus_impl {
             let pending_disc = disconnect_req.lock().ok().and_then(|mut g| g.take());
             if let Some((target_mac_opt, clear_cache)) = pending_disc {
                 let target_mac = target_mac_opt
+                    .filter(|m| parse_mac(m).is_some())
                     .or_else(|| last_connected_mac.lock().ok().and_then(|g| g.clone()))
                     .or_else(|| read_bt_last(&cfg.bt_cache_path));
                 if clear_cache {
@@ -2918,30 +3042,7 @@ pub mod dbus_impl {
                     }
                 }
                 if let Some(mac) = target_mac {
-                    let hci = cfg.hci.clone();
-                    let on_status_disc = Arc::clone(&on_status);
-                    if let Err(e) =
-                        thread::Builder::new()
-                            .name("cprx-bt-disc".into())
-                            .spawn(move || {
-                                let res = disconnect_peer_sync(
-                                    &hci,
-                                    &mac,
-                                    super::POST_WIFI_DISCONNECT_WAIT,
-                                );
-                                on_status_disc(BtStatusEvent::AclDisconnected {
-                                    peer_mac: mac,
-                                    confirmed: res.confirmed,
-                                    elapsed_ms: res.elapsed_ms,
-                                    via: res.via,
-                                    error: res.error,
-                                });
-                            })
-                    {
-                        on_status(BtStatusEvent::Error(format!(
-                            "spawn cprx-bt-disc thread failed: {e}"
-                        )));
-                    }
+                    dispatch_async_disconnect(&cfg.hci, mac, &acl_disconnected, &on_status);
                 }
             }
 
@@ -3033,6 +3134,8 @@ pub mod dbus_impl {
                     let active_rf_w = Arc::clone(&active_rfcomm);
                     let adapter_mac_w = Arc::clone(&adapter_mac_state);
                     let last_mac_w = Arc::clone(&last_connected_mac);
+                    #[cfg(target_os = "linux")]
+                    let acl_disc_w = Arc::clone(&acl_disconnected);
                     let hold_w = Arc::clone(&disconnect_hold);
                     let refused_w = Arc::clone(&refused_rfcomm);
                     if let Err(e) =
@@ -3103,6 +3206,7 @@ pub mod dbus_impl {
                                                         &cfg_w,
                                                         &adapter_mac_w,
                                                         &last_mac_w,
+                                                        &acl_disc_w,
                                                         &mfi_w,
                                                         &stop_w,
                                                         &active_rf_w,
@@ -4054,6 +4158,7 @@ mod tests {
             [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
         )));
         let last_connected_mac = Arc::new(Mutex::new(None));
+        let acl_disconnected = Arc::new(Mutex::new(AclDisconnectTracker::default()));
         let mfi: Arc<dyn cprx_mfi::MfiProvider> = Arc::new(cprx_mfi::MockMfiProvider::new(
             vec![0x30; 128],
             vec![0xAA; 128],
@@ -4110,6 +4215,7 @@ mod tests {
             &cfg,
             &adapter_mac_state,
             &last_connected_mac,
+            &acl_disconnected,
             &mfi,
             &stop,
             &active_rfcomm,
@@ -4134,5 +4240,28 @@ mod tests {
         assert!(!active_rfcomm.load(Ordering::SeqCst));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn acl_disconnect_tracker_skips_redundant_disconnect_case_insensitively_until_reconnected() {
+        let mut tracker = AclDisconnectTracker::default();
+        // (a) First disconnect executes MGMT disconnect
+        assert!(tracker.should_execute_disconnect("58:E2:8F:45:90:A9"));
+        // Unconfirmed or errored disconnects must NOT latch
+        tracker.record_disconnect_result("58:E2:8F:45:90:A9", false, false);
+        tracker.record_disconnect_result("58:E2:8F:45:90:A9", true, true);
+        assert!(tracker.should_execute_disconnect("58:E2:8F:45:90:A9"));
+
+        // Confirmed clean disconnect latches the MAC
+        tracker.record_disconnect_result("58:E2:8F:45:90:A9", true, false);
+        // (b) Second request for same MAC (case-insensitive!) without AclConnected skips MGMT
+        assert!(!tracker.should_execute_disconnect("58:E2:8F:45:90:A9"));
+        assert!(!tracker.should_execute_disconnect("58:e2:8f:45:90:a9"));
+        // Different peer MAC is unaffected
+        assert!(tracker.should_execute_disconnect("AA:BB:CC:DD:EE:01"));
+
+        // (c) Fresh AclConnected clears the latch so subsequent disconnect executes!
+        tracker.on_acl_connected("58:e2:8f:45:90:a9");
+        assert!(tracker.should_execute_disconnect("58:E2:8F:45:90:A9"));
     }
 }

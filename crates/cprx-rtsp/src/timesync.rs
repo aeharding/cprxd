@@ -8,6 +8,7 @@ use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV4, SocketAddrV6, UdpSocket};
 use std::os::unix::io::FromRawFd;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -17,6 +18,275 @@ pub const TIMESYNC_PKT_LEN: usize = 32;
 pub const TIMESYNC_STALL_WARN_MS: u64 = 12_000;
 pub const TIMESYNC_TIMEOUT_MS: u64 = 30_000;
 pub const TIMESYNC_OTHER_CHANNEL_FRESH_MS: u64 = 25_000;
+
+pub const TIMESYNC_DEFAULT_STARTUP_WINDOW_MS: u32 = 4_000;
+pub const TIMESYNC_DEFAULT_LOCK_BURST_PROBES: u8 = 5;
+pub const TIMESYNC_DEFAULT_LOCK_BURST_MS: u32 = 40;
+pub const TIMESYNC_DEFAULT_STARTUP_MS: u32 = 80;
+pub const TIMESYNC_DEFAULT_BOOST_MS: u32 = 80;
+pub const TIMESYNC_DEFAULT_BOOST_DURATION_MS: u32 = 3_000;
+pub const TIMESYNC_DEFAULT_SPEECH_MS: u32 = 120;
+pub const TIMESYNC_DEFAULT_STEADY_MS: u32 = 500;
+pub const TIMESYNC_DEFAULT_STALLED_MS: u32 = 2_000;
+
+/// Adaptive RTCP TimeSync cadence configuration keeping wireless peer STAs awake across
+/// session bring-up, Screen stream open/reopen, and duplex voice/speech transitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TimeSyncConfig {
+    pub startup_window_ms: u32,
+    pub lock_burst_probes: u8,
+    pub lock_burst_interval_ms: u32,
+    pub startup_interval_ms: u32,
+    pub boost_interval_ms: u32,
+    pub boost_duration_ms: u32,
+    pub speech_interval_ms: u32,
+    pub steady_interval_ms: u32,
+    pub stalled_interval_ms: u32,
+}
+
+impl Default for TimeSyncConfig {
+    fn default() -> Self {
+        Self {
+            startup_window_ms: TIMESYNC_DEFAULT_STARTUP_WINDOW_MS,
+            lock_burst_probes: TIMESYNC_DEFAULT_LOCK_BURST_PROBES,
+            lock_burst_interval_ms: TIMESYNC_DEFAULT_LOCK_BURST_MS,
+            startup_interval_ms: TIMESYNC_DEFAULT_STARTUP_MS,
+            boost_interval_ms: TIMESYNC_DEFAULT_BOOST_MS,
+            boost_duration_ms: TIMESYNC_DEFAULT_BOOST_DURATION_MS,
+            speech_interval_ms: TIMESYNC_DEFAULT_SPEECH_MS,
+            steady_interval_ms: TIMESYNC_DEFAULT_STEADY_MS,
+            stalled_interval_ms: TIMESYNC_DEFAULT_STALLED_MS,
+        }
+    }
+}
+
+impl TimeSyncConfig {
+    pub const fn sanitized(self) -> Self {
+        Self {
+            startup_window_ms: clamp_u32(self.startup_window_ms, 0, 15_000),
+            lock_burst_probes: if self.lock_burst_probes > 10 {
+                10
+            } else {
+                self.lock_burst_probes
+            },
+            lock_burst_interval_ms: clamp_u32(self.lock_burst_interval_ms, 20, 250),
+            startup_interval_ms: clamp_u32(self.startup_interval_ms, 40, 1_000),
+            boost_interval_ms: clamp_u32(self.boost_interval_ms, 40, 1_000),
+            boost_duration_ms: clamp_u32(self.boost_duration_ms, 250, 15_000),
+            speech_interval_ms: clamp_u32(self.speech_interval_ms, 40, 1_000),
+            steady_interval_ms: clamp_u32(self.steady_interval_ms, 100, 2_000),
+            stalled_interval_ms: clamp_u32(self.stalled_interval_ms, 500, 5_000),
+        }
+    }
+
+    pub const fn boost_duration(self) -> Duration {
+        Duration::from_millis(self.boost_duration_ms as u64)
+    }
+
+    pub fn format_summary(self) -> String {
+        let c = self.sanitized();
+        format!(
+            "burst={}x{}ms startup={}ms/{}ms boost={}ms/{}ms speech={}ms steady={}ms stalled={}ms",
+            c.lock_burst_probes,
+            c.lock_burst_interval_ms,
+            c.startup_interval_ms,
+            c.startup_window_ms,
+            c.boost_interval_ms,
+            c.boost_duration_ms,
+            c.speech_interval_ms,
+            c.steady_interval_ms,
+            c.stalled_interval_ms,
+        )
+    }
+}
+
+#[inline]
+const fn clamp_u32(v: u32, lo: u32, hi: u32) -> u32 {
+    if v < lo {
+        lo
+    } else if v > hi {
+        hi
+    } else {
+        v
+    }
+}
+
+struct TimeSyncBoostInner {
+    epoch: Instant,
+    /// Monotonic boost expiry in ms since `epoch` (`0` = inactive; strictly 32-bit atomic for ARMv7).
+    boost_until_ms: AtomicU32,
+    speech_active: AtomicBool,
+}
+
+/// Lock-free handle shared between RTSP `SETUP`/`MODES_CHANGED` and `cprx-timesync` to trigger
+/// bounded radio keep-awake bursts and duplex speech pacing (strictly 32-bit + bool atomics).
+#[derive(Clone)]
+pub struct TimeSyncBoostHandle {
+    inner: Arc<TimeSyncBoostInner>,
+}
+
+impl TimeSyncBoostHandle {
+    pub fn new() -> Self {
+        Self::new_at(Instant::now())
+    }
+
+    pub fn new_at(epoch: Instant) -> Self {
+        Self {
+            inner: Arc::new(TimeSyncBoostInner {
+                epoch,
+                boost_until_ms: AtomicU32::new(0),
+                speech_active: AtomicBool::new(false),
+            }),
+        }
+    }
+
+    pub fn boost_for(&self, dur: Duration) {
+        self.boost_for_at(Instant::now(), dur);
+    }
+
+    pub fn boost_for_at(&self, now: Instant, dur: Duration) {
+        if dur.is_zero() {
+            return;
+        }
+        let now_ms = now
+            .saturating_duration_since(self.inner.epoch)
+            .as_millis()
+            .min(u128::from(u32::MAX)) as u32;
+        let add_ms = dur.as_millis().min(u128::from(u32::MAX)) as u32;
+        let target_ms = now_ms.saturating_add(add_ms.max(1)).max(1);
+        self.inner
+            .boost_until_ms
+            .fetch_max(target_ms, Ordering::AcqRel);
+    }
+
+    pub fn is_boosted(&self, now: Instant) -> bool {
+        let until_ms = self.inner.boost_until_ms.load(Ordering::Acquire);
+        if until_ms == 0 {
+            return false;
+        }
+        let now_ms = now
+            .saturating_duration_since(self.inner.epoch)
+            .as_millis()
+            .min(u128::from(u32::MAX)) as u32;
+        until_ms > now_ms
+    }
+
+    pub fn set_speech_active(&self, active: bool) {
+        self.inner.speech_active.store(active, Ordering::Release);
+    }
+
+    pub fn is_speech_active(&self) -> bool {
+        self.inner.speech_active.load(Ordering::Acquire)
+    }
+
+    pub fn clear(&self) {
+        self.inner.boost_until_ms.store(0, Ordering::Release);
+        self.inner.speech_active.store(false, Ordering::Release);
+    }
+}
+
+impl Default for TimeSyncBoostHandle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Deterministic RTCP TimeSync probe cadence state machine.
+#[derive(Debug, Clone)]
+pub struct TimeSyncCadence {
+    cfg: TimeSyncConfig,
+    started_at: Instant,
+    probes_sent: u32,
+    last_probe_at: Option<Instant>,
+}
+
+impl TimeSyncCadence {
+    pub fn new(cfg: TimeSyncConfig, started_at: Instant) -> Self {
+        Self {
+            cfg: cfg.sanitized(),
+            started_at,
+            probes_sent: 0,
+            last_probe_at: None,
+        }
+    }
+
+    fn in_startup(&self, now: Instant) -> bool {
+        now.saturating_duration_since(self.started_at)
+            < Duration::from_millis(u64::from(self.cfg.startup_window_ms))
+    }
+
+    pub fn current_interval(
+        &self,
+        now: Instant,
+        boosted: bool,
+        speech_active: bool,
+        stalled: bool,
+    ) -> Duration {
+        if stalled {
+            return Duration::from_millis(u64::from(self.cfg.stalled_interval_ms));
+        }
+        if self.probes_sent < u32::from(self.cfg.lock_burst_probes) {
+            return Duration::from_millis(u64::from(self.cfg.lock_burst_interval_ms));
+        }
+        let in_startup = self.in_startup(now);
+        let ms = if in_startup && boosted {
+            self.cfg.startup_interval_ms.min(self.cfg.boost_interval_ms)
+        } else if in_startup {
+            self.cfg.startup_interval_ms
+        } else if boosted {
+            self.cfg.boost_interval_ms
+        } else if speech_active {
+            self.cfg.speech_interval_ms
+        } else {
+            self.cfg.steady_interval_ms
+        };
+        Duration::from_millis(u64::from(ms))
+    }
+
+    /// Returns `true` when the next `0xD2` TimeSync probe should be transmitted immediately
+    /// (reacting immediately if a boost shortens the active interval mid-wait).
+    pub fn is_probe_due(
+        &self,
+        now: Instant,
+        boosted: bool,
+        speech_active: bool,
+        stalled: bool,
+    ) -> bool {
+        match self.last_probe_at {
+            None => true,
+            Some(last) => {
+                now.saturating_duration_since(last)
+                    >= self.current_interval(now, boosted, speech_active, stalled)
+            }
+        }
+    }
+
+    pub fn on_probe_sent(&mut self, now: Instant) {
+        self.probes_sent = self.probes_sent.saturating_add(1);
+        self.last_probe_at = Some(now);
+    }
+
+    /// Socket `recv_from` timeout sized so fast burst/startup/boost/speech schedules (`40–120 ms`)
+    /// are never overshot (`25 ms` active vs `50 ms` steady/stalled).
+    pub fn recv_timeout(
+        &self,
+        now: Instant,
+        boosted: bool,
+        speech_active: bool,
+        stalled: bool,
+    ) -> Duration {
+        if !stalled
+            && (self.probes_sent < u32::from(self.cfg.lock_burst_probes)
+                || self.in_startup(now)
+                || boosted
+                || speech_active)
+        {
+            Duration::from_millis(25)
+        } else {
+            Duration::from_millis(50)
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TimeSyncAction {
@@ -205,7 +475,7 @@ fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
     Ok(unsafe { UdpSocket::from_raw_fd(fd) })
 }
 
-/// Spawns the RTCP TimeSync UDP loop and returns the bound local `timingPort`.
+/// Spawns the RTCP TimeSync UDP loop with default adaptive cadence and returns `timingPort`.
 pub fn spawn_timesync<FLog>(
     peer_ip: IpAddr,
     peer_scope_id: u32,
@@ -217,9 +487,38 @@ pub fn spawn_timesync<FLog>(
 where
     FLog: Fn(&str) + Send + 'static,
 {
+    spawn_timesync_with_config(
+        peer_ip,
+        peer_scope_id,
+        peer_timing_port,
+        stop,
+        liveness,
+        TimeSyncConfig::default(),
+        TimeSyncBoostHandle::new(),
+        on_log,
+    )
+}
+
+/// Spawns the RTCP TimeSync UDP loop with adaptive radio keep-awake cadence and returns `timingPort`.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_timesync_with_config<FLog>(
+    peer_ip: IpAddr,
+    peer_scope_id: u32,
+    peer_timing_port: u16,
+    stop: Arc<SessionStopSignal>,
+    liveness: Arc<SessionLiveness>,
+    cfg: TimeSyncConfig,
+    boost: TimeSyncBoostHandle,
+    on_log: FLog,
+) -> io::Result<u16>
+where
+    FLog: Fn(&str) + Send + 'static,
+{
     let sock = bind_dual_stack_udp()?;
     let local_port = sock.local_addr()?.port();
-    sock.set_read_timeout(Some(Duration::from_millis(50)))?;
+    let cfg = cfg.sanitized();
+    let mut cur_recv_to = Duration::from_millis(25);
+    sock.set_read_timeout(Some(cur_recv_to))?;
 
     let expected_peer = normalize_ip(peer_ip);
     let target = match peer_ip {
@@ -241,26 +540,31 @@ where
                 // probes & responses are never jittered by background tasks on dual-core CPUs.
                 libc::setpriority(libc::PRIO_PROCESS, 0, -10);
             }
-            let mut burst_left = 5u8;
-            let mut next_probe = Instant::now();
-            let mut watchdog = TimeSyncWatchdog::new(Instant::now());
+            let start_at = Instant::now();
+            let mut cadence = TimeSyncCadence::new(cfg, start_at);
+            let mut watchdog = TimeSyncWatchdog::new(start_at);
             let mut min_rtt_ns: Option<i64> = None;
             let mut locked = false;
             let mut offset_ns: i64 = 0;
             let mut buf = [0u8; 64];
 
             while !stop.is_stopped() {
-                if peer_timing_port > 0 && Instant::now() >= next_probe {
+                let now = Instant::now();
+                let boosted = boost.is_boosted(now);
+                let speech_active = boost.is_speech_active();
+                let stalled = watchdog.is_stalled();
+                if peer_timing_port > 0
+                    && cadence.is_probe_due(now, boosted, speech_active, stalled)
+                {
                     let t1 = mono_ns_to_ntp(now_mono_ns());
                     let req = encode_timesync_request(t1);
                     let _ = sock.send_to(&req, target);
-                    if burst_left > 1 {
-                        burst_left -= 1;
-                        next_probe = Instant::now() + Duration::from_millis(50);
-                    } else {
-                        burst_left = 0;
-                        next_probe = Instant::now() + watchdog.probe_interval();
-                    }
+                    cadence.on_probe_sent(now);
+                }
+                let desired_to = cadence.recv_timeout(now, boosted, speech_active, stalled);
+                if desired_to != cur_recv_to {
+                    let _ = sock.set_read_timeout(Some(desired_to));
+                    cur_recv_to = desired_to;
                 }
 
                 match sock.recv_from(&mut buf) {
@@ -595,5 +899,123 @@ mod tests {
                 "AC_VO sockets must set SO_PRIORITY=6 alongside DSCP CS6"
             );
         }
+    }
+
+    #[test]
+    fn timesync_cadence_covers_burst_startup_boost_speech_steady_and_stalled() {
+        let t0 = Instant::now();
+        let cfg = TimeSyncConfig::default();
+        let mut cad = TimeSyncCadence::new(cfg, t0);
+        let boost = TimeSyncBoostHandle::new_at(t0);
+
+        // 1) Initial 5-probe lock burst at 40 ms intervals (0..200 ms) with 25 ms recv timeout
+        for i in 0..5u64 {
+            let ti = t0 + Duration::from_millis(i * 40);
+            assert!(cad.is_probe_due(ti, false, false, false));
+            assert_eq!(
+                cad.current_interval(ti, false, false, false),
+                Duration::from_millis(40)
+            );
+            assert_eq!(
+                cad.recv_timeout(ti, false, false, false),
+                Duration::from_millis(25)
+            );
+            cad.on_probe_sent(ti);
+        }
+
+        // 2) Startup keep-awake window (0..4000 ms) holds 80 ms cadence across SCREEN_SETUP
+        let t_startup_early = t0 + Duration::from_millis(230);
+        assert!(!cad.is_probe_due(t_startup_early, false, false, false));
+        let t_startup_due = t0 + Duration::from_millis(240);
+        assert_eq!(
+            cad.current_interval(t_startup_due, false, false, false),
+            Duration::from_millis(80)
+        );
+        assert!(cad.is_probe_due(t_startup_due, false, false, false));
+        assert_eq!(
+            cad.recv_timeout(t_startup_due, false, false, false),
+            Duration::from_millis(25)
+        );
+        cad.on_probe_sent(t_startup_due);
+
+        // 3) After 4 s startup window, relaxes to 500 ms steady cadence & 50 ms recv timeout
+        let t5 = t0 + Duration::from_secs(5);
+        assert_eq!(
+            cad.current_interval(t5, false, false, false),
+            Duration::from_millis(500)
+        );
+        assert_eq!(
+            cad.recv_timeout(t5, false, false, false),
+            Duration::from_millis(50)
+        );
+        cad.on_probe_sent(t5);
+        assert!(!cad.is_probe_due(t5 + Duration::from_millis(100), false, false, false));
+
+        // 4) Triggering a 3 s boost mid-steady-wait immediately wakes probe at 80 ms & 25 ms timeout!
+        boost.boost_for_at(t5 + Duration::from_millis(50), Duration::from_secs(3));
+        assert!(boost.is_boosted(t5 + Duration::from_millis(80)));
+        assert!(cad.is_probe_due(
+            t5 + Duration::from_millis(80),
+            boost.is_boosted(t5 + Duration::from_millis(80)),
+            false,
+            false
+        ));
+        assert_eq!(
+            cad.current_interval(t5 + Duration::from_millis(80), true, false, false),
+            Duration::from_millis(80)
+        );
+        assert_eq!(
+            cad.recv_timeout(t5 + Duration::from_millis(80), true, false, false),
+            Duration::from_millis(25)
+        );
+        // Shorter boost never shortens an active longer boost (monotonic fetch_max)
+        boost.boost_for_at(t5 + Duration::from_millis(100), Duration::from_millis(500));
+        assert!(boost.is_boosted(t5 + Duration::from_millis(3_000)));
+        assert!(!boost.is_boosted(t5 + Duration::from_millis(3_050)));
+
+        // 5) Duplex speech_active maintains 120 ms keep-awake cadence & 25 ms recv timeout
+        boost.set_speech_active(true);
+        assert!(boost.is_speech_active());
+        let t9 = t0 + Duration::from_secs(9);
+        assert_eq!(
+            cad.current_interval(t9, false, boost.is_speech_active(), false),
+            Duration::from_millis(120)
+        );
+        assert_eq!(
+            cad.recv_timeout(t9, false, boost.is_speech_active(), false),
+            Duration::from_millis(25)
+        );
+
+        // 6) Watchdog stalled backs off cleanly to 2000 ms & 50 ms timeout even if boosted/speech
+        assert_eq!(
+            cad.current_interval(t9, true, true, true),
+            Duration::from_millis(2_000)
+        );
+        assert_eq!(
+            cad.recv_timeout(t9, true, true, true),
+            Duration::from_millis(50)
+        );
+
+        boost.clear();
+        assert!(!boost.is_boosted(t5 + Duration::from_millis(500)));
+        assert!(!boost.is_speech_active());
+    }
+
+    #[test]
+    fn timesync_config_clamps_out_of_range_values() {
+        let clamped = TimeSyncConfig {
+            startup_interval_ms: 5,
+            boost_interval_ms: 9_999,
+            steady_interval_ms: 10,
+            ..Default::default()
+        }
+        .sanitized();
+        assert_eq!(clamped.startup_interval_ms, 40);
+        assert_eq!(clamped.boost_interval_ms, 1_000);
+        assert_eq!(clamped.steady_interval_ms, 100);
+        let summary = clamped.format_summary();
+        assert!(summary.contains("startup=40ms/4000ms"));
+        assert!(summary.contains("boost=1000ms/3000ms"));
+        assert!(summary.contains("steady=100ms"));
     }
 }

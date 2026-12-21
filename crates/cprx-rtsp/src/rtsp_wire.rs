@@ -673,8 +673,10 @@ fn create_cloexec_stream_v6() -> io::Result<RawFd> {
     Ok(fd)
 }
 
-/// Binds a dual-stack IPv6+IPv4 TCP listener (`[::]:port` with `IPV6_V6ONLY = 0`).
-pub fn bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
+/// Binds a dual-stack IPv6+IPv4 TCP listener (`[::]:port` with `IPV6_V6ONLY = 0`), setting
+/// `TCP_NODELAY = 1` and optional WMM QoS (`IP_TOS` / `IPV6_TCLASS` / Linux `SO_PRIORITY`)
+/// strictly BEFORE `listen()` so kernel-generated `SYN-ACK` packets inherit QoS on frame 0.
+pub fn bind_dual_stack_tcp_qos(port: u16, tos: Option<i32>) -> io::Result<TcpListener> {
     let fd = create_cloexec_stream_v6()?;
     let one: libc::c_int = 1;
     let zero: libc::c_int = 0;
@@ -693,6 +695,16 @@ pub fn bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
             &zero as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+    }
+    if let Some(t) = tos {
+        set_socket_qos(fd, t);
     }
 
     let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
@@ -716,6 +728,11 @@ pub fn bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
         return Err(err);
     }
     Ok(unsafe { TcpListener::from_raw_fd(fd) })
+}
+
+/// Binds a dual-stack IPv6+IPv4 TCP listener (`[::]:port` with `IPV6_V6ONLY = 0`).
+pub fn bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
+    bind_dual_stack_tcp_qos(port, None)
 }
 
 /// Applies `IP_TOS` and/or `IPV6_TCLASS` WMM DSCP marking (`0xC0` AC_VO, `0x80` AC_VI, `0x00` AC_BE),
@@ -927,5 +944,77 @@ mod tests {
         );
         assert_eq!(info.total_retrans, 0);
         assert_eq!(query_event_tcp_info(-1), None);
+    }
+
+    #[test]
+    fn bind_dual_stack_tcp_qos_sets_nodelay_and_wmm_before_listen() {
+        for (tos, expected_prio) in [(0xC0, 6), (0x80, 5)] {
+            let listener = bind_dual_stack_tcp_qos(0, Some(tos)).unwrap();
+            let fd = listener.as_raw_fd();
+
+            let mut nodelay: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc_nd = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NODELAY,
+                    (&mut nodelay as *mut libc::c_int).cast::<libc::c_void>(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc_nd, 0);
+            assert_ne!(nodelay, 0, "TCP_NODELAY must be set before listen()");
+
+            let mut tclass: libc::c_int = -1;
+            let mut tlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc_tc = unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_TCLASS,
+                    (&mut tclass as *mut libc::c_int).cast::<libc::c_void>(),
+                    &mut tlen,
+                )
+            };
+            assert_eq!(rc_tc, 0);
+            assert_eq!(tclass, tos, "IPV6_TCLASS must be set before listen()");
+
+            #[cfg(target_os = "linux")]
+            {
+                let mut ip_tos: libc::c_int = -1;
+                let mut ilen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let rc_tos = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::IPPROTO_IP,
+                        libc::IP_TOS,
+                        (&mut ip_tos as *mut libc::c_int).cast::<libc::c_void>(),
+                        &mut ilen,
+                    )
+                };
+                assert_eq!(rc_tos, 0);
+                assert_eq!(ip_tos, tos, "IP_TOS must be set before listen()");
+
+                let mut prio: libc::c_int = -1;
+                let mut plen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+                let rc_pr = unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_PRIORITY,
+                        (&mut prio as *mut libc::c_int).cast::<libc::c_void>(),
+                        &mut plen,
+                    )
+                };
+                assert_eq!(rc_pr, 0);
+                assert_eq!(
+                    prio, expected_prio,
+                    "SO_PRIORITY must be set before listen()"
+                );
+            }
+            #[cfg(not(target_os = "linux"))]
+            let _ = expected_prio;
+        }
     }
 }

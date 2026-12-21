@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const SCREEN_HDR_LEN: usize = 128;
 pub const MAX_VPU_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -23,6 +23,12 @@ pub const SCREEN_ACTIVE_MAX_DT_US: u64 = 250_000;
 /// Multi-frame TCP burst clump threshold (`4 ms`): consecutive frames arriving `< 4 ms` apart
 /// indicate transport/radio batching rather than smooth 60 fps pacing.
 pub const SCREEN_CLUMP_US: u64 = 4_000;
+/// Early 1-shot `SCREEN_CADENCE_EARLY` measurement window after `SCREEN_FIRST_IDR` (`5 s`).
+pub const SCREEN_EARLY_CADENCE_WINDOW_US: u64 = 5_000_000;
+/// Minimum active frames before emitting `SCREEN_CADENCE_EARLY`.
+pub const SCREEN_EARLY_CADENCE_MIN_FRAMES: usize = 10;
+/// Steady periodic `SCREEN_CADENCE` window (`30 s`).
+pub const SCREEN_STEADY_CADENCE_WINDOW_US: u64 = 30_000_000;
 
 /// Extracts the raw 32.32 fixed-point NTP presentation timestamp (`params[0]`, `u64 LE`) from a
 /// 128-byte Screen `OPCODE_VIDEO_FRAME` header (`docs/WIRE_SPEC.md` §10.1).
@@ -335,6 +341,39 @@ fn create_cloexec_stream_v6() -> io::Result<RawFd> {
     Ok(fd)
 }
 
+fn set_ac_vi_qos(fd: RawFd) {
+    let tos_vi: libc::c_int = 0x80; // WMM AC_VI (DSCP CS4)
+    unsafe {
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IPV6,
+            libc::IPV6_TCLASS,
+            &tos_vi as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_TOS,
+            &tos_vi as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
+        #[cfg(target_os = "linux")]
+        {
+            // Map outbound Screen TCP SYN-ACK & ACKs into WMM AC_VI (UP 5, below AC_VO=6 and
+            // above AC_BE=0) on both IPv4 and IPv6 (`fe80::`) wireless queues.
+            let prio_vi: libc::c_int = 5;
+            libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_PRIORITY,
+                &prio_vi as *const _ as *const libc::c_void,
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+}
+
 fn bind_screen_listener() -> io::Result<TcpListener> {
     let fd = create_cloexec_stream_v6()?;
     let one: libc::c_int = 1;
@@ -354,7 +393,17 @@ fn bind_screen_listener() -> io::Result<TcpListener> {
             &zero as *const _ as *const libc::c_void,
             std::mem::size_of::<libc::c_int>() as libc::socklen_t,
         );
+        // Set TCP_NODELAY + WMM AC_VI QoS strictly BEFORE listen() so kernel-generated
+        // SYN-ACK packets inherit AC_VI priority & SO_PRIORITY=5 on Frame 0!
+        libc::setsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_NODELAY,
+            &one as *const _ as *const libc::c_void,
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        );
     }
+    set_ac_vi_qos(fd);
     let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
     addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
     addr.sin6_port = 0;
@@ -379,23 +428,9 @@ fn bind_screen_listener() -> io::Result<TcpListener> {
 }
 
 fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
-    let tos: libc::c_int = 0x80; // WMM AC_VI (DSCP CS4)
+    set_ac_vi_qos(fd);
     let one: libc::c_int = 1;
     unsafe {
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_IPV6,
-            libc::IPV6_TCLASS,
-            &tos as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_IP,
-            libc::IP_TOS,
-            &tos as *const _ as *const libc::c_void,
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
         libc::setsockopt(
             fd,
             libc::SOL_SOCKET,
@@ -405,20 +440,10 @@ fn tune_screen_socket(fd: RawFd, rcvbuf: u32) {
         );
         #[cfg(target_os = "linux")]
         {
-            // Map outbound Screen TCP ACKs into WMM AC_VI (UP 5, below AC_VO=6 and above AC_BE=0)
-            // on both IPv4 and IPv6 (`fe80::`) wireless queues.
-            let prio_vi: libc::c_int = 5;
             let idle: libc::c_int = 10;
             let intvl: libc::c_int = 3;
             let cnt: libc::c_int = 5;
             let user_to_ms: libc::c_uint = 20_000;
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_PRIORITY,
-                &prio_vi as *const _ as *const libc::c_void,
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
             libc::setsockopt(
                 fd,
                 libc::IPPROTO_TCP,
@@ -671,12 +696,56 @@ pub fn format_cadence_summary(
     line
 }
 
+/// Formats one `SCREEN_ACCEPTED` Frame-1 TCP handshake diagnostic line (`accept_ms` + initial
+/// Linux `TCP_INFO` `rtt_ms`/`rttvar_ms`/`rcv_space`).
+pub fn format_screen_accepted(accept_ms: u32, tcp: Option<ScreenTcpMetrics>) -> String {
+    if let Some(m) = tcp {
+        let rtt_t = m.rtt_us / 100;
+        let var_t = m.rttvar_us / 100;
+        format!(
+            "accept_ms={accept_ms} rtt_ms={}.{} rttvar_ms={}.{} rcv_space={}",
+            rtt_t / 10,
+            rtt_t % 10,
+            var_t / 10,
+            var_t % 10,
+            m.rcv_space
+        )
+    } else {
+        format!("accept_ms={accept_ms}")
+    }
+}
+
+/// Decides whether the active cadence window should flush now:
+/// - `Some(true)` -> 1-shot `SCREEN_CADENCE_EARLY` (`>= 5 s` after `SCREEN_FIRST_IDR` with `>= 10` frames)
+/// - `Some(false)` -> steady `30 s` `SCREEN_CADENCE` window
+/// - `None` -> keep accumulating
+pub fn should_flush_cadence_window(
+    now_us: u64,
+    win_start_us: u64,
+    first_idr_us: Option<u64>,
+    early_emitted: bool,
+    sample_count: usize,
+) -> Option<bool> {
+    if !early_emitted
+        && let Some(idr_us) = first_idr_us
+        && now_us.saturating_sub(idr_us) >= SCREEN_EARLY_CADENCE_WINDOW_US
+        && sample_count >= SCREEN_EARLY_CADENCE_MIN_FRAMES
+    {
+        return Some(true);
+    }
+    if now_us.saturating_sub(win_start_us) >= SCREEN_STEADY_CADENCE_WINDOW_US {
+        return Some(false);
+    }
+    None
+}
+
 /// Binds the Screen H.264 TCP listener and spawns the zero-alloc NEON decrypt -> VPU worker.
 #[allow(clippy::too_many_arguments)]
-pub fn spawn_screen_receiver<FAttach, FIdr, FCad, FKf, FAct, FClose, FErr>(
+pub fn spawn_screen_receiver<FAttach, FAccept, FIdr, FCad, FKf, FAct, FClose, FErr>(
     cfg: ScreenStreamConfig,
     pll: Arc<VideoFramePll>,
     on_vpu_attached: FAttach,
+    on_accepted: FAccept,
     on_first_idr: FIdr,
     on_cadence: FCad,
     on_need_keyframe: FKf,
@@ -686,14 +755,16 @@ pub fn spawn_screen_receiver<FAttach, FIdr, FCad, FKf, FAct, FClose, FErr>(
 ) -> io::Result<(u16, ScreenStreamHandle)>
 where
     FAttach: Fn(&str) + Send + 'static,
+    FAccept: Fn(String) + Send + 'static,
     FIdr: Fn(usize) + Send + 'static,
-    FCad: Fn(String) + Send + 'static,
+    FCad: Fn(bool, String) + Send + 'static,
     FKf: Fn() + Send + 'static,
     FAct: Fn() + Send + 'static,
     FClose: Fn(&str) + Send + 'static,
     FErr: Fn(String) + Send + 'static,
 {
     let listener = bind_screen_listener()?;
+    let bind_at = Instant::now();
     let port = listener.local_addr()?.port();
     listener.set_nonblocking(true)?;
 
@@ -755,6 +826,11 @@ where
             let _ = stream.set_nodelay(true);
             let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
             tune_screen_socket(stream.as_raw_fd(), cfg.screen_rcvbuf);
+            let accept_ms = bind_at.elapsed().as_millis().min(u128::from(u32::MAX)) as u32;
+            on_accepted(format_screen_accepted(
+                accept_ms,
+                query_screen_tcp_metrics(stream.as_raw_fd()),
+            ));
 
             let keys = derive_data_stream_keys(&cfg.shared_secret, cfg.stream_connection_id);
             let decrypt_key = keys.server_read_key;
@@ -779,6 +855,8 @@ where
             let mut avcc_cfg: Option<AvccConfig> = None;
             let mut frame_counter: u64 = 0;
             let mut first_idr_seen = false;
+            let mut first_idr_us: Option<u64> = None;
+            let mut early_cadence_emitted = false;
             let mut last_activity_us: u64 = 0;
             let mut maybe_report_activity = |now_us: u64| {
                 if now_us.saturating_sub(last_activity_us) >= 500_000 {
@@ -961,22 +1039,32 @@ where
                         }
                         prev_frame_us = now_us;
                         prev_pts_ntp = cur_pts_ntp;
-                        if now_us.saturating_sub(cadence_win_start_us) >= 30_000_000 {
+                        if let Some(is_early) = should_flush_cadence_window(
+                            now_us,
+                            cadence_win_start_us,
+                            first_idr_us,
+                            early_cadence_emitted,
+                            cadence_dts.len(),
+                        ) {
+                            early_cadence_emitted = true;
                             if !cadence_dts.is_empty() {
                                 let tcp_metrics = query_screen_tcp_metrics(stream.as_raw_fd());
-                                on_cadence(format_cadence_summary(
-                                    &mut cadence_dts,
-                                    &mut pts_dts,
-                                    gt25,
-                                    gt35,
-                                    gt50,
-                                    clump_lt4,
-                                    win_active_us,
-                                    win_active_bytes,
-                                    win_max_bytes,
-                                    win_vpu_max_us,
-                                    tcp_metrics,
-                                ));
+                                on_cadence(
+                                    is_early,
+                                    format_cadence_summary(
+                                        &mut cadence_dts,
+                                        &mut pts_dts,
+                                        gt25,
+                                        gt35,
+                                        gt50,
+                                        clump_lt4,
+                                        win_active_us,
+                                        win_active_bytes,
+                                        win_max_bytes,
+                                        win_vpu_max_us,
+                                        tcp_metrics,
+                                    ),
+                                );
                                 cadence_dts.clear();
                                 pts_dts.clear();
                                 gt25 = 0;
@@ -1017,6 +1105,7 @@ where
                                     on_need_keyframe();
                                 } else if is_idr && !first_idr_seen {
                                     first_idr_seen = true;
+                                    first_idr_us = Some(now_us);
                                     on_first_idr(vpu_buf.len() - 4);
                                 }
                             }
@@ -1371,6 +1460,8 @@ mod tests {
         let errors: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
         let cr1 = Arc::clone(&closed_reasons);
         let er1 = Arc::clone(&errors);
+        let accepted_lines: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let acc1 = Arc::clone(&accepted_lines);
         let (port, handle) = spawn_screen_receiver(
             ScreenStreamConfig {
                 shared_secret: [0x11u8; 32],
@@ -1380,8 +1471,11 @@ mod tests {
             },
             Arc::new(VideoFramePll::new()),
             |_| {},
+            move |acc| {
+                acc1.lock().unwrap().push(acc);
+            },
             |_| {},
-            |_| {},
+            |_, _| {},
             || {},
             || {},
             move |reason| {
@@ -1405,6 +1499,14 @@ mod tests {
         }
         assert_eq!(closed_reasons.lock().unwrap().as_slice(), &["teardown"]);
         assert!(
+            accepted_lines
+                .lock()
+                .unwrap()
+                .first()
+                .is_some_and(|l| l.starts_with("accept_ms=")),
+            "expected SCREEN_ACCEPTED callback on peer connect"
+        );
+        assert!(
             errors.lock().unwrap().is_empty(),
             "clean teardown EOF must not emit SCREEN_ERROR: {:?}",
             errors.lock().unwrap()
@@ -1426,6 +1528,7 @@ mod tests {
             |_| {},
             |_| {},
             |_| {},
+            |_, _| {},
             || {},
             || {},
             move |reason| {
@@ -1502,5 +1605,118 @@ mod tests {
             .expect("TCP_INFO must succeed on live Linux TCP socket");
         assert!(metrics.rcv_space > 0);
         drop(client);
+    }
+
+    #[test]
+    fn screen_listener_sets_ac_vi_qos_and_nodelay_before_listen_and_early_cadence_window_rules() {
+        let listener = bind_screen_listener().expect("bind screen listener");
+        let fd = listener.as_raw_fd();
+
+        let mut nodelay: libc::c_int = 0;
+        let mut nlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::IPPROTO_TCP,
+                    libc::TCP_NODELAY,
+                    (&mut nodelay as *mut libc::c_int).cast::<libc::c_void>(),
+                    &mut nlen,
+                )
+            },
+            0
+        );
+        assert_ne!(nodelay, 0, "TCP_NODELAY must be set before listen()");
+
+        let mut tclass: libc::c_int = -1;
+        let mut tlen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        assert_eq!(
+            unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_TCLASS,
+                    (&mut tclass as *mut libc::c_int).cast::<libc::c_void>(),
+                    &mut tlen,
+                )
+            },
+            0
+        );
+        assert_eq!(tclass, 0x80, "IPV6_TCLASS must be 0x80 before listen()");
+
+        #[cfg(target_os = "linux")]
+        {
+            let mut ip_tos: libc::c_int = -1;
+            let mut ilen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            assert_eq!(
+                unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::IPPROTO_IP,
+                        libc::IP_TOS,
+                        (&mut ip_tos as *mut libc::c_int).cast::<libc::c_void>(),
+                        &mut ilen,
+                    )
+                },
+                0
+            );
+            assert_eq!(ip_tos, 0x80, "IP_TOS must be 0x80 before listen()");
+
+            let mut prio: libc::c_int = -1;
+            let mut plen = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            assert_eq!(
+                unsafe {
+                    libc::getsockopt(
+                        fd,
+                        libc::SOL_SOCKET,
+                        libc::SO_PRIORITY,
+                        (&mut prio as *mut libc::c_int).cast::<libc::c_void>(),
+                        &mut plen,
+                    )
+                },
+                0
+            );
+            assert_eq!(prio, 5, "SO_PRIORITY must be 5 before listen()");
+        }
+
+        // Verify SCREEN_ACCEPTED formatting with & without Linux TCP_INFO
+        assert_eq!(format_screen_accepted(12, None), "accept_ms=12");
+        assert_eq!(
+            format_screen_accepted(
+                18,
+                Some(ScreenTcpMetrics {
+                    rtt_us: 7_700,
+                    rttvar_us: 1_900,
+                    rcv_rtt_us: 0,
+                    rcv_space: 14_600,
+                    retrans: 0,
+                    rcv_ooopack: Some(0),
+                })
+            ),
+            "accept_ms=18 rtt_ms=7.7 rttvar_ms=1.9 rcv_space=14600"
+        );
+
+        // Verify non-overlapping 0..5 s SCREEN_CADENCE_EARLY + 5..35 s SCREEN_CADENCE gating
+        assert_eq!(
+            should_flush_cadence_window(4_999_999, 0, Some(0), false, 300),
+            None
+        );
+        assert_eq!(
+            should_flush_cadence_window(5_000_000, 0, Some(0), false, 9),
+            None,
+            "need >= 10 frames before SCREEN_CADENCE_EARLY"
+        );
+        assert_eq!(
+            should_flush_cadence_window(5_000_000, 0, Some(0), false, 10),
+            Some(true)
+        );
+        assert_eq!(
+            should_flush_cadence_window(34_999_999, 5_000_000, Some(0), true, 1800),
+            None
+        );
+        assert_eq!(
+            should_flush_cadence_window(35_000_000, 5_000_000, Some(0), true, 1800),
+            Some(false)
+        );
     }
 }

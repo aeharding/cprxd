@@ -8,10 +8,12 @@ use crate::events::{
 use crate::info::{AccessoryInfoConfig, build_info_plist, encode_airplay_txt_record};
 use crate::rtsp_wire::{
     RtspConn, RtspRequest, RtspResponse, SessionLiveness, SessionLivenessSnapshot,
-    SessionStopSignal, StopReason, bind_dual_stack_tcp, normalize_ip, set_socket_qos,
+    SessionStopSignal, StopReason, bind_dual_stack_tcp_qos, normalize_ip, set_socket_qos,
     set_tcp_keepalive, set_tcp_quickack,
 };
-use crate::timesync::{spawn_keepalive_sink, spawn_timesync};
+use crate::timesync::{
+    TimeSyncBoostHandle, TimeSyncConfig, spawn_keepalive_sink, spawn_timesync_with_config,
+};
 use cprx_hap::auth_setup::handle_auth_setup;
 use cprx_hap::hkdf::derive_control_keys;
 use cprx_hap::pair_setup::PairSetupSession;
@@ -235,6 +237,10 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn ev_stop_wait(&self) -> bool {
         false
     }
+    /// Adaptive RTCP TimeSync cadence configuration for wireless radio keep-awake.
+    fn timesync_config(&self) -> TimeSyncConfig {
+        TimeSyncConfig::default()
+    }
     fn oem_return_take_screen(&self) -> bool;
     /// Optional pollable wakeup notifier signaled immediately whenever an outbound HID command
     /// receives `200 OK` on the Reverse Event TCP channel.
@@ -314,6 +320,7 @@ struct ActiveSessionInner {
     stop: Arc<SessionStopSignal>,
     liveness: Arc<SessionLiveness>,
     event_tx: Option<ReverseEventSender>,
+    timesync_boost: Option<TimeSyncBoostHandle>,
     wifi_iap2_link: Arc<Mutex<Option<Iap2Link>>>,
 }
 
@@ -346,6 +353,9 @@ impl ActiveSessionControl {
             active.stop.trigger(reason);
             if let Some(tx) = active.event_tx.take() {
                 tx.close();
+            }
+            if let Some(boost) = active.timesync_boost.take() {
+                boost.clear();
             }
         }
     }
@@ -462,6 +472,9 @@ impl ActiveSessionControl {
                 if let Some(tx) = prev.event_tx {
                     tx.close();
                 }
+                if let Some(boost) = prev.timesync_boost {
+                    boost.clear();
+                }
                 true
             } else {
                 false
@@ -470,6 +483,7 @@ impl ActiveSessionControl {
                 stop,
                 liveness,
                 event_tx: None,
+                timesync_boost: None,
                 wifi_iap2_link,
             });
             return replaced;
@@ -485,11 +499,43 @@ impl ActiveSessionControl {
         }
     }
 
+    fn set_timesync_boost(&self, boost: TimeSyncBoostHandle) {
+        if let Ok(mut guard) = self.inner.lock()
+            && let Some(ref mut active) = *guard
+        {
+            active.timesync_boost = Some(boost);
+        }
+    }
+
+    /// Triggers a bounded TimeSync radio keep-awake boost on the active session.
+    pub fn boost_timesync(&self, dur: Duration) {
+        if let Ok(guard) = self.inner.lock()
+            && let Some(ref active) = *guard
+            && let Some(ref boost) = active.timesync_boost
+        {
+            boost.boost_for(dur);
+        }
+    }
+
+    /// Updates the duplex speech keep-awake flag on the active session's TimeSync loop.
+    pub fn set_timesync_speech_active(&self, active_speech: bool) {
+        if let Ok(guard) = self.inner.lock()
+            && let Some(ref active) = *guard
+            && let Some(ref boost) = active.timesync_boost
+        {
+            boost.set_speech_active(active_speech);
+        }
+    }
+
     fn clear_if_same(&self, stop: &Arc<SessionStopSignal>) -> bool {
         if let Ok(mut guard) = self.inner.lock()
             && guard.as_ref().is_some_and(|a| Arc::ptr_eq(&a.stop, stop))
         {
-            *guard = None;
+            if let Some(prev) = guard.take()
+                && let Some(boost) = prev.timesync_boost
+            {
+                boost.clear();
+            }
             return true;
         }
         false
@@ -506,7 +552,7 @@ pub fn spawn_rtsp_server(
     session_ctl: ActiveSessionControl,
     daemon_stop: Arc<AtomicBool>,
 ) -> io::Result<()> {
-    let listener = bind_dual_stack_tcp(port)?;
+    let listener = bind_dual_stack_tcp_qos(port, Some(0xC0))?;
     listener.set_nonblocking(true)?;
 
     thread::Builder::new()
@@ -625,6 +671,7 @@ fn handle_rtsp_connection(
     let mut shared_secret: Option<[u8; 32]> = None;
     let mut session_installed = false;
     let mut event_tx: Option<ReverseEventSender> = None;
+    let mut timesync_boost: Option<TimeSyncBoostHandle> = None;
     let mut device_name: Option<String> = None;
     let mut modes = WireModesState::initial();
     let mut session_live = false;
@@ -942,6 +989,7 @@ fn handle_rtsp_connection(
                     secret,
                     &mut device_name,
                     &mut event_tx,
+                    &mut timesync_boost,
                     &session_ctl,
                     &sess_stop,
                     &liveness,
@@ -1049,6 +1097,7 @@ fn handle_rtsp_connection(
                     &req,
                     &mut modes,
                     &event_tx,
+                    timesync_boost.as_ref(),
                     &wifi_iap2_link,
                     &mut wifi_iap2_parser,
                     &mut wifi_iap2_ctrl,
@@ -1180,6 +1229,9 @@ fn handle_rtsp_connection(
 
     // Clean teardown of session resources (ONLY if this connection owned the active session!)
     sess_stop.trigger(StopReason::None);
+    if let Some(boost) = timesync_boost {
+        boost.clear();
+    }
     if let Some(tx) = event_tx {
         tx.close();
     }
@@ -1226,11 +1278,13 @@ fn handle_setup(
     secret: [u8; 32],
     device_name: &mut Option<String>,
     event_tx: &mut Option<ReverseEventSender>,
+    timesync_boost: &mut Option<TimeSyncBoostHandle>,
     session_ctl: &ActiveSessionControl,
     sess_stop: &Arc<SessionStopSignal>,
     liveness: &Arc<SessionLiveness>,
     cb: &Arc<dyn RtspCallbacks>,
 ) -> Plist {
+    let ts_cfg = cb.timesync_config().sanitized();
     // Case 1: Stream SETUP (contains "streams" array)
     if let Some(streams) = req_pl.get("streams").and_then(Plist::as_array) {
         let mut resp_streams = Vec::with_capacity(streams.len());
@@ -1248,6 +1302,9 @@ fn handle_setup(
 
             match stype {
                 110 => {
+                    if let Some(ref boost) = *timesync_boost {
+                        boost.boost_for(ts_cfg.boost_duration());
+                    }
                     let raw_keys = extract_sanitized_plist_keys(s);
                     let all_keys = raw_keys.join(",");
                     let screen_setup = ScreenStreamSetup {
@@ -1279,6 +1336,13 @@ fn handle_setup(
                         .unwrap_or("default")
                         .to_string();
                     let ct = s.get("ct").and_then(Plist::as_u64);
+                    let input = s.get("input").and_then(Plist::as_bool).unwrap_or(false);
+                    if stype == 100
+                        && (input || audio_type == "speechRecognition" || audio_type == "telephony")
+                        && let Some(ref boost) = *timesync_boost
+                    {
+                        boost.boost_for(ts_cfg.boost_duration());
+                    }
                     let setup = AudioStreamSetup {
                         stream_type: stype,
                         stream_connection_id: conn_id_u64,
@@ -1289,7 +1353,7 @@ fn handle_setup(
                             .or_else(|| s.get("latencyMs"))
                             .and_then(Plist::as_u64)
                             .unwrap_or(50),
-                        input: s.get("input").and_then(Plist::as_bool).unwrap_or(false),
+                        input,
                         spf: s.get("spf").and_then(Plist::as_u64).unwrap_or(0) as u32,
                         ct,
                         audio_buffer_size: s.get("audioBufferSize").and_then(Plist::as_u64),
@@ -1365,15 +1429,23 @@ fn handle_setup(
     };
 
     let cb_ts = Arc::clone(cb);
-    let timing_port = spawn_timesync(
+    let boost = TimeSyncBoostHandle::new();
+    let timing_port = spawn_timesync_with_config(
         peer_ip,
         peer_scope,
         peer_timing_port,
         Arc::clone(sess_stop),
         Arc::clone(liveness),
+        ts_cfg,
+        boost.clone(),
         move |msg| cb_ts.on_log_info(msg),
     )
     .unwrap_or(0);
+    if timing_port > 0 {
+        cb.on_event_telemetry("TIMESYNC_CADENCE", &ts_cfg.format_summary());
+        session_ctl.set_timesync_boost(boost.clone());
+        *timesync_boost = Some(boost);
+    }
 
     let keep_alive_port =
         spawn_keepalive_sink(peer_ip, Arc::clone(sess_stop), Arc::clone(liveness)).unwrap_or(0);
@@ -1399,11 +1471,32 @@ fn handle_setup(
     Plist::dict(resp)
 }
 
+fn apply_modes_update(
+    modes: &mut WireModesState,
+    params: Option<&Plist>,
+    timesync_boost: Option<&TimeSyncBoostHandle>,
+    cb: &dyn RtspCallbacks,
+) {
+    if let Some(p) = params {
+        let prev_speech = modes.speech_entity != 0;
+        modes.update_from_plist(p);
+        let cur_speech = modes.speech_entity != 0;
+        if let Some(boost) = timesync_boost {
+            boost.set_speech_active(cur_speech);
+            if !prev_speech && cur_speech {
+                boost.boost_for(cb.timesync_config().sanitized().boost_duration());
+            }
+        }
+        cb.on_modes_changed(modes);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn handle_command(
     req: &RtspRequest,
     modes: &mut WireModesState,
     event_tx: &Option<ReverseEventSender>,
+    timesync_boost: Option<&TimeSyncBoostHandle>,
     wifi_iap2_link: &Arc<Mutex<Option<Iap2Link>>>,
     wifi_iap2_parser: &mut LinkStreamParser,
     wifi_iap2_ctrl: &mut Option<Iap2ControlSession>,
@@ -1418,17 +1511,11 @@ fn handle_command(
 
     match cmd_type {
         "modesChanged" => {
-            if let Some(p) = params {
-                modes.update_from_plist(p);
-                cb.on_modes_changed(modes);
-            }
+            apply_modes_update(modes, params, timesync_boost, cb);
             Plist::dict(vec![("status", Plist::Int(0))])
         }
         "changeModes" => {
-            if let Some(p) = params {
-                modes.update_from_plist(p);
-                cb.on_modes_changed(modes);
-            }
+            apply_modes_update(modes, params, timesync_boost, cb);
             Plist::dict(vec![
                 ("status", Plist::Int(0)),
                 ("params", modes.to_plist()),
@@ -1754,6 +1841,7 @@ mod tests {
         )]);
         let mut dev_name = None;
         let mut event_tx = None;
+        let mut ts_boost = Some(TimeSyncBoostHandle::new());
         let ctl = ActiveSessionControl::new();
         let stop = Arc::new(SessionStopSignal::new());
         let liveness = Arc::new(SessionLiveness::new(Instant::now()));
@@ -1765,10 +1853,15 @@ mod tests {
             [0x11; 32],
             &mut dev_name,
             &mut event_tx,
+            &mut ts_boost,
             &ctl,
             &stop,
             &liveness,
             &cb,
+        );
+        assert!(
+            ts_boost.as_ref().unwrap().is_boosted(Instant::now()),
+            "SETUP type=110 must boost TimeSync keep-awake cadence"
         );
         let resp_streams = resp.get("streams").and_then(Plist::as_array).unwrap();
         assert_eq!(resp_streams.len(), 2);
@@ -1971,6 +2064,7 @@ mod tests {
 
         let mut dev_name = None;
         let mut event_tx = None;
+        let mut ts_boost = None;
         let ctl = ActiveSessionControl::new();
         let stop = Arc::new(SessionStopSignal::new());
         let liveness = Arc::new(SessionLiveness::new(Instant::now()));
@@ -1982,6 +2076,7 @@ mod tests {
             [0x22; 32],
             &mut dev_name,
             &mut event_tx,
+            &mut ts_boost,
             &ctl,
             &stop,
             &liveness,
@@ -2017,6 +2112,163 @@ mod tests {
                     && w.contains("all_keys=audioFormat,ct,streamConnectionID,type")
             }),
             "expected SETUP_STREAM_UNKNOWN warn with full metadata, got: {warns:?}"
+        );
+    }
+
+    #[test]
+    fn handle_command_and_speech_setup_drive_timesync_boost_and_speech_state() {
+        use std::net::Ipv4Addr;
+
+        struct NoopCb;
+        impl RtspCallbacks for NoopCb {
+            fn info_config(&self) -> AccessoryInfoConfig {
+                unreachable!()
+            }
+            fn wifi_iap2_config(&self) -> Option<Iap2SessionConfig> {
+                None
+            }
+            fn ev_ac_vo(&self) -> bool {
+                true
+            }
+            fn oem_return_take_screen(&self) -> bool {
+                false
+            }
+            fn on_pair_verify_failed(&self, _reason: &str) {}
+            fn on_rtsp_setup_start(&self, _device_name: Option<&str>) {}
+            fn on_session_live(&self, _device_name: Option<String>, _tx: ReverseEventSender) {}
+            fn on_session_ended(&self, _reason: &str) {}
+            fn on_setup_screen(&self, _setup: ScreenStreamSetup) -> io::Result<u16> {
+                Ok(50110)
+            }
+            fn on_setup_audio(&self, _setup: AudioStreamSetup) -> io::Result<AudioStreamPorts> {
+                Ok(AudioStreamPorts {
+                    data_port: 50100,
+                    control_port: None,
+                })
+            }
+            fn on_teardown_screen(&self) {}
+            fn on_teardown_audio(&self, _stream_type: u8) {}
+            fn on_flush_audio(&self) {}
+            fn on_duck_audio(&self, _volume_db: f64, _duration_ms: f64) {}
+            fn on_unduck_audio(&self, _volume_db: f64, _duration_ms: f64) {}
+            fn on_modes_changed(&self, _modes: &WireModesState) {}
+            fn on_oem_return_icon(&self, _modes: &WireModesState) {}
+            fn on_hid_set_input_mode(&self, _uuid: &str, _mode: u8) {}
+            fn on_disable_bluetooth(&self, _device_id: &str) {}
+            fn on_wifi_iap2_event(&self, _event: Iap2Event) {}
+            fn on_log_info(&self, _msg: &str) {}
+        }
+
+        let cb: Arc<dyn RtspCallbacks> = Arc::new(NoopCb);
+        let boost = TimeSyncBoostHandle::new();
+        let mut modes = WireModesState::initial();
+        let event_tx = None;
+        let wifi_link = Arc::new(Mutex::new(None));
+        let mut parser = LinkStreamParser::default();
+        let mut ctrl = None;
+
+        // 1) modesChanged speech_entity 0 -> 1 sets speech_active=true AND boosts TimeSync!
+        let siri_on = Plist::dict(vec![
+            ("type", Plist::String("modesChanged".into())),
+            (
+                "params",
+                Plist::dict(vec![(
+                    "appStates",
+                    Plist::Array(vec![Plist::dict(vec![
+                        ("appStateID", Plist::UInt(1)),
+                        ("entity", Plist::UInt(1)),
+                        ("speechMode", Plist::Int(1)),
+                    ])]),
+                )]),
+            ),
+        ]);
+        let req_on = RtspRequest {
+            method: "POST".into(),
+            uri: "/command".into(),
+            headers: vec![("CSeq".into(), "1".into())],
+            body: bplist::encode(&siri_on).unwrap(),
+        };
+        let _ = handle_command(
+            &req_on,
+            &mut modes,
+            &event_tx,
+            Some(&boost),
+            &wifi_link,
+            &mut parser,
+            &mut ctrl,
+            None,
+            cb.as_ref(),
+        );
+        assert!(boost.is_speech_active());
+        assert!(boost.is_boosted(Instant::now()));
+
+        // 2) modesChanged speech_entity 1 -> 0 clears speech_active cleanly
+        let siri_off = Plist::dict(vec![
+            ("type", Plist::String("modesChanged".into())),
+            (
+                "params",
+                Plist::dict(vec![(
+                    "appStates",
+                    Plist::Array(vec![Plist::dict(vec![
+                        ("appStateID", Plist::UInt(1)),
+                        ("entity", Plist::UInt(0)),
+                        ("speechMode", Plist::Int(-1)),
+                    ])]),
+                )]),
+            ),
+        ]);
+        let req_off = RtspRequest {
+            method: "POST".into(),
+            uri: "/command".into(),
+            headers: vec![("CSeq".into(), "2".into())],
+            body: bplist::encode(&siri_off).unwrap(),
+        };
+        let _ = handle_command(
+            &req_off,
+            &mut modes,
+            &event_tx,
+            Some(&boost),
+            &wifi_link,
+            &mut parser,
+            &mut ctrl,
+            None,
+            cb.as_ref(),
+        );
+        assert!(!boost.is_speech_active());
+
+        // 3) SETUP type=100 audioType=speechRecognition (duplex) boosts a fresh TimeSync handle!
+        let mut ts_boost2 = Some(TimeSyncBoostHandle::new());
+        let speech_setup = Plist::dict(vec![(
+            "streams",
+            Plist::Array(vec![Plist::dict(vec![
+                ("type", Plist::UInt(100)),
+                ("streamConnectionID", Plist::UInt(77)),
+                ("audioType", Plist::String("speechRecognition".into())),
+                ("audioFormat", Plist::UInt(0x2000_0000)),
+                ("input", Plist::Bool(true)),
+            ])]),
+        )]);
+        let mut dev_name = None;
+        let mut ev_tx = None;
+        let ctl = ActiveSessionControl::new();
+        let stop = Arc::new(SessionStopSignal::new());
+        let liveness = Arc::new(SessionLiveness::new(Instant::now()));
+        let _ = handle_setup(
+            &speech_setup,
+            IpAddr::V4(Ipv4Addr::LOCALHOST),
+            0,
+            [0x33; 32],
+            &mut dev_name,
+            &mut ev_tx,
+            &mut ts_boost2,
+            &ctl,
+            &stop,
+            &liveness,
+            &cb,
+        );
+        assert!(
+            ts_boost2.as_ref().unwrap().is_boosted(Instant::now()),
+            "duplex speechRecognition SETUP type=100 must trigger TimeSync boost"
         );
     }
 }

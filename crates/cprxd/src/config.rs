@@ -11,6 +11,7 @@
 //! (only exact `"1"` enables bench mock GNSS).
 
 use cprx_rtsp::info::DISPLAY_FEATURES_DEFAULT;
+use cprx_rtsp::timesync::TimeSyncConfig;
 use std::env;
 use std::fmt;
 use std::path::PathBuf;
@@ -116,6 +117,7 @@ pub struct EnvConfig {
     pub oem_return_take_screen: bool,
     pub ev_ac_vo: bool,
     pub ev_stop_wait: bool,
+    pub timesync_cfg: TimeSyncConfig,
     pub touch_resample: bool,
     pub touch_rs_latency_us: u64,
     pub touch_rs_max_pred_us: u64,
@@ -386,6 +388,19 @@ impl EnvConfig {
             // so rapid Commander rotary detents stream at hardware rate; set CPRX_EV_STOP_WAIT=1
             // for strict 1-in-flight stop-and-wait fallback.
             ev_stop_wait: parse_bool_env("CPRX_EV_STOP_WAIT", false),
+            timesync_cfg: TimeSyncConfig {
+                startup_interval_ms: env_var("CPRX_TIMESYNC_STARTUP_MS")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(TimeSyncConfig::default().startup_interval_ms),
+                boost_interval_ms: env_var("CPRX_TIMESYNC_BOOST_MS")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(TimeSyncConfig::default().boost_interval_ms),
+                steady_interval_ms: env_var("CPRX_TIMESYNC_STEADY_MS")
+                    .and_then(|s| s.parse::<u32>().ok())
+                    .unwrap_or(TimeSyncConfig::default().steady_interval_ms),
+                ..TimeSyncConfig::default()
+            }
+            .sanitized(),
             // Default false = 0 ms raw passthrough (preserving pre-Up fling flush without +12..29 ms
             // lookback/PLL drag lag); set CPRX_TOUCH_RESAMPLE=1 to opt into 60 Hz PWL-EMA resampling.
             touch_resample: parse_bool_env("CPRX_TOUCH_RESAMPLE", false),
