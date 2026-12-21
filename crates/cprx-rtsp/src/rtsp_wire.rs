@@ -601,6 +601,58 @@ fn find_crlf_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n")
 }
 
+/// Linux `TCP_INFO` snapshot sampled from the Reverse Event TCP socket (`cprx-events`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EventTcpInfo {
+    pub rtt_us: u32,
+    pub rttvar_us: u32,
+    pub retrans: u32,
+    pub total_retrans: u32,
+    pub unacked: u32,
+    pub snd_cwnd: u32,
+}
+
+/// Queries Linux `TCP_INFO` metrics (`rtt`, `rttvar`, `retrans`, `total_retrans`, `unacked`,
+/// `snd_cwnd`) from a live TCP socket fd with `offset_of!`-guarded length validation.
+#[cfg(target_os = "linux")]
+pub fn query_event_tcp_info(fd: RawFd) -> Option<EventTcpInfo> {
+    let mut info: libc::tcp_info = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            (&mut info as *mut libc::tcp_info).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    let min_len = (std::mem::offset_of!(libc::tcp_info, tcpi_rtt) + std::mem::size_of::<u32>())
+        .max(std::mem::offset_of!(libc::tcp_info, tcpi_rttvar) + std::mem::size_of::<u32>())
+        .max(std::mem::offset_of!(libc::tcp_info, tcpi_retrans) + std::mem::size_of::<u32>())
+        .max(std::mem::offset_of!(libc::tcp_info, tcpi_total_retrans) + std::mem::size_of::<u32>())
+        .max(std::mem::offset_of!(libc::tcp_info, tcpi_unacked) + std::mem::size_of::<u32>())
+        .max(std::mem::offset_of!(libc::tcp_info, tcpi_snd_cwnd) + std::mem::size_of::<u32>());
+    if rc == 0 && (len as usize) >= min_len {
+        Some(EventTcpInfo {
+            rtt_us: info.tcpi_rtt,
+            rttvar_us: info.tcpi_rttvar,
+            retrans: info.tcpi_retrans,
+            total_retrans: info.tcpi_total_retrans,
+            unacked: info.tcpi_unacked,
+            snd_cwnd: info.tcpi_snd_cwnd,
+        })
+    } else {
+        None
+    }
+}
+
+/// Non-Linux stub returning `None` (no Linux `TCP_INFO` struct layout).
+#[cfg(not(target_os = "linux"))]
+pub fn query_event_tcp_info(_fd: RawFd) -> Option<EventTcpInfo> {
+    None
+}
+
 // ── Socket QoS & Dual-Stack Helpers ───────────────────────────────────────────
 
 fn create_cloexec_stream_v6() -> io::Result<RawFd> {
@@ -853,5 +905,27 @@ mod tests {
         assert_eq!(live.snapshot(t86).ts_rtt_us, Some(160_000));
         assert_eq!(live.take_timesync_rtt_window(), Some((56_000, 160_000)));
         assert_eq!(live.take_timesync_rtt_window(), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn event_tcp_info_reads_live_loopback_socket_metrics() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut client = TcpStream::connect(addr).unwrap();
+        let (mut server, _) = listener.accept().unwrap();
+        client.set_nodelay(true).unwrap();
+        client.write_all(b"ping-event-tcp!").unwrap();
+        let mut buf = [0u8; 15];
+        server.read_exact(&mut buf).unwrap();
+
+        let info = query_event_tcp_info(client.as_raw_fd())
+            .expect("query_event_tcp_info must succeed on live Linux TCP socket");
+        assert!(
+            info.snd_cwnd > 0,
+            "expected positive snd_cwnd, got {info:?}"
+        );
+        assert_eq!(info.total_retrans, 0);
+        assert_eq!(query_event_tcp_info(-1), None);
     }
 }

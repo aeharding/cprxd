@@ -3293,3 +3293,69 @@ fn send_hid_and_disconnect_session_emit_always_on_life_logs() {
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn post_creds_coex_off_reboosts_mdns_when_idle_and_respects_active_or_suppressed() {
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-post-coex-mdns-reboost-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let store = Arc::new(Mutex::new(
+        PairingStore::load_or_init(&cfg.homekit_path).unwrap(),
+    ));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::clone(&stop),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        store,
+        ActiveSessionControl::new(),
+    );
+
+    // 1) Idle & not suppressed: finish_post_creds_coex_off transitions coex AND re-boosts mDNS!
+    let gen1 = st.bt_coex.allocate_handoff_gen();
+    assert!(st.finish_post_creds_coex_off(gen1));
+    assert_eq!(st.mdns_boost_count.load(Ordering::Relaxed), 1);
+
+    // 2) Active session: finish_post_creds_coex_off returns false and MUST NOT boost mDNS!
+    st.mock_session_active.store(true, Ordering::Release);
+    let gen2 = st.bt_coex.allocate_handoff_gen();
+    assert!(!st.finish_post_creds_coex_off(gen2));
+    assert_eq!(st.mdns_boost_count.load(Ordering::Relaxed), 1);
+    st.mock_session_active.store(false, Ordering::Release);
+
+    // 3) Autoconnect suppressed (user_disconnected): coex transitions cleanly, mDNS stays quiet!
+    st.set_user_disconnected(true);
+    let gen3 = st.bt_coex.allocate_handoff_gen();
+    assert!(st.finish_post_creds_coex_off(gen3));
+    assert_eq!(st.mdns_boost_count.load(Ordering::Relaxed), 1);
+    st.clear_mdns_autoconnect_suppression();
+
+    // 4) End-to-end schedule_post_creds_handoff fires initial boost (count=2) AND instant
+    //    post-coex re-boost (count=3) once RFCOMM closes and coex drops!
+    st.schedule_post_creds_handoff(Some("58:E2:8F:45:90:A9".into()));
+    assert!(st.mdns_boost_count.load(Ordering::Relaxed) >= 2);
+    st.notify_post_creds_rfcomm_closed();
+    for _ in 0..50 {
+        if st.mdns_boost_count.load(Ordering::Relaxed) >= 3 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(st.mdns_boost_count.load(Ordering::Relaxed), 3);
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}

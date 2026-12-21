@@ -423,6 +423,8 @@ pub struct SharedRuntimeState {
     pub session_ctl: ActiveSessionControl,
     #[cfg(test)]
     pub(super) mock_session_active: AtomicBool,
+    #[cfg(test)]
+    pub(super) mdns_boost_count: AtomicU32,
     pub session_gen: AtomicU32,
     pub continuity_out: ContinuityOutbox,
     pub store: Arc<Mutex<PairingStore>>,
@@ -513,6 +515,8 @@ impl SharedRuntimeState {
             session_ctl,
             #[cfg(test)]
             mock_session_active: AtomicBool::new(false),
+            #[cfg(test)]
+            mdns_boost_count: AtomicU32::new(0),
             session_gen: AtomicU32::new(0),
             continuity_out: ContinuityOutbox::new(),
             store,
@@ -1068,8 +1072,10 @@ impl SharedRuntimeState {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub fn boost_mdns_discovery(&self) {
+        #[cfg(test)]
+        self.mdns_boost_count.fetch_add(1, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
         if let Ok(g) = self.mdns_ctl.lock()
             && let Some(ref ctl) = *g
         {
@@ -1800,6 +1806,20 @@ impl SharedRuntimeState {
         run_wd
     }
 
+    /// Completes the post-`WifiCredentialsSent` transition to `wifi_priority=true`
+    /// (`BT_COEX: state=0`) and immediately re-boosts mDNS discovery into the now-clear wireless
+    /// radio when idle and not autoconnect-suppressed (so discovery never waits on a stale
+    /// pre-coex burst that expired while Bluetooth coex was still active).
+    pub(crate) fn finish_post_creds_coex_off(&self, my_gen: u32) -> bool {
+        if !self.apply_post_creds_coex_off(my_gen) {
+            return false;
+        }
+        if !self.is_session_active() && !self.is_mdns_autoconnect_suppressed() {
+            self.boost_mdns_discovery();
+        }
+        true
+    }
+
     /// Scheduled right after BT iAP2 `WifiCredentialsSent`:
     /// 1) Immediately pauses BT paging (`45 s` unpaired / `20 s` paired, guarded against same-MAC
     ///    `Device1.Connected` reset) + boosts mDNS discovery + arms `post_creds_rfcomm`.
@@ -1872,7 +1892,6 @@ impl SharedRuntimeState {
             ctl.clear_explicit_pairing_mode_for_handoff(norm_mac.as_deref());
         }
         self.pause_bt_paging_post_creds(norm_mac.as_deref(), pause_dur);
-        #[cfg(target_os = "linux")]
         self.boost_mdns_discovery();
         let my_gen = self.bt_coex.allocate_handoff_gen();
         self.post_creds_rfcomm.arm(my_gen);
@@ -1906,7 +1925,7 @@ impl SharedRuntimeState {
                     cprx_iap2::bluez::POST_WIFI_DISCONNECT_WAIT,
                 );
                 drop(detach_guard);
-                if !st.apply_post_creds_coex_off(my_gen) {
+                if !st.finish_post_creds_coex_off(my_gen) {
                     return;
                 }
                 for _ in 0..POST_CREDS_CONNECT_WATCHDOG_TICKS {

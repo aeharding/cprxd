@@ -492,10 +492,14 @@ fn main() -> ExitCode {
                 cprx_iap2::bluez::dbus_impl::BtStatusEvent::RfcommClosed {
                     peer_mac,
                     wifi_creds_sent,
+                    close_reason,
+                    elapsed_ms,
+                    unacked,
                 } => {
                     cprx_life!(
                         "BT_RFCOMM_CLOSED",
-                        "peer_mac={peer_mac} wifi_creds_sent={wifi_creds_sent}"
+                        "peer_mac={peer_mac} wifi_creds_sent={wifi_creds_sent} close_reason={} elapsed_ms={elapsed_ms} unacked={unacked}",
+                        close_reason.as_str()
                     );
                     if wifi_creds_sent {
                         state_bt.notify_post_creds_rfcomm_closed();
@@ -739,6 +743,9 @@ fn main() -> ExitCode {
                     peer.addrs
                 );
                 inviter.on_peer(peer);
+            },
+            move |detail| {
+                cprx_life!("MDNS_TRACE", "{detail}");
             },
         );
         let mdns_for_stale = mdns_ctl.clone();

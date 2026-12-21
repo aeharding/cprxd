@@ -1097,7 +1097,7 @@ pub mod dbus_impl {
     };
     use crate::bt_mgmt::DirectRfcommOutcome;
     use crate::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode};
-    use crate::rfcomm_runner::run_rfcomm_session;
+    use crate::rfcomm_runner::{RfcommCloseReason, run_rfcomm_session};
     use cprx_mfi::MfiProvider;
     use dbus::arg::{ArgType, OwnedFd, PropMap, RefArg, Variant, prop_cast};
     use dbus::blocking::Connection;
@@ -1176,6 +1176,9 @@ pub mod dbus_impl {
         RfcommClosed {
             peer_mac: String,
             wifi_creds_sent: bool,
+            close_reason: RfcommCloseReason,
+            elapsed_ms: u64,
+            unacked: usize,
         },
         AclDisconnected {
             peer_mac: String,
@@ -1949,18 +1952,25 @@ pub mod dbus_impl {
                         event: ev,
                     });
                 });
-                if let Err(e) = res {
-                    on_status_t(BtStatusEvent::Error(format!("BT iAP2 session error: {e}")));
-                    // Back off 5 s after auth/identification errors so we don't thrash BT
-                    if let Ok(mut pg) = pager_t.lock() {
-                        pg.defer_at_least(Instant::now(), Duration::from_secs(5));
+                let outcome = match res {
+                    Ok(out) => out,
+                    Err((out, e)) => {
+                        on_status_t(BtStatusEvent::Error(format!("BT iAP2 session error: {e}")));
+                        // Back off 5 s after auth/identification errors so we don't thrash BT
+                        if let Ok(mut pg) = pager_t.lock() {
+                            pg.defer_at_least(Instant::now(), Duration::from_secs(5));
+                        }
+                        out
                     }
-                }
+                };
                 drop(_active_guard);
                 // `run_rfcomm_session` has already closed `fd` via FdGuard.
                 on_status_t(BtStatusEvent::RfcommClosed {
                     peer_mac,
                     wifi_creds_sent,
+                    close_reason: outcome.close_reason,
+                    elapsed_ms: outcome.elapsed_ms,
+                    unacked: outcome.unacked,
                 });
             })
         {
@@ -4078,7 +4088,16 @@ mod tests {
                         drop(sock);
                     }
                 }
-                dbus_impl::BtStatusEvent::RfcommClosed { peer_mac: mac, .. } => {
+                dbus_impl::BtStatusEvent::RfcommClosed {
+                    peer_mac: mac,
+                    close_reason,
+                    ..
+                } => {
+                    assert!(matches!(
+                        close_reason,
+                        crate::rfcomm_runner::RfcommCloseReason::Stop
+                            | crate::rfcomm_runner::RfcommCloseReason::PeerEof
+                    ));
                     let _ = closed_tx.send(mac);
                 }
                 _ => {}

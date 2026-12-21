@@ -1826,6 +1826,192 @@ mod tests {
     }
 
     #[test]
+    fn alt_audio_101_supports_fullband_opus_48k_and_pcm_48k_stereo_end_to_end() {
+        use crate::alsa::StereoPlaybackSink;
+        use crate::codecs::encode_i16_to_l16_be;
+        use crate::mixer::{AudioMixerHandle, MixerCallbacks};
+        use std::net::Ipv4Addr;
+
+        struct DummySink;
+        impl StereoPlaybackSink for DummySink {
+            fn ensure_open(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn is_open(&self) -> bool {
+                false
+            }
+            fn write_frames(&mut self, buf: &[i16]) -> io::Result<usize> {
+                Ok(buf.len() / 2)
+            }
+            fn delay_frames(&self) -> Option<isize> {
+                Some(0)
+            }
+            fn drop_and_prepare(&mut self) {}
+            fn close(&mut self) {}
+        }
+        struct DummyCb;
+        impl MixerCallbacks for DummyCb {
+            fn on_alt_audio_state(&self, _active: bool) {}
+            fn on_nav_split_state(&self, _active: bool) {}
+            fn on_audio_error(&self, _msg: &str) {}
+        }
+
+        // 1) stream_type=101 with FMT_OPUS_48000_MONO (1 << 30): 48 kHz mono 20 ms -> 960 frames
+        let mixer_stop = Arc::new(AtomicBool::new(false));
+        let mixer =
+            AudioMixerHandle::spawn(false, DummySink, Arc::new(DummyCb), Arc::clone(&mixer_stop));
+        let logs = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let logs_c = Arc::clone(&logs);
+
+        let secret = [0x33u8; 32];
+        let conn_id_opus = 0x1122_3344_5566_7788u64;
+        let spec48 = AudioFormatSpec::from_airplay_mask(1 << 30).unwrap();
+        let mut enc48 = UplinkEncoder::new(spec48, 960).unwrap();
+        let pcm48_mono: Vec<i16> = (0..960)
+            .map(|i| ((i as f32 * 0.12).sin() * 14_000.0) as i16)
+            .collect();
+        let mut opus_payload = Vec::new();
+        enc48.encode(&pcm48_mono, &mut opus_payload).unwrap();
+
+        let cfg_opus = RtpAudioStreamConfig {
+            stream_type: 101,
+            stream_connection_id: conn_id_opus,
+            audio_format: 1 << 30, // FMT_OPUS_48000_MONO
+            audio_type: "default".into(),
+            input: false,
+            spf: 960,
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_scope_id: 0,
+            peer_data_port: None,
+            peer_control_port: None,
+            shared_secret: secret,
+            alsa_dev: "null".into(),
+            mic_tx_sndbuf: 32_768,
+        };
+        let (ports_opus, handle_opus) =
+            spawn_rtp_audio_stream(cfg_opus, mixer.clone(), move |msg| {
+                logs_c.lock().unwrap().push(msg.to_string());
+            })
+            .expect("spawn AltAudio 101 Opus 48k stream");
+
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let rx_key_opus = derive_data_stream_keys(&secret, conn_id_opus).server_read_key;
+        let mut enc_rtp = Vec::new();
+        encrypt_rtp_packet(
+            &rx_key_opus,
+            101,
+            true,
+            1,
+            0,
+            11,
+            0,
+            &opus_payload,
+            &mut enc_rtp,
+        );
+        tx.send_to(&enc_rtp, ("127.0.0.1", ports_opus.data_port))
+            .unwrap();
+
+        for _ in 0..40 {
+            if handle_opus.stats_snapshot().rx_packets >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        handle_opus.stop();
+        let snap_opus = handle_opus.stats_snapshot();
+        assert_eq!(snap_opus.rx_packets, 1);
+        assert_eq!(snap_opus.rx_frames, 960);
+        assert_eq!(snap_opus.decrypt_errs, 0);
+        assert_eq!(snap_opus.decode_errs, 0);
+        {
+            let got = logs.lock().unwrap();
+            assert!(
+                got.iter().any(|l| {
+                    l.contains("CARPLAY_AUDIO_RX_ACTIVE: stream_type=101")
+                        && l.contains("codec=Opus")
+                        && l.contains("rate=48000 dec_rate=48000")
+                        && l.contains("samples=960")
+                }),
+                "expected full-band 48 kHz Opus RX_ACTIVE log, got: {got:?}"
+            );
+        }
+
+        // 2) stream_type=101 with FMT_PCM_48000_STEREO (1 << 15): 48 kHz stereo L16 BE -> 480 frames
+        let logs_pcm = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let logs_pcm_c = Arc::clone(&logs_pcm);
+        let conn_id_pcm = 0x8877_6655_4433_2211u64;
+        let pcm48_stereo: Vec<i16> = (0..480)
+            .flat_map(|i| {
+                let v = ((i as f32 * 0.2).sin() * 12_000.0) as i16;
+                [v, -v]
+            })
+            .collect();
+        let mut l16_payload = Vec::new();
+        encode_i16_to_l16_be(&pcm48_stereo, &mut l16_payload);
+
+        let cfg_pcm = RtpAudioStreamConfig {
+            stream_type: 101,
+            stream_connection_id: conn_id_pcm,
+            audio_format: 1 << 15, // FMT_PCM_48000_STEREO
+            audio_type: "default".into(),
+            input: false,
+            spf: 480,
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_scope_id: 0,
+            peer_data_port: None,
+            peer_control_port: None,
+            shared_secret: secret,
+            alsa_dev: "null".into(),
+            mic_tx_sndbuf: 32_768,
+        };
+        let (ports_pcm, handle_pcm) = spawn_rtp_audio_stream(cfg_pcm, mixer, move |msg| {
+            logs_pcm_c.lock().unwrap().push(msg.to_string());
+        })
+        .expect("spawn AltAudio 101 PCM 48k stereo stream");
+
+        let rx_key_pcm = derive_data_stream_keys(&secret, conn_id_pcm).server_read_key;
+        encrypt_rtp_packet(
+            &rx_key_pcm,
+            96,
+            true,
+            1,
+            0,
+            12,
+            0,
+            &l16_payload,
+            &mut enc_rtp,
+        );
+        tx.send_to(&enc_rtp, ("127.0.0.1", ports_pcm.data_port))
+            .unwrap();
+
+        for _ in 0..40 {
+            if handle_pcm.stats_snapshot().rx_packets >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(15));
+        }
+        handle_pcm.stop();
+        mixer_stop.store(true, Ordering::SeqCst);
+
+        let snap_pcm = handle_pcm.stats_snapshot();
+        assert_eq!(snap_pcm.rx_packets, 1);
+        assert_eq!(snap_pcm.rx_frames, 480);
+        assert_eq!(snap_pcm.decrypt_errs, 0);
+        assert_eq!(snap_pcm.decode_errs, 0);
+        assert!(snap_pcm.max_peak_i16 > 10_000);
+        let got_pcm = logs_pcm.lock().unwrap();
+        assert!(
+            got_pcm.iter().any(|l| {
+                l.contains("CARPLAY_AUDIO_RX_ACTIVE: stream_type=101")
+                    && l.contains("codec=L16Be")
+                    && l.contains("rate=48000 dec_rate=48000 ch=2 samples=960")
+                    && l.contains("lane=AltPrompt")
+            }),
+            "expected 48 kHz L16Be stereo RX_ACTIVE log, got: {got_pcm:?}"
+        );
+    }
+
+    #[test]
     fn main_high_102_udp_rtx_0xd5_roundtrip_and_ooo_recovery_end_to_end() {
         use crate::alsa::StereoPlaybackSink;
         use crate::mixer::{AudioMixerHandle, MixerCallbacks};

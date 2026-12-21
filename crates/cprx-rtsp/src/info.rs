@@ -82,7 +82,6 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
     } else {
         0
     };
-    let opus_all = opus_16_24 | opus_48;
     let aac_lc = if cfg.advertise_aac_lc {
         FMT_AAC_LC_48000_STEREO | FMT_AAC_LC_44100_STEREO
     } else {
@@ -135,7 +134,7 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
         Plist::dict(vec![
             ("type", Plist::UInt(101)),
             ("audioType", Plist::String("default".into())),
-            ("audioOutputFormats", Plist::UInt(pcm_stereo | opus_all)),
+            ("audioOutputFormats", Plist::UInt(pcm_stereo | opus_48)),
         ]),
     ];
 
@@ -516,15 +515,37 @@ mod tests {
                     && f.get("audioType").and_then(Plist::as_str) == Some("default")
             })
             .expect("AltAudio 101 default entry must be present");
-        let expected_alt = FMT_PCM_48000_STEREO
-            | FMT_PCM_44100_STEREO
-            | FMT_OPUS_16000_MONO
-            | FMT_OPUS_24000_MONO
-            | FMT_OPUS_48000_MONO;
+        let expected_alt = FMT_PCM_48000_STEREO | FMT_PCM_44100_STEREO | FMT_OPUS_48000_MONO;
         assert_eq!(
             alt_101.get("audioOutputFormats").and_then(Plist::as_u64),
             Some(expected_alt),
-            "AltAudio 101 must advertise 16/24/48 kHz Opus alongside 44.1/48 kHz PCM"
+            "AltAudio 101 must advertise full-band 48 kHz Opus alongside 44.1/48 kHz PCM (matching 100/alert)"
+        );
+        assert_eq!(
+            alt_101
+                .get("audioOutputFormats")
+                .and_then(Plist::as_u64)
+                .unwrap()
+                & (FMT_OPUS_16000_MONO | FMT_OPUS_24000_MONO),
+            0,
+            "AltAudio 101 must omit narrowband 16/24 kHz Opus so peers negotiate full-band 48 kHz"
+        );
+        let default_100 = fmts
+            .iter()
+            .find(|f| {
+                f.get("type").and_then(Plist::as_u64) == Some(100)
+                    && f.get("audioType").and_then(Plist::as_str) == Some("default")
+            })
+            .expect("MainAudio 100 default entry must be present");
+        assert_eq!(
+            default_100.get("audioInputFormats").and_then(Plist::as_u64),
+            Some(expected_sr)
+        );
+        assert_eq!(
+            default_100
+                .get("audioOutputFormats")
+                .and_then(Plist::as_u64),
+            Some(expected_sr)
         );
         assert_eq!(
             dec.get("audioLatencies")

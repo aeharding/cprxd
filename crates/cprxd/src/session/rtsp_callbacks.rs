@@ -880,6 +880,10 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     fn on_log_warn(&self, msg: &str) {
         cprx_err!("{msg}");
     }
+
+    fn on_event_telemetry(&self, tag: &str, detail: &str) {
+        cprx_life!(tag, "{detail}");
+    }
 }
 
 fn map_iap2_maneuver(code: u16, exit_number: Option<u8>) -> CarPlayManeuverType {

@@ -984,12 +984,92 @@ pub const MDNS_NEIGH_BURST_COOLDOWN: Duration = Duration::from_secs(3);
 pub const MDNS_CTRL_ANNOUNCE_THROTTLE: Duration = Duration::from_secs(1);
 /// Minimum cooldown between stale-port (`ECONNREFUSED`) single `_carplay-ctrl._tcp` browse queries.
 pub const MDNS_STALE_REFRESH_COOLDOWN: Duration = Duration::from_secs(2);
+/// Hard cap on idle `MDNS_TRACE` lines emitted per discovery cycle (reset on trigger/clear/goodbye).
+pub const MDNS_TRACE_MAX_PER_CYCLE: u8 = 24;
+
+/// Classification of a periodic timer action emitted by [`MdnsDiscoveryState::poll_periodic`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum MdnsPeriodicKind {
+    #[default]
+    None,
+    Burst150,
+    Burst500,
+    Boosted,
+    Steady,
+}
+
+impl MdnsPeriodicKind {
+    /// Returns the `MDNS_TRACE` `kind=` label for active discovery transmissions (omitting steady
+    /// background idle queries so parked units never spam trace logs).
+    pub const fn as_trace_kind(self) -> Option<&'static str> {
+        match self {
+            Self::Burst150 => Some("burst_150"),
+            Self::Burst500 => Some("burst_500"),
+            Self::Boosted => Some("boosted"),
+            Self::None | Self::Steady => None,
+        }
+    }
+}
 
 /// Result of polling periodic discovery timers in [`MdnsDiscoveryState::poll_periodic`].
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct MdnsPeriodicAction {
     pub send_announce: bool,
     pub send_ctrl_query: bool,
+    pub kind: MdnsPeriodicKind,
+}
+
+/// Classified decision for a Netlink `RTM_NEWNEIGH` (`NUD_REACHABLE`) event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MdnsNeighborOutcome {
+    Fired,
+    Cooldown,
+    Discovered,
+    Busy,
+}
+
+impl MdnsNeighborOutcome {
+    pub const fn fired(self) -> bool {
+        matches!(self, Self::Fired)
+    }
+
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::Fired => "ok",
+            Self::Cooldown => "cooldown",
+            Self::Discovered => "discovered",
+            Self::Busy => "busy",
+        }
+    }
+}
+
+pub fn format_mdns_trace_trigger(v4: bool, v6: bool) -> String {
+    format!("ev=trigger v4={v4} v6={v6}")
+}
+
+pub fn format_mdns_trace_neigh_active(outcome: MdnsNeighborOutcome) -> String {
+    format!(
+        "ev=neigh_active fired={} reason={}",
+        outcome.fired(),
+        outcome.reason()
+    )
+}
+
+pub fn format_mdns_trace_tx(kind: &str, announce: bool, query: bool, v4: bool, v6: bool) -> String {
+    format!("ev=tx kind={kind} announce={announce} query={query} v4={v4} v6={v6}")
+}
+
+pub fn format_mdns_trace_rx_query(ver: &str, uc: bool) -> String {
+    format!("ev=rx_query ver={ver} uc={uc}")
+}
+
+pub fn format_mdns_trace_rx_ctrl_peer(
+    ver: &str,
+    port: u16,
+    addrs: usize,
+    announced: bool,
+) -> String {
+    format!("ev=rx_ctrl_peer ver={ver} port={port} addrs={addrs} announced={announced}")
 }
 
 /// Deterministic mDNS discovery burst/throttle state machine for `cprx-mdns`.
@@ -1011,6 +1091,7 @@ pub struct MdnsDiscoveryState {
     pub last_ctrl_announce: Option<Instant>,
     pub last_stale_refresh: Option<Instant>,
     pub last_ctrl_query: Instant,
+    trace_emitted: u8,
 }
 
 impl MdnsDiscoveryState {
@@ -1023,16 +1104,33 @@ impl MdnsDiscoveryState {
             last_ctrl_announce: None,
             last_stale_refresh: None,
             last_ctrl_query: now,
+            trace_emitted: 0,
         }
+    }
+
+    /// Returns `true` iff `idle == true` AND fewer than [`MDNS_TRACE_MAX_PER_CYCLE`] (`24`)
+    /// `MDNS_TRACE` lines have been emitted in the current discovery cycle.
+    pub fn allow_trace(&mut self, idle: bool) -> bool {
+        if !idle || self.trace_emitted >= MDNS_TRACE_MAX_PER_CYCLE {
+            return false;
+        }
+        self.trace_emitted = self.trace_emitted.saturating_add(1);
+        true
+    }
+
+    pub fn trace_emitted(&self) -> u8 {
+        self.trace_emitted
     }
 
     pub fn on_clear_cache(&mut self) {
         self.ctrl_peer_discovered = false;
+        self.trace_emitted = 0;
     }
 
     pub fn on_goodbye(&mut self) {
         self.ctrl_peer_discovered = false;
         self.burst_idx = MDNS_BURST_SCHEDULE_MS.len();
+        self.trace_emitted = 0;
     }
 
     /// Resets discovery state for a fresh boost burst. Returns `true` if caller should emit an
@@ -1041,6 +1139,7 @@ impl MdnsDiscoveryState {
         self.ctrl_peer_discovered = false;
         self.burst_origin = now;
         self.burst_idx = 0;
+        self.trace_emitted = 0;
         if idle {
             self.last_ctrl_query = now;
             true
@@ -1071,6 +1170,37 @@ impl MdnsDiscoveryState {
         true
     }
 
+    /// Handles a Netlink `RTM_NEWNEIGH` (`NUD_REACHABLE`) event with an explicit outcome reason
+    /// (`ok`, `cooldown`, `discovered`, or `busy`).
+    pub fn on_neighbor_active_outcome(
+        &mut self,
+        now: Instant,
+        idle: bool,
+        boost_until: &mut Option<Instant>,
+    ) -> MdnsNeighborOutcome {
+        if !idle {
+            return MdnsNeighborOutcome::Busy;
+        }
+        if self.ctrl_peer_discovered {
+            return MdnsNeighborOutcome::Discovered;
+        }
+        if self
+            .last_neigh_burst
+            .is_some_and(|t| now.saturating_duration_since(t) < MDNS_NEIGH_BURST_COOLDOWN)
+        {
+            return MdnsNeighborOutcome::Cooldown;
+        }
+        self.last_neigh_burst = Some(now);
+        self.burst_origin = now;
+        self.burst_idx = 0;
+        let min_until = now + MDNS_NEIGH_BOOST_WINDOW;
+        if boost_until.is_none_or(|u| u < min_until) {
+            *boost_until = Some(min_until);
+        }
+        self.last_ctrl_query = now;
+        MdnsNeighborOutcome::Fired
+    }
+
     /// Handles a Netlink `RTM_NEWNEIGH` (`NUD_REACHABLE`) event. Returns `true` if caller should
     /// emit an immediate announce + `_carplay-ctrl` query and run the bounded burst schedule.
     ///
@@ -1082,24 +1212,8 @@ impl MdnsDiscoveryState {
         idle: bool,
         boost_until: &mut Option<Instant>,
     ) -> bool {
-        if !idle || self.ctrl_peer_discovered {
-            return false;
-        }
-        if self
-            .last_neigh_burst
-            .is_some_and(|t| now.saturating_duration_since(t) < MDNS_NEIGH_BURST_COOLDOWN)
-        {
-            return false;
-        }
-        self.last_neigh_burst = Some(now);
-        self.burst_origin = now;
-        self.burst_idx = 0;
-        let min_until = now + MDNS_NEIGH_BOOST_WINDOW;
-        if boost_until.is_none_or(|u| u < min_until) {
-            *boost_until = Some(min_until);
-        }
-        self.last_ctrl_query = now;
-        true
+        self.on_neighbor_active_outcome(now, idle, boost_until)
+            .fired()
     }
 
     /// Records that `peer_cache.ingest()` resolved a `_carplay-ctrl._tcp` peer.
@@ -1144,11 +1258,16 @@ impl MdnsDiscoveryState {
             && now.saturating_duration_since(self.burst_origin)
                 >= Duration::from_millis(MDNS_BURST_SCHEDULE_MS[self.burst_idx])
         {
+            let kind = match self.burst_idx {
+                0 => MdnsPeriodicKind::Burst150,
+                _ => MdnsPeriodicKind::Burst500,
+            };
             self.burst_idx += 1;
             self.last_ctrl_query = now;
             return MdnsPeriodicAction {
                 send_announce: true,
                 send_ctrl_query: true,
+                kind,
             };
         }
         let query_iv = if boosted {
@@ -1161,6 +1280,11 @@ impl MdnsDiscoveryState {
             return MdnsPeriodicAction {
                 send_announce: boosted,
                 send_ctrl_query: true,
+                kind: if boosted {
+                    MdnsPeriodicKind::Boosted
+                } else {
+                    MdnsPeriodicKind::Steady
+                },
             };
         }
         MdnsPeriodicAction::default()
@@ -1269,17 +1393,19 @@ fn open_netlink_route_monitor() -> Option<OwnedNlFd> {
 }
 
 #[cfg(target_os = "linux")]
-pub fn spawn_mdns_responder<FAnn, FPeer, FIdle>(
+pub fn spawn_mdns_responder<FAnn, FPeer, FIdle, FTrace>(
     mut cfg: MdnsServiceConfig,
     stop: Arc<AtomicBool>,
     is_idle: FIdle,
     on_announced: FAnn,
     on_ctrl_peer: FPeer,
+    on_trace: FTrace,
 ) -> MdnsControl
 where
     FAnn: Fn(&IfaceNetInfo) + Send + 'static,
     FPeer: Fn(CarPlayCtrlPeer) + Send + 'static,
     FIdle: Fn() -> bool + Send + 'static,
+    FTrace: Fn(&str) + Send + 'static,
 {
     let boost_until = Arc::new(Mutex::new(Some(Instant::now() + MDNS_BOOST_WINDOW)));
     let trigger_now = Arc::new(AtomicBool::new(false));
@@ -1353,14 +1479,24 @@ where
                     }
                 };
 
+            let mut sched = MdnsDiscoveryState::new(Instant::now());
+
             // Immediate announcement + `_carplay-ctrl` query at t=0 (only when idle/allowed)
-            if is_idle() {
+            let init_idle = is_idle();
+            if init_idle {
                 send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
                 send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+                if sched.allow_trace(true) {
+                    on_trace(&format_mdns_trace_tx(
+                        "init",
+                        true,
+                        true,
+                        sock_v4.is_some(),
+                        sock_v6.is_some(),
+                    ));
+                }
             }
             on_announced(&info);
-
-            let mut sched = MdnsDiscoveryState::new(Instant::now());
 
             let nl_sock = open_netlink_route_monitor();
             let mut nl_buf = [0u8; 4096];
@@ -1391,14 +1527,41 @@ where
                             *g = Some(min_until);
                         }
                     }
-                    if sched.on_trigger(now, is_idle()) {
+                    let idle = is_idle();
+                    let fire = sched.on_trigger(now, idle);
+                    if sched.allow_trace(idle) {
+                        on_trace(&format_mdns_trace_trigger(
+                            sock_v4.is_some(),
+                            sock_v6.is_some(),
+                        ));
+                    }
+                    if fire {
                         send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
                         send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+                        if sched.allow_trace(idle) {
+                            on_trace(&format_mdns_trace_tx(
+                                "trigger",
+                                true,
+                                true,
+                                sock_v4.is_some(),
+                                sock_v6.is_some(),
+                            ));
+                        }
                     }
-                } else if refresh_query_now.swap(false, Ordering::SeqCst)
-                    && sched.on_stale_peer_refresh(now, is_idle())
-                {
-                    send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+                } else if refresh_query_now.swap(false, Ordering::SeqCst) {
+                    let idle = is_idle();
+                    if sched.on_stale_peer_refresh(now, idle) {
+                        send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+                        if sched.allow_trace(idle) {
+                            on_trace(&format_mdns_trace_tx(
+                                "stale_refresh",
+                                false,
+                                true,
+                                sock_v4.is_some(),
+                                sock_v6.is_some(),
+                            ));
+                        }
+                    }
                 }
 
                 let boosted = boost_until
@@ -1470,13 +1633,26 @@ where
                 }
                 if nl_wake.neighbor_active {
                     let now_nl = Instant::now();
-                    let fire_nl = {
+                    let idle = is_idle();
+                    let outcome = {
                         let mut g = boost_until.lock().unwrap_or_else(|e| e.into_inner());
-                        sched.on_neighbor_active(now_nl, is_idle(), &mut g)
+                        sched.on_neighbor_active_outcome(now_nl, idle, &mut g)
                     };
-                    if fire_nl {
+                    if sched.allow_trace(idle) {
+                        on_trace(&format_mdns_trace_neigh_active(outcome));
+                    }
+                    if outcome.fired() {
                         send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
                         send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+                        if sched.allow_trace(idle) {
+                            on_trace(&format_mdns_trace_tx(
+                                "neigh",
+                                true,
+                                true,
+                                sock_v4.is_some(),
+                                sock_v6.is_some(),
+                            ));
+                        }
                     }
                 }
 
@@ -1485,23 +1661,36 @@ where
                     while let Ok((n, peer)) = s.recv_from(&mut buf) {
                         let pkt = &buf[..n];
                         if let Some(want_uc) = parse_relevant_query(pkt, &cfg) {
-                            if is_idle() {
+                            let idle = is_idle();
+                            if idle {
                                 let resp = build_airplay_response(&cfg, cur_ipv4, cur_ipv6, false);
                                 let dst = if want_uc { peer } else { mcast_v6 };
                                 let _ = s.send_to(&resp, dst);
+                                if sched.allow_trace(true) {
+                                    on_trace(&format_mdns_trace_rx_query("v6", want_uc));
+                                }
                             }
                         } else if let Some(ctrl) = peer_cache.ingest(pkt, Some(peer.ip())) {
                             // Peer discovered: immediately stop multicast bursting & boost so TCP
                             // `/ctrl-int/1/connect` never contends with multicast TX queues, while
                             // sending 1 immediate `_airplay._tcp` announce (throttled >= 1 s).
+                            let idle = is_idle();
                             let do_announce = {
                                 let mut g = boost_until.lock().unwrap_or_else(|e| e.into_inner());
-                                sched.on_ctrl_peer_discovered(Instant::now(), is_idle(), &mut g)
+                                sched.on_ctrl_peer_discovered(Instant::now(), idle, &mut g)
                             };
                             if do_announce {
                                 send_announce(
                                     &sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false,
                                 );
+                            }
+                            if sched.allow_trace(idle) {
+                                on_trace(&format_mdns_trace_rx_ctrl_peer(
+                                    "v6",
+                                    ctrl.port,
+                                    ctrl.addrs.len(),
+                                    do_announce,
+                                ));
                             }
                             on_ctrl_peer(ctrl);
                         }
@@ -1512,20 +1701,33 @@ where
                     while let Ok((n, peer)) = s.recv_from(&mut buf) {
                         let pkt = &buf[..n];
                         if let Some(want_uc) = parse_relevant_query(pkt, &cfg) {
-                            if is_idle() {
+                            let idle = is_idle();
+                            if idle {
                                 let resp = build_airplay_response(&cfg, cur_ipv4, cur_ipv6, false);
                                 let dst = if want_uc { peer } else { mcast_v4 };
                                 let _ = s.send_to(&resp, dst);
+                                if sched.allow_trace(true) {
+                                    on_trace(&format_mdns_trace_rx_query("v4", want_uc));
+                                }
                             }
                         } else if let Some(ctrl) = peer_cache.ingest(pkt, Some(peer.ip())) {
+                            let idle = is_idle();
                             let do_announce = {
                                 let mut g = boost_until.lock().unwrap_or_else(|e| e.into_inner());
-                                sched.on_ctrl_peer_discovered(Instant::now(), is_idle(), &mut g)
+                                sched.on_ctrl_peer_discovered(Instant::now(), idle, &mut g)
                             };
                             if do_announce {
                                 send_announce(
                                     &sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false,
                                 );
+                            }
+                            if sched.allow_trace(idle) {
+                                on_trace(&format_mdns_trace_rx_ctrl_peer(
+                                    "v4",
+                                    ctrl.port,
+                                    ctrl.addrs.len(),
+                                    do_announce,
+                                ));
                             }
                             on_ctrl_peer(ctrl);
                         }
@@ -1570,6 +1772,15 @@ where
                         if is_idle() {
                             send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
                             send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+                            if sched.allow_trace(true) {
+                                on_trace(&format_mdns_trace_tx(
+                                    "init",
+                                    true,
+                                    true,
+                                    sock_v4.is_some(),
+                                    sock_v6.is_some(),
+                                ));
+                            }
                         }
                         on_announced(&fresh);
                     }
@@ -1583,12 +1794,24 @@ where
                     .ok()
                     .and_then(|g| *g)
                     .is_some_and(|until| now_tick < until);
-                let action = sched.poll_periodic(now_tick, is_idle(), boosted_now);
+                let idle_tick = is_idle();
+                let action = sched.poll_periodic(now_tick, idle_tick, boosted_now);
                 if action.send_announce {
                     send_announce(&sock_v4, &sock_v6, cur_ipv4, cur_ipv6, mcast_v6, false);
                 }
                 if action.send_ctrl_query {
                     send_ctrl_query(&sock_v4, &sock_v6, mcast_v6);
+                }
+                if let Some(kind) = action.kind.as_trace_kind()
+                    && sched.allow_trace(idle_tick)
+                {
+                    on_trace(&format_mdns_trace_tx(
+                        kind,
+                        action.send_announce,
+                        action.send_ctrl_query,
+                        sock_v4.is_some(),
+                        sock_v6.is_some(),
+                    ));
                 }
 
                 if last_reannounce.elapsed() >= Duration::from_secs(30) {
@@ -1993,6 +2216,7 @@ mod tests {
             MdnsPeriodicAction {
                 send_announce: true,
                 send_ctrl_query: true,
+                kind: MdnsPeriodicKind::Burst150,
             }
         );
         assert_eq!(
@@ -2004,6 +2228,7 @@ mod tests {
             MdnsPeriodicAction {
                 send_announce: true,
                 send_ctrl_query: true,
+                kind: MdnsPeriodicKind::Burst500,
             }
         );
         assert_eq!(sched.burst_idx, MDNS_BURST_SCHEDULE_MS.len());
@@ -2018,6 +2243,7 @@ mod tests {
             MdnsPeriodicAction {
                 send_announce: true,
                 send_ctrl_query: true,
+                kind: MdnsPeriodicKind::Boosted,
             }
         );
 
@@ -2072,6 +2298,7 @@ mod tests {
             MdnsPeriodicAction {
                 send_announce: false,
                 send_ctrl_query: true,
+                kind: MdnsPeriodicKind::Steady,
             }
         );
 
@@ -2136,5 +2363,103 @@ mod tests {
         assert!(!sched.on_stale_peer_refresh(t_ref0 + Duration::from_millis(2019), true));
         // Once 2 s cooldown elapses, a follow-up stale refresh is permitted
         assert!(sched.on_stale_peer_refresh(t_ref0 + Duration::from_millis(2020), true));
+    }
+
+    #[test]
+    fn mdns_trace_is_strictly_idle_only_capped_at_24_and_resets_per_cycle() {
+        let t0 = Instant::now();
+        let mut sched = MdnsDiscoveryState::new(t0);
+        let mut boost_until = None;
+
+        // 1) Non-idle (!idle) MUST NEVER emit any trace lines and MUST NOT consume budget
+        assert!(!sched.allow_trace(false));
+        assert_eq!(sched.trace_emitted(), 0);
+        assert_eq!(
+            sched.on_neighbor_active_outcome(t0, false, &mut boost_until),
+            MdnsNeighborOutcome::Busy
+        );
+        assert_eq!(
+            format_mdns_trace_neigh_active(MdnsNeighborOutcome::Busy),
+            "ev=neigh_active fired=false reason=busy"
+        );
+
+        // 2) Idle neighbor decisions cover ok, cooldown, and discovered cleanly
+        assert_eq!(
+            sched.on_neighbor_active_outcome(t0, true, &mut boost_until),
+            MdnsNeighborOutcome::Fired
+        );
+        assert_eq!(
+            format_mdns_trace_neigh_active(MdnsNeighborOutcome::Fired),
+            "ev=neigh_active fired=true reason=ok"
+        );
+        assert_eq!(
+            sched.on_neighbor_active_outcome(
+                t0 + Duration::from_millis(500),
+                true,
+                &mut boost_until
+            ),
+            MdnsNeighborOutcome::Cooldown
+        );
+        assert_eq!(
+            format_mdns_trace_neigh_active(MdnsNeighborOutcome::Cooldown),
+            "ev=neigh_active fired=false reason=cooldown"
+        );
+        assert!(sched.on_ctrl_peer_discovered(t0 + Duration::from_secs(1), true, &mut boost_until));
+        assert_eq!(
+            sched.on_neighbor_active_outcome(t0 + Duration::from_secs(5), true, &mut boost_until),
+            MdnsNeighborOutcome::Discovered
+        );
+        assert_eq!(
+            format_mdns_trace_neigh_active(MdnsNeighborOutcome::Discovered),
+            "ev=neigh_active fired=false reason=discovered"
+        );
+
+        // 3) Per-cycle 24-line hard cap enforced; resets cleanly on trigger, clear_cache, goodbye
+        for _ in 0..MDNS_TRACE_MAX_PER_CYCLE {
+            assert!(sched.allow_trace(true));
+        }
+        assert_eq!(sched.trace_emitted(), MDNS_TRACE_MAX_PER_CYCLE);
+        assert!(!sched.allow_trace(true));
+
+        assert!(sched.on_trigger(t0 + Duration::from_secs(6), true));
+        assert_eq!(sched.trace_emitted(), 0);
+        assert!(sched.allow_trace(true));
+
+        sched.on_clear_cache();
+        assert_eq!(sched.trace_emitted(), 0);
+        assert!(sched.allow_trace(true));
+
+        sched.on_goodbye();
+        assert_eq!(sched.trace_emitted(), 0);
+        assert!(sched.allow_trace(true));
+
+        // 4) Exact wire trace formatters & periodic trace kind filter (Steady omitted!)
+        assert_eq!(
+            format_mdns_trace_trigger(true, false),
+            "ev=trigger v4=true v6=false"
+        );
+        assert_eq!(
+            format_mdns_trace_tx("burst_150", true, true, true, true),
+            "ev=tx kind=burst_150 announce=true query=true v4=true v6=true"
+        );
+        assert_eq!(
+            format_mdns_trace_rx_query("v6", true),
+            "ev=rx_query ver=v6 uc=true"
+        );
+        assert_eq!(
+            format_mdns_trace_rx_ctrl_peer("v4", 51234, 2, true),
+            "ev=rx_ctrl_peer ver=v4 port=51234 addrs=2 announced=true"
+        );
+        assert_eq!(
+            MdnsPeriodicKind::Burst150.as_trace_kind(),
+            Some("burst_150")
+        );
+        assert_eq!(
+            MdnsPeriodicKind::Burst500.as_trace_kind(),
+            Some("burst_500")
+        );
+        assert_eq!(MdnsPeriodicKind::Boosted.as_trace_kind(), Some("boosted"));
+        assert_eq!(MdnsPeriodicKind::Steady.as_trace_kind(), None);
+        assert_eq!(MdnsPeriodicKind::None.as_trace_kind(), None);
     }
 }

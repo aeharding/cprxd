@@ -2,7 +2,9 @@
 //! Clean-room AirPlay CarPlay RTSP/1.0 Control Server (`docs/WIRE_SPEC.md` §§7–8).
 
 use crate::bplist::{self, Plist};
-use crate::events::{EventPriority, ReverseEventSender, spawn_reverse_event_channel};
+use crate::events::{
+    EventPriority, EventTelemetryCallback, ReverseEventSender, spawn_reverse_event_channel,
+};
 use crate::info::{AccessoryInfoConfig, build_info_plist, encode_airplay_txt_record};
 use crate::rtsp_wire::{
     RtspConn, RtspRequest, RtspResponse, SessionLiveness, SessionLivenessSnapshot,
@@ -298,6 +300,8 @@ pub trait RtspCallbacks: Send + Sync + 'static {
     fn on_log_warn(&self, msg: &str) {
         self.on_log_info(msg);
     }
+    /// Always-on Reverse Event TCP channel telemetry (`HID_EVENT_CADENCE`, `HID_SLOW_ACK`).
+    fn on_event_telemetry(&self, _tag: &str, _detail: &str) {}
 }
 
 /// Active session handle for external commands (Continuity `DisconnectSession`, `SendLocation`, etc.).
@@ -1340,6 +1344,9 @@ fn handle_setup(
         .and_then(Plist::as_u64)
         .unwrap_or(0) as u16;
 
+    let cb_ev = Arc::clone(cb);
+    let on_event_log: EventTelemetryCallback =
+        Arc::new(move |tag, detail| cb_ev.on_event_telemetry(tag, detail));
     let event_port = match spawn_reverse_event_channel(
         secret,
         cb.ev_ac_vo(),
@@ -1347,6 +1354,7 @@ fn handle_setup(
         Arc::clone(sess_stop),
         Arc::clone(liveness),
         cb.hid_ack_wake(),
+        Some(on_event_log),
     ) {
         Ok((p, tx)) => {
             session_ctl.set_event_tx(tx.clone());

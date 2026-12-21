@@ -568,4 +568,69 @@ mod tests {
         assert_eq!(pkt.session_id, 0x0B);
         assert_eq!(pkt.payload, vec![0x40, 0x40, 0x00, 0x06, 0xAA, 0x00]);
     }
+
+    #[test]
+    fn unacked_count_clears_on_pure_9b_ctrl_ack_and_wraps_u8_seq() {
+        let mut acc = Iap2Link::new(0xFE);
+        let _ = acc.start_detect();
+        let _ = acc.on_item(ParsedLinkItem::Detect);
+        assert_eq!(acc.unacked_count(), 1); // SYN seq=0xFE
+
+        let peer_syn_ack = LinkPacket {
+            control: CTRL_SYN | CTRL_ACK,
+            seq: 0x20,
+            ack: 0xFE,
+            session_id: 0,
+            payload: LinkSyncPayload::default().encode(),
+        };
+        let _ = acc.on_item(ParsedLinkItem::Packet(peer_syn_ack));
+        assert_eq!(acc.phase(), LinkPhase::Open);
+        assert_eq!(acc.unacked_count(), 0);
+
+        // Send 0x5703-like control payload at seq=0xFF, then a second at wrapped seq=0x00
+        let _ = acc.send_control_payload(&[0x40, 0x40, 0x00, 0x06, 0x57, 0x03]);
+        assert_eq!(acc.unacked_count(), 1);
+        // Stale duplicate ACK for previous seq=0xFE must NOT clear seq=0xFF
+        let stale_ack = LinkPacket {
+            control: CTRL_ACK,
+            seq: 0x20,
+            ack: 0xFE,
+            session_id: 0,
+            payload: Vec::new(),
+        };
+        let stale_raw = stale_ack.encode();
+        assert_eq!(stale_raw.len(), 9);
+        let _ = acc.on_item(ParsedLinkItem::Packet(
+            LinkPacket::decode(&stale_raw).unwrap(),
+        ));
+        assert_eq!(acc.unacked_count(), 1);
+
+        // Pure 9-byte CTRL_ACK for seq=0xFF clears unacked_count to 0
+        let ack_ff = LinkPacket {
+            control: CTRL_ACK,
+            seq: 0x20,
+            ack: 0xFF,
+            session_id: 0,
+            payload: Vec::new(),
+        };
+        let _ = acc.on_item(ParsedLinkItem::Packet(
+            LinkPacket::decode(&ack_ff.encode()).unwrap(),
+        ));
+        assert_eq!(acc.unacked_count(), 0);
+
+        // Wraparound seq=0x00 -> pure ACK(0x00) clears cleanly
+        let _ = acc.send_control_payload(&[0x40, 0x40, 0x00, 0x06, 0x57, 0x03]);
+        assert_eq!(acc.unacked_count(), 1);
+        let ack_00 = LinkPacket {
+            control: CTRL_ACK,
+            seq: 0x20,
+            ack: 0x00,
+            session_id: 0,
+            payload: Vec::new(),
+        };
+        let _ = acc.on_item(ParsedLinkItem::Packet(
+            LinkPacket::decode(&ack_00.encode()).unwrap(),
+        ));
+        assert_eq!(acc.unacked_count(), 0);
+    }
 }
