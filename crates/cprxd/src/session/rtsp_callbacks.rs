@@ -304,6 +304,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             *g = device_name.clone();
         }
         self.state.clear_logged_modes();
+        self.state.reset_route_guidance_log();
         self.state.mark_hid_session_reset();
         self.state.location_active.store(false, Ordering::SeqCst);
         if let Ok(mut g) = self.state.location_mask.lock() {
@@ -402,6 +403,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             *g = None;
         }
         self.state.clear_logged_modes();
+        self.state.reset_route_guidance_log();
         self.state.clear_active_session_peer();
         let was_loc_active = self.state.location_active.swap(false, Ordering::SeqCst);
         if let Ok(mut g) = self.state.location_mask.lock() {
@@ -808,14 +810,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                     });
             }
             Iap2Event::RouteGuidance(rg) => {
-                let route_state = match rg.route_state {
-                    1 => CarPlayRouteState::Active,
-                    2 => CarPlayRouteState::Rerouting,
-                    3 => CarPlayRouteState::Arrived,
-                    4 => CarPlayRouteState::Paused,
-                    5 => CarPlayRouteState::Cancelled,
-                    _ => CarPlayRouteState::NotSet,
-                };
+                let route_state = map_iap2_route_state(rg.route_state);
                 let distance_units = rg.distance_units.map(|u| match u {
                     0 => DistanceUnits::Kilometers,
                     1 => DistanceUnits::Miles,
@@ -823,22 +818,87 @@ impl RtspCallbacks for DaemonRtspCallbacks {
                     3 => DistanceUnits::Yards,
                     _ => DistanceUnits::Feet,
                 });
-                let maneuver = map_iap2_maneuver(rg.maneuver_type.unwrap_or(0), rg.exit_number);
+                let maneuver = map_iap2_maneuver(
+                    rg.maneuver_type.unwrap_or(0),
+                    rg.exit_number,
+                    rg.driving_side_left,
+                );
+                let guidance = CarPlayRouteGuidance {
+                    route_state,
+                    maneuver,
+                    distance_to_maneuver_m: rg.distance_m,
+                    distance_units,
+                    road_name: rg.road_name,
+                    current_road_name: rg.current_road,
+                    destination_name: rg.destination,
+                    speed_limit_kph: None,
+                    eta_seconds: rg.eta_seconds,
+                    distance_display: rg.distance_display,
+                    maneuver_state: rg.maneuver_state,
+                    driving_side_left: rg.driving_side_left,
+                    junction_type: rg.junction_type,
+                    junction_exit_angle_deg: rg.junction_exit_angle_deg,
+                    maneuver_raw_code: rg.maneuver_type,
+                };
+                let (should_log, include_raw) = self.state.should_log_route_guidance(
+                    guidance.route_state,
+                    guidance.maneuver,
+                    guidance.maneuver_raw_code,
+                    guidance.junction_exit_angle_deg,
+                    guidance.road_name.as_deref(),
+                    guidance.current_road_name.as_deref(),
+                );
+                if should_log {
+                    let raw_suffix = if include_raw {
+                        format!(" raw=[{}]", format_raw_param_summary(&rg.raw_param_summary))
+                    } else {
+                        String::new()
+                    };
+                    cprx_life!(
+                        "ROUTE_GUIDANCE_RX",
+                        "msg=0x{:04x} state={:?} mstate={:?} idx={:?} maneuver={:?} raw_code={:?} dist_m={:?} dist_str={:?} units={:?} angle={:?} lhd={:?} jtype={:?} road={:?} cur={:?}{raw_suffix}",
+                        rg.raw_msg_id,
+                        guidance.route_state,
+                        guidance.maneuver_state,
+                        rg.active_maneuver_index,
+                        guidance.maneuver,
+                        guidance.maneuver_raw_code,
+                        guidance.distance_to_maneuver_m,
+                        guidance.distance_display,
+                        guidance.distance_units,
+                        guidance.junction_exit_angle_deg,
+                        guidance.driving_side_left,
+                        guidance.junction_type,
+                        guidance.road_name,
+                        guidance.current_road_name
+                    );
+                }
                 self.state
                     .continuity_out
-                    .push(ContinuityEvent::RouteGuidance {
-                        guidance: CarPlayRouteGuidance {
-                            route_state,
-                            maneuver,
-                            distance_to_maneuver_m: rg.distance_m,
-                            distance_units,
-                            road_name: rg.road_name,
-                            current_road_name: rg.current_road,
-                            destination_name: rg.destination,
-                            speed_limit_kph: None,
-                            eta_seconds: rg.eta_seconds,
-                        },
-                    });
+                    .push(ContinuityEvent::RouteGuidance { guidance });
+            }
+            Iap2Event::RouteGuidanceManeuverCached {
+                index,
+                active_index,
+                maneuver_type,
+                raw_param_summary,
+            } => {
+                if self.state.should_log_cached_route_maneuver() {
+                    let raw = format_raw_param_summary(&raw_param_summary);
+                    cprx_life!(
+                        "ROUTE_GUIDANCE_RX",
+                        "msg=0x5202 cached_only=true idx={index} active_idx={active_index:?} raw_code={maneuver_type:?} raw=[{raw}]"
+                    );
+                }
+            }
+            Iap2Event::UnhandledMessage {
+                msg_id,
+                param_summary,
+            } => {
+                if self.state.should_log_unhandled_iap2_msg(msg_id) {
+                    let raw = format_raw_param_summary(&param_summary);
+                    cprx_life!("WIFI_IAP2_UNHANDLED", "msg_id=0x{msg_id:04x} raw=[{raw}]");
+                }
             }
             Iap2Event::CallState(cs) => {
                 let status = match cs.status {
@@ -886,31 +946,58 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 }
 
-fn map_iap2_maneuver(code: u16, exit_number: Option<u8>) -> CarPlayManeuverType {
+fn format_raw_param_summary(params: &[(u16, usize)]) -> String {
+    let parts: Vec<String> = params
+        .iter()
+        .map(|(id, len)| format!("0x{id:04x}:{len}"))
+        .collect();
+    parts.join(",")
+}
+
+pub(super) fn map_iap2_route_state(state: u8) -> CarPlayRouteState {
+    match state {
+        1 | 6 => CarPlayRouteState::Active,
+        2 => CarPlayRouteState::Arrived,
+        3..=5 => CarPlayRouteState::Rerouting,
+        _ => CarPlayRouteState::NotSet,
+    }
+}
+
+pub(super) fn map_iap2_maneuver(
+    code: u16,
+    exit_number: Option<u8>,
+    driving_side_left: Option<bool>,
+) -> CarPlayManeuverType {
     match code {
         0 => CarPlayManeuverType::NoTurn,
         1 | 20 => CarPlayManeuverType::Left,
         2 | 21 => CarPlayManeuverType::Right,
-        4 | 18 | 19 | 26 => CarPlayManeuverType::UTurnLeft,
+        3 | 5 | 11 | 15..=17 => CarPlayManeuverType::Straight,
+        4 | 18 | 19 | 26 => {
+            if driving_side_left == Some(true) {
+                CarPlayManeuverType::UTurnRight
+            } else {
+                CarPlayManeuverType::UTurnLeft
+            }
+        }
         6 | 7 => CarPlayManeuverType::RoundaboutExit {
             exit_number: exit_number.unwrap_or(1).max(1),
         },
-        8 | 22 => CarPlayManeuverType::OffRampLeft,
-        9 | 53 => CarPlayManeuverType::MergeRight,
+        8 | 23 => CarPlayManeuverType::OffRampRight,
+        9 => CarPlayManeuverType::MergeRight,
         10 | 12 | 27 => CarPlayManeuverType::Arrive,
-        13 => CarPlayManeuverType::KeepLeft,
-        14 => CarPlayManeuverType::KeepRight,
-        23 => CarPlayManeuverType::OffRampRight,
+        13 | 52 => CarPlayManeuverType::KeepLeft,
+        14 | 51 | 53 => CarPlayManeuverType::KeepRight,
+        22 => CarPlayManeuverType::OffRampLeft,
         24 => CarPlayManeuverType::ArriveLeft,
         25 => CarPlayManeuverType::ArriveRight,
         28..=46 => CarPlayManeuverType::RoundaboutExit {
-            exit_number: exit_number.unwrap_or((code - 27) as u8).max(1),
+            exit_number: (code - 27) as u8,
         },
         47 => CarPlayManeuverType::SharpLeft,
         48 => CarPlayManeuverType::SharpRight,
         49 => CarPlayManeuverType::SlightLeft,
         50 => CarPlayManeuverType::SlightRight,
-        52 => CarPlayManeuverType::MergeLeft,
         _ => CarPlayManeuverType::Straight,
     }
 }

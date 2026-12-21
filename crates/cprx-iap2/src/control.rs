@@ -39,6 +39,12 @@ pub const MSG_START_ROUTE_GUIDANCE: u16 = 0x5200;
 pub const MSG_ROUTE_GUIDANCE_UPDATE: u16 = 0x5201;
 pub const MSG_ROUTE_GUIDANCE_MANEUVER: u16 = 0x5202;
 pub const MSG_STOP_ROUTE_GUIDANCE: u16 = 0x5203;
+/// ComponentID declared in `0x001E RouteGuidanceDisplayComponent` and sent in `0x5200`/`0x5203`.
+pub const ROUTE_GUIDANCE_COMPONENT_ID: u16 = 5001;
+/// Hard cap on cached `0x5202 RouteGuidanceManeuverUpdate` entries per active route.
+pub const MAX_ROUTE_GUIDANCE_MANEUVER_CACHE: usize = 64;
+/// Maximum number of `(param_id, byte_len)` entries included in wire diagnostic summaries.
+pub const MAX_RAW_PARAM_SUMMARY: usize = 20;
 
 // Telephony Call State
 pub const MSG_START_CALL_STATE: u16 = 0x4154;
@@ -72,6 +78,18 @@ impl CsmMessage {
     }
 
     pub fn push_u16(&mut self, param_id: u16, v: u16) {
+        self.params.push((param_id, v.to_be_bytes().to_vec()));
+    }
+
+    pub fn push_i16(&mut self, param_id: u16, v: i16) {
+        self.params.push((param_id, v.to_be_bytes().to_vec()));
+    }
+
+    pub fn push_u32(&mut self, param_id: u16, v: u32) {
+        self.params.push((param_id, v.to_be_bytes().to_vec()));
+    }
+
+    pub fn push_u64(&mut self, param_id: u16, v: u64) {
         self.params.push((param_id, v.to_be_bytes().to_vec()));
     }
 
@@ -181,6 +199,80 @@ impl CsmMessage {
             None
         }
     }
+
+    /// Reads an unsigned big-endian integer encoded as 1, 2, 4, or 8 bytes.
+    pub fn find_u64_flex(&self, param_id: u16) -> Option<u64> {
+        let b = self.find(param_id)?;
+        match b.len() {
+            8 => Some(u64::from_be_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ])),
+            4 => Some(u64::from(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))),
+            2 => Some(u64::from(u16::from_be_bytes([b[0], b[1]]))),
+            1 => Some(u64::from(b[0])),
+            _ => None,
+        }
+    }
+
+    /// Reads a `u16` encoded as either 2 bytes (big-endian) or 1 byte.
+    pub fn find_u16_flex(&self, param_id: u16) -> Option<u16> {
+        let b = self.find(param_id)?;
+        match b.len() {
+            2 => Some(u16::from_be_bytes([b[0], b[1]])),
+            1 => Some(u16::from(b[0])),
+            _ => None,
+        }
+    }
+
+    /// Reads a signed `i16` encoded as either 2 bytes (big-endian) or 1 signed byte.
+    pub fn find_i16_flex(&self, param_id: u16) -> Option<i16> {
+        let b = self.find(param_id)?;
+        match b.len() {
+            2 => Some(i16::from_be_bytes([b[0], b[1]])),
+            1 => Some(i16::from(b[0] as i8)),
+            _ => None,
+        }
+    }
+
+    /// Extracts all big-endian `u16` values across repeated `param_id` entries AND/OR packed
+    /// multi-`u16` parameter payloads (`len >= 2 && len % 2 == 0`).
+    pub fn find_all_u16_list(&self, param_id: u16) -> Vec<u16> {
+        let mut out = Vec::new();
+        for (id, v) in &self.params {
+            if *id == param_id && v.len() >= 2 && v.len().is_multiple_of(2) {
+                for chunk in v.as_chunks::<2>().0 {
+                    out.push(u16::from_be_bytes(*chunk));
+                }
+            }
+        }
+        out
+    }
+
+    /// Returns up to [`MAX_RAW_PARAM_SUMMARY`] `(param_id, byte_len)` pairs for wire diagnostics.
+    pub fn param_summary(&self) -> Vec<(u16, usize)> {
+        self.params
+            .iter()
+            .take(MAX_RAW_PARAM_SUMMARY)
+            .map(|(id, v)| (*id, v.len()))
+            .collect()
+    }
+}
+
+fn non_empty_str(s: String) -> Option<String> {
+    if s.is_empty() { None } else { Some(s) }
+}
+
+/// Best-effort extraction of a positive integer exit number from `0x000C ExitInfo`
+/// (e.g. `"2"`, `"Exit 3"`, `"3rd exit"` -> `Some(2|3)`), returning `None` for non-numeric names.
+fn parse_exit_number_from_info(info: &str) -> Option<u8> {
+    let bytes = info.as_bytes();
+    let start = bytes.iter().position(|b| b.is_ascii_digit())?;
+    let end = bytes[start..]
+        .iter()
+        .position(|b| !b.is_ascii_digit())
+        .map_or(bytes.len(), |rel| start + rel);
+    let parsed = info[start..end].parse::<u8>().ok()?;
+    (parsed >= 1).then_some(parsed)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -215,17 +307,50 @@ pub struct LocationMask {
     pub gphdt: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RouteGuidanceManeuverEntry {
+    pub index: u16,
+    pub description: Option<String>,
+    pub maneuver_type: Option<u16>,
+    pub after_maneuver_road_name: Option<String>,
+    pub distance_between_m: Option<u32>,
+    pub distance_between_display: Option<String>,
+    pub distance_between_units: Option<u8>,
+    pub driving_side_left: Option<bool>,
+    pub junction_type: Option<u8>,
+    pub junction_exit_angle_deg: Option<i16>,
+    pub exit_info: Option<String>,
+    pub exit_number: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RouteGuidanceUpdateData {
     pub route_state: u8,
+    pub maneuver_state: Option<u8>,
     pub current_road: Option<String>,
     pub destination: Option<String>,
-    pub distance_m: Option<u32>,
-    pub distance_units: Option<u8>,
+    pub estimated_time_of_arrival: Option<u64>,
     pub eta_seconds: Option<u32>,
+    pub distance_remaining_m: Option<u32>,
+    pub distance_remaining_display: Option<String>,
+    pub distance_remaining_units: Option<u8>,
+    pub distance_m: Option<u32>,
+    pub distance_display: Option<String>,
+    pub distance_units: Option<u8>,
+    pub active_maneuver_index: Option<u16>,
+    pub maneuver_count: Option<u16>,
+    pub source_name: Option<String>,
+    pub source_supports_route_guidance: Option<bool>,
     pub maneuver_type: Option<u16>,
+    pub maneuver_description: Option<String>,
+    pub exit_info: Option<String>,
     pub exit_number: Option<u8>,
     pub road_name: Option<String>,
+    pub driving_side_left: Option<bool>,
+    pub junction_type: Option<u8>,
+    pub junction_exit_angle_deg: Option<i16>,
+    pub raw_msg_id: u16,
+    pub raw_param_summary: Vec<(u16, usize)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -249,14 +374,29 @@ pub enum Iap2Event {
         mask: LocationMask,
         raw_param_ids: Vec<u16>,
     },
-    RouteGuidance(RouteGuidanceUpdateData),
+    RouteGuidance(Box<RouteGuidanceUpdateData>),
+    /// Emitted when `0x5202` caches a non-active maneuver index (for bounded wire diagnostics
+    /// without pushing a redundant `ContinuityEvent::RouteGuidance` IPC event).
+    RouteGuidanceManeuverCached {
+        index: u16,
+        active_index: Option<u16>,
+        maneuver_type: Option<u16>,
+        raw_param_summary: Vec<(u16, usize)>,
+    },
     CallState(CallStateUpdateData),
+    /// Emitted when an unrecognized iAP2 Control Session message ID arrives.
+    UnhandledMessage {
+        msg_id: u16,
+        param_summary: Vec<(u16, usize)>,
+    },
 }
 
 /// Stateful iAP2 Control Session handler for both BT bootstrap and Wi-Fi CarPlay sessions.
 pub struct Iap2ControlSession {
     cfg: Iap2SessionConfig,
     last_guidance: RouteGuidanceUpdateData,
+    maneuver_cache: Vec<RouteGuidanceManeuverEntry>,
+    active_maneuver_index: Option<u16>,
     last_wifi_creds_sent: Option<Instant>,
 }
 
@@ -264,19 +404,66 @@ impl Iap2ControlSession {
     pub fn new(cfg: Iap2SessionConfig) -> Self {
         Self {
             cfg,
-            last_guidance: RouteGuidanceUpdateData {
-                route_state: 0,
-                current_road: None,
-                destination: None,
-                distance_m: None,
-                distance_units: None,
-                eta_seconds: None,
-                maneuver_type: None,
-                exit_number: None,
-                road_name: None,
-            },
+            last_guidance: RouteGuidanceUpdateData::default(),
+            maneuver_cache: Vec::new(),
+            active_maneuver_index: None,
             last_wifi_creds_sent: None,
         }
+    }
+
+    /// Builds `StartRouteGuidanceUpdates` (`0x5200`) with required `0x0000 ComponentID`.
+    pub fn build_start_route_guidance() -> CsmMessage {
+        let mut msg = CsmMessage::new(MSG_START_ROUTE_GUIDANCE);
+        msg.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+        msg
+    }
+
+    /// Builds `StopRouteGuidanceUpdates` (`0x5203`) with required `0x0000 ComponentID`.
+    pub fn build_stop_route_guidance() -> CsmMessage {
+        let mut msg = CsmMessage::new(MSG_STOP_ROUTE_GUIDANCE);
+        msg.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+        msg
+    }
+
+    fn clear_active_maneuver_fields(&mut self) {
+        self.last_guidance.maneuver_type = None;
+        self.last_guidance.maneuver_description = None;
+        self.last_guidance.exit_info = None;
+        self.last_guidance.exit_number = None;
+        self.last_guidance.road_name = None;
+        self.last_guidance.driving_side_left = None;
+        self.last_guidance.junction_type = None;
+        self.last_guidance.junction_exit_angle_deg = None;
+    }
+
+    fn clear_route_guidance_on_no_route(&mut self) {
+        self.maneuver_cache.clear();
+        self.active_maneuver_index = None;
+        self.last_guidance.route_state = 0;
+        self.last_guidance.maneuver_state = None;
+        self.last_guidance.destination = None;
+        self.last_guidance.estimated_time_of_arrival = None;
+        self.last_guidance.eta_seconds = None;
+        self.last_guidance.distance_remaining_m = None;
+        self.last_guidance.distance_remaining_display = None;
+        self.last_guidance.distance_remaining_units = None;
+        self.last_guidance.distance_m = None;
+        self.last_guidance.distance_display = None;
+        self.last_guidance.distance_units = None;
+        self.last_guidance.active_maneuver_index = None;
+        self.last_guidance.maneuver_count = None;
+        self.clear_active_maneuver_fields();
+    }
+
+    fn apply_maneuver_entry(&mut self, entry: &RouteGuidanceManeuverEntry) {
+        self.last_guidance.maneuver_type = entry.maneuver_type;
+        self.last_guidance.road_name = entry.after_maneuver_road_name.clone();
+        self.last_guidance.maneuver_description = entry.description.clone();
+        self.last_guidance.driving_side_left = entry.driving_side_left;
+        self.last_guidance.junction_type = entry.junction_type;
+        self.last_guidance.junction_exit_angle_deg = entry.junction_exit_angle_deg;
+        self.last_guidance.exit_info = entry.exit_info.clone();
+        self.last_guidance.exit_number = entry.exit_number;
     }
 
     /// Processes an incoming Control Session payload and returns `(outbound_csm_frames, events)`.
@@ -319,7 +506,7 @@ impl Iap2ControlSession {
                 events.push(Iap2Event::Identified);
                 if self.cfg.mode == Iap2TransportMode::WifiInSession {
                     if self.cfg.enable_route_guidance {
-                        out.push(CsmMessage::new(MSG_START_ROUTE_GUIDANCE).encode());
+                        out.push(Self::build_start_route_guidance().encode());
                     }
                     if self.cfg.enable_call_state {
                         out.push(CsmMessage::new(MSG_START_CALL_STATE).encode());
@@ -379,39 +566,142 @@ impl Iap2ControlSession {
                 });
             }
             MSG_ROUTE_GUIDANCE_UPDATE => {
+                let raw_param_summary = msg.param_summary();
                 if let Some(st) = msg.find_u8(0x0001) {
-                    self.last_guidance.route_state = st;
+                    if st == 0 {
+                        self.clear_route_guidance_on_no_route();
+                    } else {
+                        self.last_guidance.route_state = st;
+                    }
                 }
-                if let Some(road) = msg.find_str(0x0002) {
-                    self.last_guidance.current_road = Some(road);
+                if let Some(ms) = msg.find_u8(0x0002) {
+                    self.last_guidance.maneuver_state = Some(ms);
                 }
-                if let Some(dest) = msg.find_str(0x0003) {
-                    self.last_guidance.destination = Some(dest);
+                if let Some(road) = msg.find_str(0x0003) {
+                    self.last_guidance.current_road = non_empty_str(road);
                 }
-                if let Some(eta) = msg.find_u32(0x0004) {
-                    self.last_guidance.eta_seconds = Some(eta);
+                if let Some(dest) = msg.find_str(0x0004) {
+                    self.last_guidance.destination = non_empty_str(dest);
                 }
-                if let Some(dist) = msg.find_u32(0x0006) {
-                    self.last_guidance.distance_m = Some(dist);
+                if let Some(eta_ts) = msg.find_u64_flex(0x0005) {
+                    self.last_guidance.estimated_time_of_arrival = Some(eta_ts);
                 }
-                if let Some(units) = msg.find_u8(0x0008) {
+                if let Some(eta_rem) = msg.find_u64_flex(0x0006) {
+                    self.last_guidance.eta_seconds = Some(eta_rem.min(u64::from(u32::MAX)) as u32);
+                }
+                if let Some(dist_rem) = msg.find_u64_flex(0x0007) {
+                    self.last_guidance.distance_remaining_m =
+                        Some(dist_rem.min(u64::from(u32::MAX)) as u32);
+                }
+                if let Some(dist_rem_str) = msg.find_str(0x0008) {
+                    self.last_guidance.distance_remaining_display = non_empty_str(dist_rem_str);
+                }
+                if let Some(dist_rem_units) = msg.find_u8(0x0009) {
+                    self.last_guidance.distance_remaining_units = Some(dist_rem_units);
+                }
+                if let Some(dist_next) = msg.find_u64_flex(0x000A) {
+                    self.last_guidance.distance_m = Some(dist_next.min(u64::from(u32::MAX)) as u32);
+                }
+                if let Some(dist_str) = msg.find_str(0x000B) {
+                    self.last_guidance.distance_display = non_empty_str(dist_str);
+                }
+                if let Some(units) = msg.find_u8(0x000C) {
                     self.last_guidance.distance_units = Some(units);
                 }
-                events.push(Iap2Event::RouteGuidance(self.last_guidance.clone()));
+                if self.last_guidance.route_state != 0 && msg.find(0x000D).is_some() {
+                    let list = msg.find_all_u16_list(0x000D);
+                    let prev_active = self.active_maneuver_index;
+                    let new_active = list.first().copied();
+                    self.active_maneuver_index = new_active;
+                    self.last_guidance.active_maneuver_index = new_active;
+                    if let Some(idx) = new_active {
+                        if let Some(entry) =
+                            self.maneuver_cache.iter().find(|e| e.index == idx).cloned()
+                        {
+                            self.apply_maneuver_entry(&entry);
+                        } else if prev_active != Some(idx) {
+                            self.clear_active_maneuver_fields();
+                        }
+                    } else {
+                        self.clear_active_maneuver_fields();
+                    }
+                }
+                if let Some(cnt) = msg.find_u16_flex(0x000E) {
+                    self.last_guidance.maneuver_count = Some(cnt);
+                }
+                if let Some(src) = msg.find_str(0x0010) {
+                    self.last_guidance.source_name = non_empty_str(src);
+                }
+                if let Some(sup) = msg.find_u8(0x0011) {
+                    self.last_guidance.source_supports_route_guidance = Some(sup != 0);
+                }
+                self.last_guidance.raw_msg_id = MSG_ROUTE_GUIDANCE_UPDATE;
+                self.last_guidance.raw_param_summary = raw_param_summary;
+                events.push(Iap2Event::RouteGuidance(Box::new(
+                    self.last_guidance.clone(),
+                )));
             }
             MSG_ROUTE_GUIDANCE_MANEUVER => {
-                if let Some(mt) = msg.find_u8(0x0003) {
-                    self.last_guidance.maneuver_type = Some(u16::from(mt));
-                } else if let Some(mt) = msg.find_u16(0x0003) {
-                    self.last_guidance.maneuver_type = Some(mt);
+                let raw_param_summary = msg.param_summary();
+                let index = msg.find_u16_flex(0x0001).unwrap_or(0);
+                let exit_info = msg.find_str(0x000C).and_then(non_empty_str);
+                let exit_number = exit_info.as_deref().and_then(parse_exit_number_from_info);
+                let driving_side_left = msg.find_u8(0x0008).and_then(|v| match v {
+                    0 => Some(false),
+                    1 => Some(true),
+                    _ => None,
+                });
+                let entry = RouteGuidanceManeuverEntry {
+                    index,
+                    description: msg.find_str(0x0002).and_then(non_empty_str),
+                    maneuver_type: msg.find_u16_flex(0x0003),
+                    after_maneuver_road_name: msg.find_str(0x0004).and_then(non_empty_str),
+                    distance_between_m: msg
+                        .find_u64_flex(0x0005)
+                        .map(|v| v.min(u64::from(u32::MAX)) as u32),
+                    distance_between_display: msg.find_str(0x0006).and_then(non_empty_str),
+                    distance_between_units: msg.find_u8(0x0007),
+                    driving_side_left,
+                    junction_type: msg.find_u8(0x0009),
+                    junction_exit_angle_deg: msg.find_i16_flex(0x000B),
+                    exit_info,
+                    exit_number,
+                };
+                let is_active = self.active_maneuver_index == Some(index)
+                    || (self.active_maneuver_index.is_none() && index == 0);
+                let mtype = entry.maneuver_type;
+                if let Some(slot) = self.maneuver_cache.iter_mut().find(|e| e.index == index) {
+                    *slot = entry.clone();
+                } else {
+                    if self.maneuver_cache.len() >= MAX_ROUTE_GUIDANCE_MANEUVER_CACHE
+                        && let Some(evict_pos) = self
+                            .maneuver_cache
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, e)| Some(e.index) != self.active_maneuver_index)
+                            .min_by_key(|(_, e)| e.index)
+                            .map(|(pos, _)| pos)
+                            .or_else(|| (!self.maneuver_cache.is_empty()).then_some(0))
+                    {
+                        self.maneuver_cache.swap_remove(evict_pos);
+                    }
+                    self.maneuver_cache.push(entry.clone());
                 }
-                if let Some(road) = msg.find_str(0x0004) {
-                    self.last_guidance.road_name = Some(road);
+                if is_active {
+                    self.apply_maneuver_entry(&entry);
+                    self.last_guidance.raw_msg_id = MSG_ROUTE_GUIDANCE_MANEUVER;
+                    self.last_guidance.raw_param_summary = raw_param_summary;
+                    events.push(Iap2Event::RouteGuidance(Box::new(
+                        self.last_guidance.clone(),
+                    )));
+                } else {
+                    events.push(Iap2Event::RouteGuidanceManeuverCached {
+                        index,
+                        active_index: self.active_maneuver_index,
+                        maneuver_type: mtype,
+                        raw_param_summary,
+                    });
                 }
-                if let Some(exit) = msg.find_u8(0x0007) {
-                    self.last_guidance.exit_number = Some(exit);
-                }
-                events.push(Iap2Event::RouteGuidance(self.last_guidance.clone()));
             }
             MSG_CALL_STATE_UPDATE => {
                 let status = msg.find_u8(0x0002).unwrap_or(0);
@@ -424,7 +714,12 @@ impl Iap2ControlSession {
                 };
                 events.push(Iap2Event::CallState(data));
             }
-            _ => {}
+            other_id => {
+                events.push(Iap2Event::UnhandledMessage {
+                    msg_id: other_id,
+                    param_summary: msg.param_summary(),
+                });
+            }
         }
 
         Ok((out, events))
@@ -530,7 +825,7 @@ impl Iap2ControlSession {
             if self.cfg.enable_route_guidance {
                 // 0x001E (30) RouteGuidanceDisplayComponent
                 let rg_group = vec![
-                    (0x0000, 5001u16.to_be_bytes().to_vec()),
+                    (0x0000, ROUTE_GUIDANCE_COMPONENT_ID.to_be_bytes().to_vec()),
                     (0x0001, b"HUD\0".to_vec()),
                     (0x0002, 48u16.to_be_bytes().to_vec()),
                     (0x0003, 48u16.to_be_bytes().to_vec()),
@@ -740,6 +1035,263 @@ mod tests {
                 active: false,
                 mask: LocationMask::default(),
                 raw_param_ids: Vec::new(),
+            }]
+        );
+    }
+
+    #[test]
+    fn start_route_guidance_includes_component_id_5001_after_identification_accepted() {
+        let mfi = MockMfiProvider::new(vec![0x30; 128], vec![0xAA; 128]);
+        let cfg = Iap2SessionConfig {
+            mode: Iap2TransportMode::WifiInSession,
+            name: "CarPlay".into(),
+            model: "cprxd-1".into(),
+            manufacturer: "cprxd".into(),
+            serial: "CP00112233".into(),
+            firmware_version: "0.1.0".into(),
+            hardware_version: "1.0".into(),
+            bt_mac: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            wifi_bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+            wifi_ssid: "CarPlay-AP".into(),
+            wifi_passphrase: "test-passphrase-123".into(),
+            wifi_channel: 11,
+            enable_location: true,
+            enable_route_guidance: true,
+            enable_call_state: true,
+        };
+        let mut sess = Iap2ControlSession::new(cfg);
+
+        // 1) IdentificationInformation declares 0x001E RouteGuidanceDisplayComponent with ID 5001
+        let (id_out, _) = sess
+            .handle_message(&CsmMessage::new(MSG_START_IDENTIFICATION).encode(), &mfi)
+            .unwrap();
+        let id_msg = CsmMessage::decode(&id_out[0]).unwrap();
+        let rg_group = id_msg
+            .find(0x001E)
+            .expect("0x001E RouteGuidanceDisplayComponent must be declared");
+        // First sub-param inside 0x001E group: [len=0x0006][id=0x0000][val=5001u16 BE]
+        assert_eq!(&rg_group[0..6], &[0x00, 0x06, 0x00, 0x00, 0x13, 0x89]);
+
+        // 2) IdentificationAccepted sends 0x5200 WITH required ComponentID 0x0000 = 5001u16
+        let (acc_out, evs) = sess
+            .handle_message(&CsmMessage::new(MSG_IDENTIFICATION_ACCEPTED).encode(), &mfi)
+            .unwrap();
+        assert_eq!(evs, vec![Iap2Event::Identified]);
+        assert_eq!(acc_out.len(), 2);
+        let start_rg = CsmMessage::decode(&acc_out[0]).unwrap();
+        assert_eq!(start_rg.msg_id, MSG_START_ROUTE_GUIDANCE);
+        assert_eq!(start_rg.find_u16(0x0000), Some(ROUTE_GUIDANCE_COMPONENT_ID));
+        let start_call = CsmMessage::decode(&acc_out[1]).unwrap();
+        assert_eq!(start_call.msg_id, MSG_START_CALL_STATE);
+
+        // 3) Helper build_stop_route_guidance encodes 0x5203 with ComponentID 0x0000 = 5001u16
+        let stop_rg =
+            CsmMessage::decode(&Iap2ControlSession::build_stop_route_guidance().encode()).unwrap();
+        assert_eq!(stop_rg.msg_id, MSG_STOP_ROUTE_GUIDANCE);
+        assert_eq!(stop_rg.find_u16(0x0000), Some(ROUTE_GUIDANCE_COMPONENT_ID));
+    }
+
+    #[test]
+    fn route_guidance_0x5201_and_indexed_0x5202_cache_roundtrip_and_no_route_clear() {
+        let mfi = MockMfiProvider::new(vec![0x30; 128], vec![0xAA; 128]);
+        let cfg = Iap2SessionConfig {
+            mode: Iap2TransportMode::WifiInSession,
+            name: "CarPlay".into(),
+            model: "cprxd-1".into(),
+            manufacturer: "cprxd".into(),
+            serial: "CP00112233".into(),
+            firmware_version: "0.1.0".into(),
+            hardware_version: "1.0".into(),
+            bt_mac: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            wifi_bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+            wifi_ssid: "CarPlay-AP".into(),
+            wifi_passphrase: "test-passphrase-123".into(),
+            wifi_channel: 11,
+            enable_location: true,
+            enable_route_guidance: true,
+            enable_call_state: false,
+        };
+        let mut sess = Iap2ControlSession::new(cfg);
+
+        // 1) Initial 0x5201 with u64 ETA/distance, repeated 0x000D selecting maneuver index 0
+        let mut upd0 = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+        upd0.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+        upd0.push_u8(0x0001, 1); // RouteSet
+        upd0.push_u8(0x0002, 2); // Prepare
+        upd0.push_cstr(0x0003, "Oak Ave");
+        upd0.push_cstr(0x0004, "Airport");
+        upd0.push_u64(0x0005, 1_765_318_800);
+        upd0.push_u64(0x0006, 900); // TimeRemainingToDestination (u64)
+        upd0.push_u64(0x0007, 12_400); // DistanceRemaining (u64)
+        upd0.push_cstr(0x0008, "12.4 km");
+        upd0.push_u8(0x0009, 0);
+        upd0.push_u64(0x000A, 350); // DistanceRemainingToNextManeuver (u64)
+        upd0.push_cstr(0x000B, "350 m");
+        upd0.push_u8(0x000C, 2); // Meters
+        upd0.push_u16(0x000D, 0); // repeated 0x000D: first active index = 0
+        upd0.push_u16(0x000D, 1);
+        upd0.push_u16(0x000E, 2);
+        upd0.push_cstr(0x0010, "Maps");
+        upd0.push_u8(0x0011, 1);
+
+        let (_, evs0) = sess.handle_message(&upd0.encode(), &mfi).unwrap();
+        assert_eq!(evs0.len(), 1);
+        let Iap2Event::RouteGuidance(rg0) = &evs0[0] else {
+            panic!("expected RouteGuidance");
+        };
+        assert_eq!(rg0.route_state, 1);
+        assert_eq!(rg0.maneuver_state, Some(2));
+        assert_eq!(rg0.current_road.as_deref(), Some("Oak Ave"));
+        assert_eq!(rg0.destination.as_deref(), Some("Airport"));
+        assert_eq!(rg0.estimated_time_of_arrival, Some(1_765_318_800));
+        assert_eq!(rg0.eta_seconds, Some(900));
+        assert_eq!(rg0.distance_remaining_m, Some(12_400));
+        assert_eq!(rg0.distance_remaining_display.as_deref(), Some("12.4 km"));
+        assert_eq!(rg0.distance_remaining_units, Some(0));
+        assert_eq!(rg0.distance_m, Some(350));
+        assert_eq!(rg0.distance_display.as_deref(), Some("350 m"));
+        assert_eq!(rg0.distance_units, Some(2));
+        assert_eq!(rg0.active_maneuver_index, Some(0));
+        assert_eq!(rg0.maneuver_count, Some(2));
+        assert_eq!(rg0.source_name.as_deref(), Some("Maps"));
+        assert_eq!(rg0.source_supports_route_guidance, Some(true));
+        assert_eq!(rg0.raw_msg_id, MSG_ROUTE_GUIDANCE_UPDATE);
+        assert!(!rg0.raw_param_summary.is_empty());
+
+        // 2) 0x5202 for active index 0 -> updates live guidance and emits RouteGuidance!
+        //    Verify 0x0007 (DistanceBetweenManeuverDisplayUnits=4) is NOT misread as exit_number!
+        let mut man0 = CsmMessage::new(MSG_ROUTE_GUIDANCE_MANEUVER);
+        man0.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+        man0.push_u16(0x0001, 0);
+        man0.push_cstr(0x0002, "Turn left onto Main St");
+        man0.push_u8(0x0003, 1); // Left
+        man0.push_cstr(0x0004, "Main St");
+        man0.push_u32(0x0005, 500);
+        man0.push_cstr(0x0006, "500 ft");
+        man0.push_u8(0x0007, 4); // Feet — MUST NOT become exit_number!
+        man0.push_u8(0x0008, 0); // Right-hand driving -> driving_side_left=false
+        man0.push_u8(0x0009, 0); // Intersection
+
+        let (_, evs_m0) = sess.handle_message(&man0.encode(), &mfi).unwrap();
+        let Iap2Event::RouteGuidance(rg_m0) = &evs_m0[0] else {
+            panic!("expected RouteGuidance on active index 0");
+        };
+        assert_eq!(rg_m0.maneuver_type, Some(1));
+        assert_eq!(rg_m0.road_name.as_deref(), Some("Main St"));
+        assert_eq!(
+            rg_m0.maneuver_description.as_deref(),
+            Some("Turn left onto Main St")
+        );
+        assert_eq!(rg_m0.driving_side_left, Some(false));
+        assert_eq!(rg_m0.junction_type, Some(0));
+        assert_eq!(rg_m0.exit_number, None);
+        assert_eq!(rg_m0.distance_m, Some(350)); // live countdown preserved
+
+        // 3) 0x5202 for future non-active index 1 (roundabout, LHD, negative signed i16 angle -90,
+        //    ExitInfo="Exit 2") -> cached quietly without clobbering active index 0!
+        let mut man1 = CsmMessage::new(MSG_ROUTE_GUIDANCE_MANEUVER);
+        man1.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+        man1.push_u16(0x0001, 1);
+        man1.push_cstr(0x0002, "Take the 2nd exit onto Elm St");
+        man1.push_u16(0x0003, 29); // RoundaboutExit2
+        man1.push_cstr(0x0004, "Elm St");
+        man1.push_u8(0x0008, 1); // Left-hand driving -> driving_side_left=true
+        man1.push_u8(0x0009, 1); // Roundabout
+        man1.push_i16(0x000B, -90); // negative signed i16 angle
+        man1.push_cstr(0x000C, "Exit 2");
+
+        let (_, evs_m1) = sess.handle_message(&man1.encode(), &mfi).unwrap();
+        assert!(matches!(
+            &evs_m1[0],
+            Iap2Event::RouteGuidanceManeuverCached {
+                index: 1,
+                active_index: Some(0),
+                maneuver_type: Some(29),
+                ..
+            }
+        ));
+
+        // 4) 0x5201 with packed 4-byte 0x000D selecting [1, 2] + u32 distance activates cached index 1!
+        let mut upd1 = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+        upd1.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+        upd1.push_u8(0x0001, 1);
+        upd1.push_u8(0x0002, 3); // Execute
+        upd1.push_u32(0x000A, 120); // u32 width
+        upd1.push_cstr(0x000B, "120 m");
+        upd1.push_u8(0x000C, 2);
+        upd1.push_u16_list(0x000D, &[1, 2]); // single packed multi-u16 param
+
+        let (_, evs1) = sess.handle_message(&upd1.encode(), &mfi).unwrap();
+        let Iap2Event::RouteGuidance(rg1) = &evs1[0] else {
+            panic!("expected RouteGuidance selecting index 1");
+        };
+        assert_eq!(rg1.active_maneuver_index, Some(1));
+        assert_eq!(rg1.maneuver_state, Some(3));
+        assert_eq!(rg1.distance_m, Some(120));
+        assert_eq!(rg1.distance_display.as_deref(), Some("120 m"));
+        assert_eq!(rg1.maneuver_type, Some(29));
+        assert_eq!(rg1.road_name.as_deref(), Some("Elm St"));
+        assert_eq!(rg1.driving_side_left, Some(true));
+        assert_eq!(rg1.junction_type, Some(1));
+        assert_eq!(rg1.junction_exit_angle_deg, Some(-90));
+        assert_eq!(rg1.exit_info.as_deref(), Some("Exit 2"));
+        assert_eq!(rg1.exit_number, Some(2));
+
+        // 5) 1-byte signed angle (-45i8) also decodes cleanly via find_i16_flex
+        let mut man1_i8 = CsmMessage::new(MSG_ROUTE_GUIDANCE_MANEUVER);
+        man1_i8.push_u16(0x0001, 1);
+        man1_i8.push_u8(0x0003, 6);
+        man1_i8.push_u8(0x000B, (-45i8) as u8);
+        man1_i8.push_cstr(0x000C, "North"); // non-numeric ExitInfo -> exit_number=None
+        let (_, evs_i8) = sess.handle_message(&man1_i8.encode(), &mfi).unwrap();
+        let Iap2Event::RouteGuidance(rg_i8) = &evs_i8[0] else {
+            panic!("expected RouteGuidance");
+        };
+        assert_eq!(rg_i8.junction_exit_angle_deg, Some(-45));
+        assert_eq!(rg_i8.exit_info.as_deref(), Some("North"));
+        assert_eq!(rg_i8.exit_number, None);
+
+        // 6) NoRouteSet (0x0001 = 0) clears maneuver cache and all stale route/maneuver fields!
+        let mut clear_upd = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+        clear_upd.push_u16(0x0000, ROUTE_GUIDANCE_COMPONENT_ID);
+        clear_upd.push_u8(0x0001, 0); // NoRouteSet
+        let (_, evs_clr) = sess.handle_message(&clear_upd.encode(), &mfi).unwrap();
+        let Iap2Event::RouteGuidance(rg_clr) = &evs_clr[0] else {
+            panic!("expected RouteGuidance on NoRouteSet");
+        };
+        assert_eq!(rg_clr.route_state, 0);
+        assert_eq!(rg_clr.active_maneuver_index, None);
+        assert_eq!(rg_clr.distance_m, None);
+        assert_eq!(rg_clr.distance_display, None);
+        assert_eq!(rg_clr.maneuver_type, None);
+        assert_eq!(rg_clr.road_name, None);
+        assert_eq!(rg_clr.exit_number, None);
+        assert_eq!(rg_clr.junction_type, None);
+        assert_eq!(rg_clr.junction_exit_angle_deg, None);
+        assert_eq!(rg_clr.driving_side_left, None);
+        assert_eq!(rg_clr.maneuver_description, None);
+
+        // Selecting index 0 on a brand-new route MUST NOT resurrect cleared prior-trip index 0!
+        let mut new_trip = CsmMessage::new(MSG_ROUTE_GUIDANCE_UPDATE);
+        new_trip.push_u8(0x0001, 1);
+        new_trip.push_u16(0x000D, 0);
+        let (_, evs_new) = sess.handle_message(&new_trip.encode(), &mfi).unwrap();
+        let Iap2Event::RouteGuidance(rg_new) = &evs_new[0] else {
+            panic!("expected RouteGuidance");
+        };
+        assert_eq!(rg_new.maneuver_type, None);
+        assert_eq!(rg_new.road_name, None);
+
+        // 7) Unknown msg_id emits UnhandledMessage with bounded param summary
+        let mut unk = CsmMessage::new(0x5999);
+        unk.push_u16(0x0000, 1234);
+        unk.push_u8(0x0005, 7);
+        let (_, evs_unk) = sess.handle_message(&unk.encode(), &mfi).unwrap();
+        assert_eq!(
+            evs_unk,
+            vec![Iap2Event::UnhandledMessage {
+                msg_id: 0x5999,
+                param_summary: vec![(0x0000, 2), (0x0005, 1)],
             }]
         );
     }

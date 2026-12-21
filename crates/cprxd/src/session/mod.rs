@@ -23,8 +23,9 @@ use self::location::{LocationForwarder, format_nmea_kinds};
 use self::phone_time::PhoneTimeTracker;
 use crate::config::EnvConfig;
 use crate::ipc::{
-    ContinuityCommand, ContinuityEvent, Entity, ModeChangeRequest, ModeTransferType,
-    PhoneTimeSample, ResourceTransfer, SpeechMode, TimeObservationSource,
+    CarPlayManeuverType, CarPlayRouteState, ContinuityCommand, ContinuityEvent, Entity,
+    ModeChangeRequest, ModeTransferType, PhoneTimeSample, ResourceTransfer, SpeechMode,
+    TimeObservationSource,
 };
 use crate::log;
 use crate::oem_icons::ValidatedOemIcon;
@@ -49,8 +50,80 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 type InfoCacheEntry = ((bool, String, String, String, u32), Arc<[u8]>);
+type RouteGuidanceLogSig = (
+    CarPlayRouteState,
+    CarPlayManeuverType,
+    Option<u16>,
+    Option<i16>,
+    Option<String>,
+    Option<String>,
+);
 #[cfg(test)]
 type LocationTxHook = Arc<dyn Fn(&[u8]) -> Result<(), &'static str> + Send + Sync>;
+
+const ROUTE_GUIDANCE_INITIAL_RAW_FRAMES: u32 = 8;
+const ROUTE_GUIDANCE_LOG_MIN_INTERVAL: Duration = Duration::from_secs(2);
+const MAX_TRACKED_UNHANDLED_IAP2_MSGS: usize = 64;
+
+#[derive(Debug, Default)]
+pub(super) struct RouteGuidanceLogState {
+    frames_seen: u32,
+    last_logged_at: Option<Instant>,
+    last_sig: Option<RouteGuidanceLogSig>,
+    unhandled_msg_ids: Vec<u16>,
+}
+
+impl RouteGuidanceLogState {
+    fn reset(&mut self) {
+        self.frames_seen = 0;
+        self.last_logged_at = None;
+        self.last_sig = None;
+        self.unhandled_msg_ids.clear();
+    }
+
+    /// Returns `(should_log, include_raw_summary)`:
+    /// - First 8 frames of each session ALWAYS log including `raw=[...]`.
+    /// - Subsequent frames log on state/maneuver/angle/road transition OR every `>= 2.0 s`.
+    fn on_route_guidance(&mut self, now: Instant, sig: RouteGuidanceLogSig) -> (bool, bool) {
+        self.frames_seen = self.frames_seen.saturating_add(1);
+        let in_initial = self.frames_seen <= ROUTE_GUIDANCE_INITIAL_RAW_FRAMES;
+        let changed = self.last_sig.as_ref() != Some(&sig);
+        let periodic = self
+            .last_logged_at
+            .is_none_or(|t| now.saturating_duration_since(t) >= ROUTE_GUIDANCE_LOG_MIN_INTERVAL);
+        if in_initial || changed || periodic {
+            self.last_logged_at = Some(now);
+            self.last_sig = Some(sig);
+            (true, in_initial)
+        } else {
+            false_pair()
+        }
+    }
+
+    fn on_cached_maneuver(&mut self) -> bool {
+        if self.frames_seen < ROUTE_GUIDANCE_INITIAL_RAW_FRAMES {
+            self.frames_seen = self.frames_seen.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    fn on_unhandled_msg(&mut self, msg_id: u16) -> bool {
+        if self.unhandled_msg_ids.contains(&msg_id)
+            || self.unhandled_msg_ids.len() >= MAX_TRACKED_UNHANDLED_IAP2_MSGS
+        {
+            return false;
+        }
+        self.unhandled_msg_ids.push(msg_id);
+        true
+    }
+}
+
+#[inline]
+fn false_pair() -> (bool, bool) {
+    (false, false)
+}
 
 pub const DEFAULT_PAIRING_MODE_TIMEOUT: Duration = Duration::from_secs(180);
 /// Authorization window after a fresh Bluetooth iAP2 `AclConnected` / `WifiCredentialsSent`
@@ -445,6 +518,7 @@ pub struct SharedRuntimeState {
     last_suppress_log: Mutex<Option<Instant>>,
     live_device_name: Mutex<Option<String>>,
     last_logged_modes: Mutex<Option<WireModesState>>,
+    route_guidance_log: Mutex<RouteGuidanceLogState>,
     phone_time: Mutex<PhoneTimeTracker>,
     mfi_provider: Mutex<Option<Arc<dyn cprx_mfi::MfiProvider>>>,
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
@@ -537,6 +611,7 @@ impl SharedRuntimeState {
             last_suppress_log: Mutex::new(None),
             live_device_name: Mutex::new(None),
             last_logged_modes: Mutex::new(None),
+            route_guidance_log: Mutex::new(RouteGuidanceLogState::default()),
             phone_time: Mutex::new(PhoneTimeTracker::default()),
             mfi_provider: Mutex::new(None),
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
@@ -568,6 +643,49 @@ impl SharedRuntimeState {
         if let Ok(mut g) = self.last_logged_modes.lock() {
             *g = None;
         }
+    }
+
+    pub(super) fn reset_route_guidance_log(&self) {
+        if let Ok(mut g) = self.route_guidance_log.lock() {
+            g.reset();
+        }
+    }
+
+    pub(super) fn should_log_route_guidance(
+        &self,
+        route_state: CarPlayRouteState,
+        maneuver: CarPlayManeuverType,
+        maneuver_raw_code: Option<u16>,
+        junction_exit_angle_deg: Option<i16>,
+        road_name: Option<&str>,
+        current_road_name: Option<&str>,
+    ) -> (bool, bool) {
+        let sig = (
+            route_state,
+            maneuver,
+            maneuver_raw_code,
+            junction_exit_angle_deg,
+            road_name.map(str::to_string),
+            current_road_name.map(str::to_string),
+        );
+        self.route_guidance_log
+            .lock()
+            .map(|mut g| g.on_route_guidance(Instant::now(), sig))
+            .unwrap_or((false, false))
+    }
+
+    pub(super) fn should_log_cached_route_maneuver(&self) -> bool {
+        self.route_guidance_log
+            .lock()
+            .map(|mut g| g.on_cached_maneuver())
+            .unwrap_or(false)
+    }
+
+    pub(super) fn should_log_unhandled_iap2_msg(&self, msg_id: u16) -> bool {
+        self.route_guidance_log
+            .lock()
+            .map(|mut g| g.on_unhandled_msg(msg_id))
+            .unwrap_or(false)
     }
 
     /// Lock-free fast-path retry to persist `mfi-cert.bin` once storage transitions from

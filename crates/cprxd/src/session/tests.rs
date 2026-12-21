@@ -3359,3 +3359,349 @@ fn post_creds_coex_off_reboosts_mdns_when_idle_and_respects_active_or_suppressed
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn route_guidance_maps_all_maneuvers_0_to_53_route_states_and_backward_compat_json_and_logs() {
+    use super::rtsp_callbacks::{map_iap2_maneuver, map_iap2_route_state};
+    use crate::ipc::{
+        CarPlayManeuverType, CarPlayRouteGuidance, CarPlayRouteState, ContinuityEvent,
+        DistanceUnits,
+    };
+    use cprx_iap2::control::{
+        Iap2Event, MSG_ROUTE_GUIDANCE_MANEUVER, MSG_ROUTE_GUIDANCE_UPDATE, RouteGuidanceUpdateData,
+    };
+
+    // 1) RouteState mapping (0..=6)
+    assert_eq!(map_iap2_route_state(0), CarPlayRouteState::NotSet);
+    assert_eq!(map_iap2_route_state(1), CarPlayRouteState::Active);
+    assert_eq!(map_iap2_route_state(2), CarPlayRouteState::Arrived);
+    assert_eq!(map_iap2_route_state(3), CarPlayRouteState::Rerouting);
+    assert_eq!(map_iap2_route_state(4), CarPlayRouteState::Rerouting);
+    assert_eq!(map_iap2_route_state(5), CarPlayRouteState::Rerouting);
+    assert_eq!(map_iap2_route_state(6), CarPlayRouteState::Active);
+    assert_eq!(map_iap2_route_state(99), CarPlayRouteState::NotSet);
+
+    // 2) Full Apple iAP2 ManeuverType (0..=53) mapping incl. LHD U-turn & RoundaboutExit 1..=19
+    assert_eq!(
+        map_iap2_maneuver(0, None, None),
+        CarPlayManeuverType::NoTurn
+    );
+    for c in [1u16, 20] {
+        assert_eq!(map_iap2_maneuver(c, None, None), CarPlayManeuverType::Left);
+    }
+    for c in [2u16, 21] {
+        assert_eq!(map_iap2_maneuver(c, None, None), CarPlayManeuverType::Right);
+    }
+    for c in [3u16, 5, 11, 15, 16, 17] {
+        assert_eq!(
+            map_iap2_maneuver(c, None, None),
+            CarPlayManeuverType::Straight
+        );
+    }
+    for c in [4u16, 18, 19, 26] {
+        assert_eq!(
+            map_iap2_maneuver(c, None, Some(false)),
+            CarPlayManeuverType::UTurnLeft
+        );
+        assert_eq!(
+            map_iap2_maneuver(c, None, None),
+            CarPlayManeuverType::UTurnLeft
+        );
+        assert_eq!(
+            map_iap2_maneuver(c, None, Some(true)),
+            CarPlayManeuverType::UTurnRight
+        );
+    }
+    for c in [6u16, 7] {
+        assert_eq!(
+            map_iap2_maneuver(c, None, None),
+            CarPlayManeuverType::RoundaboutExit { exit_number: 1 }
+        );
+        assert_eq!(
+            map_iap2_maneuver(c, Some(0), None),
+            CarPlayManeuverType::RoundaboutExit { exit_number: 1 }
+        );
+        assert_eq!(
+            map_iap2_maneuver(c, Some(3), None),
+            CarPlayManeuverType::RoundaboutExit { exit_number: 3 }
+        );
+    }
+    assert_eq!(
+        map_iap2_maneuver(8, None, None),
+        CarPlayManeuverType::OffRampRight
+    );
+    assert_eq!(
+        map_iap2_maneuver(9, None, None),
+        CarPlayManeuverType::MergeRight
+    );
+    for c in [10u16, 12, 27] {
+        assert_eq!(
+            map_iap2_maneuver(c, None, None),
+            CarPlayManeuverType::Arrive
+        );
+    }
+    assert_eq!(
+        map_iap2_maneuver(13, None, None),
+        CarPlayManeuverType::KeepLeft
+    );
+    assert_eq!(
+        map_iap2_maneuver(14, None, None),
+        CarPlayManeuverType::KeepRight
+    );
+    assert_eq!(
+        map_iap2_maneuver(22, None, None),
+        CarPlayManeuverType::OffRampLeft
+    );
+    assert_eq!(
+        map_iap2_maneuver(23, None, None),
+        CarPlayManeuverType::OffRampRight
+    );
+    assert_eq!(
+        map_iap2_maneuver(24, None, None),
+        CarPlayManeuverType::ArriveLeft
+    );
+    assert_eq!(
+        map_iap2_maneuver(25, None, None),
+        CarPlayManeuverType::ArriveRight
+    );
+    for code in 28u16..=46 {
+        assert_eq!(
+            map_iap2_maneuver(code, Some(99), None),
+            CarPlayManeuverType::RoundaboutExit {
+                exit_number: (code - 27) as u8,
+            },
+            "code {code} must always map directly to RoundaboutExit {}",
+            code - 27
+        );
+    }
+    assert_eq!(
+        map_iap2_maneuver(47, None, None),
+        CarPlayManeuverType::SharpLeft
+    );
+    assert_eq!(
+        map_iap2_maneuver(48, None, None),
+        CarPlayManeuverType::SharpRight
+    );
+    assert_eq!(
+        map_iap2_maneuver(49, None, None),
+        CarPlayManeuverType::SlightLeft
+    );
+    assert_eq!(
+        map_iap2_maneuver(50, None, None),
+        CarPlayManeuverType::SlightRight
+    );
+    assert_eq!(
+        map_iap2_maneuver(51, None, None),
+        CarPlayManeuverType::KeepRight
+    );
+    assert_eq!(
+        map_iap2_maneuver(52, None, None),
+        CarPlayManeuverType::KeepLeft
+    );
+    assert_eq!(
+        map_iap2_maneuver(53, None, None),
+        CarPlayManeuverType::KeepRight
+    );
+
+    // 3) CarPlayRouteGuidance backward-compatible JSON round-trip (legacy JSON omits all 6 new fields)
+    let legacy_json = r#"{"route_state":"active","maneuver":{"kind":"left"},"distance_to_maneuver_m":200,"distance_units":"meters","road_name":"Main St"}"#;
+    let decoded_legacy: CarPlayRouteGuidance = serde_json::from_str(legacy_json).unwrap();
+    assert_eq!(decoded_legacy.route_state, CarPlayRouteState::Active);
+    assert_eq!(decoded_legacy.maneuver, CarPlayManeuverType::Left);
+    assert_eq!(decoded_legacy.distance_display, None);
+    assert_eq!(decoded_legacy.maneuver_state, None);
+    assert_eq!(decoded_legacy.driving_side_left, None);
+    assert_eq!(decoded_legacy.junction_type, None);
+    assert_eq!(decoded_legacy.junction_exit_angle_deg, None);
+    assert_eq!(decoded_legacy.maneuver_raw_code, None);
+    let reencoded_legacy = serde_json::to_string(&decoded_legacy).unwrap();
+    assert!(!reencoded_legacy.contains("distance_display"));
+    assert!(!reencoded_legacy.contains("maneuver_raw_code"));
+
+    let rich = CarPlayRouteGuidance {
+        route_state: CarPlayRouteState::Active,
+        maneuver: CarPlayManeuverType::RoundaboutExit { exit_number: 2 },
+        distance_to_maneuver_m: Some(150),
+        distance_units: Some(DistanceUnits::Meters),
+        road_name: Some("Elm St".into()),
+        current_road_name: Some("Oak Ave".into()),
+        destination_name: Some("Airport".into()),
+        speed_limit_kph: None,
+        eta_seconds: Some(600),
+        distance_display: Some("150 m".into()),
+        maneuver_state: Some(3),
+        driving_side_left: Some(true),
+        junction_type: Some(1),
+        junction_exit_angle_deg: Some(-90),
+        maneuver_raw_code: Some(29),
+    };
+    let rich_json = serde_json::to_string(&rich).unwrap();
+    let rich_dec: CarPlayRouteGuidance = serde_json::from_str(&rich_json).unwrap();
+    assert_eq!(rich_dec, rich);
+
+    // 4) Live wire diagnostics (ROUTE_GUIDANCE_RX + WIFI_IAP2_UNHANDLED) & IPC forwarding
+    let dir = std::env::temp_dir().join(format!(
+        "cprxd-route-guidance-cb-{}-{}",
+        std::process::id(),
+        log::mono_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.bt_coex_mode = BtCoexMode::None;
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    let stop = Arc::new(AtomicBool::new(false));
+    let store = Arc::new(Mutex::new(
+        PairingStore::load_or_init(&cfg.homekit_path).unwrap(),
+    ));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::clone(&stop),
+        "02:11:22:33:44:56".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x56],
+        "02:11:22:33:44:55".into(),
+        [2, 0x11, 0x22, 0x33, 0x44, 0x55],
+        store,
+        ActiveSessionControl::new(),
+    );
+    let cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+
+    cb.on_wifi_iap2_event(Iap2Event::RouteGuidance(Box::new(
+        RouteGuidanceUpdateData {
+            route_state: 1,
+            maneuver_state: Some(2),
+            current_road: Some("Oak Ave".into()),
+            destination: Some("Airport".into()),
+            eta_seconds: Some(600),
+            distance_m: Some(150),
+            distance_display: Some("150 m".into()),
+            distance_units: Some(2),
+            active_maneuver_index: Some(1),
+            maneuver_type: Some(29),
+            road_name: Some("Elm St".into()),
+            driving_side_left: Some(true),
+            junction_type: Some(1),
+            junction_exit_angle_deg: Some(-90),
+            raw_msg_id: MSG_ROUTE_GUIDANCE_UPDATE,
+            raw_param_summary: vec![(0x0001, 1), (0x000A, 8), (0x000D, 2)],
+            ..Default::default()
+        },
+    )));
+    // Cached non-active maneuver logs wire diagnostics during initial 8 frames without emitting IPC
+    cb.on_wifi_iap2_event(Iap2Event::RouteGuidanceManeuverCached {
+        index: 2,
+        active_index: Some(1),
+        maneuver_type: Some(47),
+        raw_param_summary: vec![(0x0001, 2), (0x0003, 1)],
+    });
+    // Unhandled Wi-Fi iAP2 msg logs once per msg_id per session (second occurrence suppressed)
+    cb.on_wifi_iap2_event(Iap2Event::UnhandledMessage {
+        msg_id: 0x5998,
+        param_summary: vec![(0x0000, 2)],
+    });
+    cb.on_wifi_iap2_event(Iap2Event::UnhandledMessage {
+        msg_id: 0x5998,
+        param_summary: vec![(0x0000, 2)],
+    });
+
+    let evs = st.continuity_out.drain_all();
+    assert_eq!(evs.len(), 1);
+    let ContinuityEvent::RouteGuidance { guidance } = &evs[0] else {
+        panic!("expected ContinuityEvent::RouteGuidance");
+    };
+    assert_eq!(guidance.route_state, CarPlayRouteState::Active);
+    assert_eq!(
+        guidance.maneuver,
+        CarPlayManeuverType::RoundaboutExit { exit_number: 2 }
+    );
+    assert_eq!(guidance.distance_display.as_deref(), Some("150 m"));
+    assert_eq!(guidance.maneuver_state, Some(2));
+    assert_eq!(guidance.driving_side_left, Some(true));
+    assert_eq!(guidance.junction_type, Some(1));
+    assert_eq!(guidance.junction_exit_angle_deg, Some(-90));
+    assert_eq!(guidance.maneuver_raw_code, Some(29));
+
+    let diag = log::snapshot_diag(0, 0);
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("ROUTE_GUIDANCE_RX:")
+                && l.contains("msg=0x5201")
+                && l.contains("raw=[0x0001:1,0x000a:8,0x000d:2]")
+        }),
+        "expected ROUTE_GUIDANCE_RX initial raw log"
+    );
+    assert!(
+        diag.lines.iter().any(|l| {
+            l.contains("ROUTE_GUIDANCE_RX:")
+                && l.contains("msg=0x5202 cached_only=true idx=2")
+                && l.contains("raw=[0x0001:2,0x0003:1]")
+        }),
+        "expected ROUTE_GUIDANCE_RX cached maneuver raw log"
+    );
+    assert_eq!(
+        diag.lines
+            .iter()
+            .filter(|l| l.contains("WIFI_IAP2_UNHANDLED: msg_id=0x5998"))
+            .count(),
+        1,
+        "unknown msg_id must log exactly once per session"
+    );
+    assert_eq!(MSG_ROUTE_GUIDANCE_MANEUVER, 0x5202);
+
+    // Verify RouteGuidanceLogState rate-limiting: first 8 frames include raw, identical frames
+    // within <2s are suppressed, signature changes and >=2s periodic ticks log without raw,
+    // and reset() restores the 8-frame raw window and unhandled dedup table.
+    let mut rlog = RouteGuidanceLogState::default();
+    let t0 = Instant::now();
+    let sig_a = (
+        CarPlayRouteState::Active,
+        CarPlayManeuverType::Right,
+        Some(2),
+        None,
+        Some("Elm St".to_string()),
+        Some("Oak Ave".to_string()),
+    );
+    for i in 0..8 {
+        assert_eq!(
+            rlog.on_route_guidance(t0 + Duration::from_millis(i * 100), sig_a.clone()),
+            (true, true),
+            "initial frame {i} must log with raw summary"
+        );
+    }
+    assert!(!rlog.on_cached_maneuver());
+    assert_eq!(
+        rlog.on_route_guidance(t0 + Duration::from_millis(900), sig_a.clone()),
+        (false, false),
+        "identical countdown frame within <2s after frame 8 must be rate-limited"
+    );
+    let sig_b = (
+        CarPlayRouteState::Active,
+        CarPlayManeuverType::RoundaboutExit { exit_number: 2 },
+        Some(29),
+        Some(-90),
+        Some("Elm St".to_string()),
+        Some("Oak Ave".to_string()),
+    );
+    assert_eq!(
+        rlog.on_route_guidance(t0 + Duration::from_millis(950), sig_b.clone()),
+        (true, false),
+        "maneuver/angle change must log immediately without raw"
+    );
+    assert_eq!(
+        rlog.on_route_guidance(t0 + Duration::from_millis(3_000), sig_b.clone()),
+        (true, false),
+        ">=2s periodic tick must log without raw"
+    );
+    assert!(rlog.on_unhandled_msg(0x5555));
+    assert!(!rlog.on_unhandled_msg(0x5555));
+    rlog.reset();
+    assert!(rlog.on_unhandled_msg(0x5555));
+    assert_eq!(rlog.on_route_guidance(t0, sig_a), (true, true));
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}

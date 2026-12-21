@@ -182,17 +182,21 @@ pub struct NmeaSentenceMask {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "snake_case")]
 pub enum CarPlayRouteState {
     NotSet,
     Active,
     Rerouting,
     Arrived,
+    #[allow(dead_code)]
     Paused,
+    #[allow(dead_code)]
     Cancelled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(rename_all = "snake_case")]
 pub enum DistanceUnits {
     Kilometers,
@@ -203,6 +207,7 @@ pub enum DistanceUnits {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CarPlayManeuverType {
     NoTurn,
@@ -214,11 +219,11 @@ pub enum CarPlayManeuverType {
     Right,
     SharpRight,
     UTurnLeft,
-    #[allow(dead_code)]
     UTurnRight,
     RoundaboutExit {
         exit_number: u8,
     },
+    #[allow(dead_code)]
     MergeLeft,
     MergeRight,
     KeepLeft,
@@ -233,23 +238,36 @@ pub enum CarPlayManeuverType {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[cfg_attr(test, derive(Deserialize))]
 pub struct CarPlayRouteGuidance {
     pub route_state: CarPlayRouteState,
     pub maneuver: CarPlayManeuverType,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance_to_maneuver_m: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub distance_units: Option<DistanceUnits>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub road_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_road_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed_limit_kph: Option<u16>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub eta_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub distance_display: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maneuver_state: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driving_side_left: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub junction_type: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub junction_exit_angle_deg: Option<i16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maneuver_raw_code: Option<u16>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -1310,6 +1328,12 @@ mod tests {
                         destination_name: Some("Downtown".into()),
                         speed_limit_kph: Some(50),
                         eta_seconds: Some(420),
+                        distance_display: None,
+                        maneuver_state: None,
+                        driving_side_left: None,
+                        junction_type: None,
+                        junction_exit_angle_deg: None,
+                        maneuver_raw_code: None,
                     },
                 },
             ),

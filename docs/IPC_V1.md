@@ -137,7 +137,7 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 1. **`hello`** — Emitted immediately on every accepted client connection (`rx_version`, `capabilities`: `["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]`).
 2. **`session_state`** — `{ "connected": bool, "device_name"?: string, "wireless": bool, "peer_ip"?: string, "bt_mac"?: string }` (`peer_ip` and `bt_mac` are additive optional fields populated when `connected: true` and omitted when disconnected/unknown).
 3. **`modes_changed`** — `{ "snapshot": ModeStateSnapshot }`. On OEM Return Icon tap in hot-screen mode (`CPRX_OEM_RETURN_TAKE_SCREEN=0`), overrides only `screen_owner` to `"accessory"` while preserving active `phone_call`, `turn_by_turn`, `speech`, and `main_audio`.
-4. **`route_guidance`** — `{ "guidance": CarPlayRouteGuidance }` (from Wi-Fi iAP2 `0x5200..0x5203`).
+4. **`route_guidance`** — `{ "guidance": CarPlayRouteGuidance }` (from Wi-Fi iAP2 `0x5200..0x5203`, including additive optional fields `distance_display`, `maneuver_state`, `driving_side_left`, `junction_type`, `junction_exit_angle_deg`, and `maneuver_raw_code`).
 5. **`call_state`** — `{ "call": CarPlayCallState }` (from Wi-Fi iAP2 `0x4154..0x4156`).
 6. **`oem_icon_requested`** — `{ "sizes_px": [120, 180, 256] }`.
 7. **`location_control`** — `{ "active": bool, "mask": { "gpgga", "gprmc", "gpvtg", "gphdt" } }`.
