@@ -184,6 +184,9 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             }
             cprx_life!("SET_NAV_SPLIT", "enabled={enabled} hold={hold}");
         }
+        ContinuityCommand::SetAudioOutputReady { ready } => {
+            state.set_audio_output_ready(ready);
+        }
         ContinuityCommand::DisconnectSession {
             clear_bt_last: clear_flag,
             bt_mac,
@@ -246,6 +249,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
             let _ = (bt_mac, eff_mac);
             state.session_ctl.disconnect_active();
+            state.clear_bt_call_active();
             state.clear_carplay_incoming();
             state.restore_bt_coex("disconnect_cmd");
         }
@@ -439,6 +443,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
             let _ = bt_mac;
             state.session_ctl.disconnect_active();
+            state.clear_bt_call_active();
             state.clear_carplay_incoming();
             state.restore_bt_coex("forget_device");
         }
@@ -488,6 +493,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
                 ctl.clear_all_pairings_disconnect();
             }
             state.session_ctl.disconnect_active();
+            state.clear_bt_call_active();
             state.restore_bt_coex("clear_pairings");
         }
         ContinuityCommand::DumpDiag => {

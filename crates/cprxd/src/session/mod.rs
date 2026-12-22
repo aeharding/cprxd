@@ -517,6 +517,10 @@ pub struct SharedRuntimeState {
     last_detach_defer_log: Mutex<Option<Instant>>,
     disconnect_cmd_active: AtomicBool,
     user_disconnected: AtomicBool,
+    /// Shared host audio-output readiness flag (`true` by default; `false` during silent pre-wake
+    /// so active BT phone calls defer CarPlay handoff until speakers power on or the call ends).
+    pub audio_output_ready: Arc<AtomicBool>,
+    bt_call_active: AtomicBool,
     peer_access: Mutex<PeerAccessPolicy>,
     active_session_peer: Mutex<Option<(String, IpAddr)>>,
     last_suppress_log: Mutex<Option<Instant>>,
@@ -544,6 +548,7 @@ impl SharedRuntimeState {
         let oem_label = cfg.oem_icon_label.clone();
         let coex_mode = cfg.bt_coex_mode.clone();
         let init_nav_split = cfg.bose_nav_split;
+        let init_audio_output_ready = !cfg.start_audio_output_unready;
         let map_path = map_path_for_homekit(&cfg.homekit_path);
         let initial_bt_map = match BtControllerMap::load(&map_path) {
             Ok(m) => m,
@@ -610,6 +615,8 @@ impl SharedRuntimeState {
             last_detach_defer_log: Mutex::new(None),
             disconnect_cmd_active: AtomicBool::new(false),
             user_disconnected: AtomicBool::new(false),
+            audio_output_ready: Arc::new(AtomicBool::new(init_audio_output_ready)),
+            bt_call_active: AtomicBool::new(false),
             peer_access: Mutex::new(PeerAccessPolicy::default()),
             active_session_peer: Mutex::new(None),
             last_suppress_log: Mutex::new(None),
@@ -828,13 +835,25 @@ impl SharedRuntimeState {
     }
 
     /// Returns `true` when `cprx-mdns` should actively advertise `_airplay._tcp` and browse for
-    /// `_carplay-ctrl._tcp` peers: requires idle session, no global suppression, AND either at
-    /// least one unsuppressed paired HAP controller or an active fresh BT iAP2 handoff window.
+    /// `_carplay-ctrl._tcp` peers: requires idle session, no global suppression, no pre-ACC
+    /// active-call deferral, AND either at least one unsuppressed paired HAP controller or an
+    /// active fresh BT iAP2 handoff window.
     #[allow(dead_code)]
     pub fn can_advertise_mdns(&self) -> bool {
         !self.session_ctl.is_active()
             && !self.is_mdns_autoconnect_suppressed()
+            && !self.is_call_hijack_deferred()
             && (self.has_eligible_paired_controllers() || self.is_pair_setup_allowed())
+    }
+
+    /// Returns `true` when `CarPlayCtrlInviter` MUST suppress outbound `/ctrl-int/1/connect`
+    /// invitations (pairing/disconnect suppression, pre-ACC active-call deferral, or zero eligible
+    /// paired controllers without a fresh BT handoff).
+    #[allow(dead_code)]
+    pub fn should_suppress_ctrl_invite(&self) -> bool {
+        self.is_mdns_autoconnect_suppressed()
+            || self.is_call_hijack_deferred()
+            || (!self.has_eligible_paired_controllers() && !self.is_pair_setup_allowed())
     }
 
     pub fn record_active_session_peer(&self, controller_id: &str, peer_ip: IpAddr) {
@@ -952,7 +971,10 @@ impl SharedRuntimeState {
     /// transition and outbound `/ctrl-int/1/connect` invitation.
     #[allow(dead_code)]
     pub fn should_invite_mdns_peer(&self, peer: &CarPlayCtrlPeer) -> bool {
-        if self.session_ctl.is_active() || self.is_mdns_autoconnect_suppressed() {
+        if self.session_ctl.is_active()
+            || self.is_mdns_autoconnect_suppressed()
+            || self.is_call_hijack_deferred()
+        {
             return false;
         }
         let paired_cids = self
@@ -1672,6 +1694,7 @@ impl SharedRuntimeState {
                 self.disconnect_cmd_active.store(true, Ordering::SeqCst);
             }
             self.session_ctl.disconnect_active();
+            self.clear_bt_call_active();
             self.clear_carplay_incoming();
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             if let Ok(g) = self.bt_ctl.lock()
@@ -1725,6 +1748,11 @@ impl SharedRuntimeState {
                     "PAIRING_MODE_SUPPRESS",
                     "pairing_mode=true: suppressing CarPlay auto-reconnect source={source} peer={peer}"
                 );
+            } else if self.is_call_hijack_deferred() {
+                cprx_life!(
+                    "CALL_HIJACK_DEFER",
+                    "audio_output_ready=false bt_call_active=true: deferring CarPlay connect source={source} peer={peer}"
+                );
             } else if self.is_user_disconnected() {
                 cprx_life!(
                     "RECONNECT_SUPPRESS",
@@ -1741,6 +1769,81 @@ impl SharedRuntimeState {
 
     pub fn is_user_disconnected(&self) -> bool {
         self.user_disconnected.load(Ordering::Acquire)
+    }
+
+    pub fn is_audio_output_ready(&self) -> bool {
+        self.audio_output_ready.load(Ordering::Acquire)
+    }
+
+    pub fn is_bt_call_active(&self) -> bool {
+        self.bt_call_active.load(Ordering::Acquire)
+    }
+
+    /// Returns `true` when vehicle speakers/audio output are not ready (`!audio_output_ready`)
+    /// AND Bluetooth iAP2 reported an active phone call (`bt_call_active`), deferring CarPlay
+    /// Wi-Fi handoff (`ctrl_invite` / mDNS / incoming RTSP) so iOS keeps active call audio on
+    /// handset/speakerphone instead of powered-off vehicle speakers.
+    pub fn is_call_hijack_deferred(&self) -> bool {
+        !self.is_audio_output_ready() && self.is_bt_call_active()
+    }
+
+    fn on_call_hijack_transition(&self, was_deferred: bool, reason: &str) {
+        let now_deferred = self.is_call_hijack_deferred();
+        if !was_deferred && now_deferred {
+            cprx_life!(
+                "CALL_HIJACK_DEFER",
+                "reason={reason} audio_output_ready={} bt_call_active={}",
+                self.is_audio_output_ready(),
+                self.is_bt_call_active()
+            );
+        } else if was_deferred && !now_deferred {
+            cprx_life!(
+                "CALL_HIJACK_RELEASED",
+                "reason={reason} audio_output_ready={} bt_call_active={}",
+                self.is_audio_output_ready(),
+                self.is_bt_call_active()
+            );
+            if !self.is_session_active() && !self.is_mdns_autoconnect_suppressed() {
+                self.clear_ctrl_inviter_pause();
+                self.boost_mdns_discovery();
+            }
+        }
+    }
+
+    /// Updates `audio_output_ready` from `ContinuityCommand::SetAudioOutputReady`.
+    /// Immediately releases any deferred `ctrl_invite` / mDNS discovery when transitioning to ready.
+    pub fn set_audio_output_ready(&self, ready: bool) {
+        let was_deferred = self.is_call_hijack_deferred();
+        let prev = self.audio_output_ready.swap(ready, Ordering::AcqRel);
+        if prev != ready {
+            cprx_life!(
+                "AUDIO_OUTPUT_READY",
+                "ready={ready} bt_call_active={}",
+                self.is_bt_call_active()
+            );
+        }
+        self.on_call_hijack_transition(was_deferred, "audio_output_ready");
+    }
+
+    /// Updates Bluetooth iAP2 active-call state (`0x4155 CallStateUpdate`).
+    /// Defers `ctrl_invite` / mDNS while `!audio_output_ready && active`, and immediately
+    /// releases handoff when the call transitions to inactive (`Disconnected`/`Disconnecting`).
+    #[allow(dead_code)]
+    pub fn set_bt_call_active(&self, active: bool) {
+        let was_deferred = self.is_call_hijack_deferred();
+        self.bt_call_active.store(active, Ordering::Release);
+        self.on_call_hijack_transition(
+            was_deferred,
+            if active {
+                "bt_call_active"
+            } else {
+                "bt_call_ended"
+            },
+        );
+    }
+
+    pub fn clear_bt_call_active(&self) {
+        self.bt_call_active.store(false, Ordering::Release);
     }
 
     /// Returns `true` when `_carplay-ctrl` auto-invites, incoming RTSP auto-reconnects, and

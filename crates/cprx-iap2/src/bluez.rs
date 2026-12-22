@@ -1149,7 +1149,7 @@ pub mod dbus_impl {
     };
     use crate::bt_mgmt::DirectRfcommOutcome;
     use crate::control::{Iap2Event, Iap2SessionConfig, Iap2TransportMode};
-    use crate::rfcomm_runner::{RfcommCloseReason, run_rfcomm_session};
+    use crate::rfcomm_runner::{RfcommCloseReason, run_rfcomm_session_with_readiness};
     use cprx_mfi::MfiProvider;
     use dbus::arg::{ArgType, OwnedFd, PropMap, RefArg, Variant, prop_cast};
     use dbus::blocking::Connection;
@@ -1271,6 +1271,10 @@ pub mod dbus_impl {
         /// Opt-in BlueZ `Adapter1.Discoverable`/`Pairable` management (`CPRX_BT_MANAGE_DISCOVERABLE=1`).
         /// Default `false` so the host supervisor owns bounded discoverability & 2.4 GHz coex.
         pub manage_discoverable: bool,
+        /// Shared host audio-output readiness flag (`true` = speakers powered / normal boot,
+        /// `false` = silent pre-wake where BT iAP2 probes `0x4154`/`0x4155` and defers `0x5703`
+        /// during an active phone call).
+        pub audio_output_ready: Arc<AtomicBool>,
     }
 
     type DisconnectReqSlot = Arc<Mutex<Option<(Option<String>, bool)>>>;
@@ -2016,6 +2020,8 @@ pub mod dbus_impl {
             cfg.wifi_bssid[2], cfg.wifi_bssid[3], cfg.wifi_bssid[4], cfg.wifi_bssid[5]
         );
         let adapter_mac_bytes = adapter_mac_state.lock().map(|g| g.1).unwrap_or([0u8; 6]);
+        let audio_ready_t = Arc::clone(&cfg.audio_output_ready);
+        let enable_call_state = !audio_ready_t.load(Ordering::Acquire);
         let sess_cfg = Iap2SessionConfig {
             mode: Iap2TransportMode::BluetoothBootstrap,
             name: cfg.alias.clone(),
@@ -2031,7 +2037,7 @@ pub mod dbus_impl {
             wifi_channel: cfg.wifi_channel,
             enable_location: false,
             enable_route_guidance: false,
-            enable_call_state: false,
+            enable_call_state,
         };
 
         let peer_mac_post_spawn = peer_mac.clone();
@@ -2047,15 +2053,22 @@ pub mod dbus_impl {
             .spawn(move || {
                 let _active_guard = active_guard;
                 let mut wifi_creds_sent = false;
-                let res = run_rfcomm_session(fd, sess_cfg, mfi_t, stop_t, |ev| {
-                    if matches!(ev, Iap2Event::WifiCredentialsSent) {
-                        wifi_creds_sent = true;
-                    }
-                    on_status_t(BtStatusEvent::Iap2Event {
-                        peer_mac: peer_mac.clone(),
-                        event: ev,
-                    });
-                });
+                let res = run_rfcomm_session_with_readiness(
+                    fd,
+                    sess_cfg,
+                    mfi_t,
+                    stop_t,
+                    audio_ready_t,
+                    |ev| {
+                        if matches!(ev, Iap2Event::WifiCredentialsSent) {
+                            wifi_creds_sent = true;
+                        }
+                        on_status_t(BtStatusEvent::Iap2Event {
+                            peer_mac: peer_mac.clone(),
+                            event: ev,
+                        });
+                    },
+                );
                 let outcome = match res {
                     Ok(out) => out,
                     Err((out, e)) => {
@@ -4152,6 +4165,7 @@ mod tests {
             firmware_version: "0.1.0".into(),
             manage_agent: false,
             manage_discoverable: false,
+            audio_output_ready: Arc::new(AtomicBool::new(true)),
         };
         let adapter_mac_state = Arc::new(Mutex::new((
             "02:11:22:33:44:56".to_string(),

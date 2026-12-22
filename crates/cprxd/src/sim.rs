@@ -380,6 +380,7 @@ struct SimState {
     wifi_priority: bool,
     alt_audio_active: bool,
     location_active: bool,
+    audio_output_ready: bool,
     modes: ModeStateSnapshot,
     call: CarPlayCallState,
     guidance: Option<CarPlayRouteGuidance>,
@@ -407,6 +408,7 @@ impl SimState {
             wifi_priority: false,
             alt_audio_active: false,
             location_active: false,
+            audio_output_ready: !cfg.start_audio_output_unready,
             modes: Self::base_modes(false),
             call: Self::idle_call(),
             guidance: None,
@@ -819,6 +821,10 @@ impl SimState {
             ContinuityCommand::SetOemIcons { .. }
             | ContinuityCommand::SetNavGain { .. }
             | ContinuityCommand::SetNavSplit { .. } => {}
+            ContinuityCommand::SetAudioOutputReady { ready } => {
+                self.audio_output_ready = ready;
+                cprx_life!("AUDIO_OUTPUT_READY", "sim=true ready={ready}");
+            }
             ContinuityCommand::SendLocation { nmea_sentences, .. } => {
                 let mask = LocationMask {
                     gpgga: true,
@@ -1152,16 +1158,27 @@ enum PendingStep {
     Sleep { until: Instant },
 }
 
+fn format_sim_bind_error(label: &str, path: &Path, err: &io::Error) -> String {
+    let hint = if path.as_os_str().len() >= 100 {
+        " (Unix socket path may exceed OS UNIX_PATH_MAX; try a shorter path such as --run-dir /tmp/cprxd-sim)"
+    } else {
+        ""
+    };
+    format!("{label} bind failed on {}: {err}{hint}", path.display())
+}
+
 pub(crate) fn run_sim_loop(
     cfg: &EnvConfig,
     mut driver: SimDriver,
     stop: &AtomicBool,
     dump_diag: &AtomicBool,
-) -> Result<SimRunStats, &'static str> {
-    ensure_run_dir(&cfg.run_dir).map_err(|_| "failed to prepare run_dir")?;
-    let mut control =
-        ControlServer::bind(&cfg.control_sock).map_err(|_| "control.sock bind failed")?;
-    let hid = SimHidDgram::bind(&cfg.hid_sock).map_err(|_| "hid.sock bind failed")?;
+) -> Result<SimRunStats, String> {
+    ensure_run_dir(&cfg.run_dir)
+        .map_err(|e| format!("failed to prepare run_dir {}: {e}", cfg.run_dir.display()))?;
+    let mut control = ControlServer::bind(&cfg.control_sock)
+        .map_err(|e| format_sim_bind_error("control.sock", &cfg.control_sock, &e))?;
+    let hid = SimHidDgram::bind(&cfg.hid_sock)
+        .map_err(|e| format_sim_bind_error("hid.sock", &cfg.hid_sock, &e))?;
     let gps = GpsDgramServer::bind(&cfg.gps_sock).ok();
 
     cprx_life!(
@@ -1227,7 +1244,7 @@ pub(crate) fn run_sim_loop(
                     if control.client_count() > 0 {
                         pending = None;
                     } else if deadline.is_some_and(|d| Instant::now() >= d) {
-                        return Err("wait-client timed out");
+                        return Err("wait-client timed out".into());
                     }
                 }
                 PendingStep::Sleep { until } => {
@@ -2142,5 +2159,23 @@ mod tests {
         assert!(!cfg.control_sock.exists());
         assert!(!cfg.hid_sock.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sim_bind_error_includes_path_io_error_and_unix_path_max_hint() {
+        let short = PathBuf::from("/tmp/cprxd-sim/control.sock");
+        let io_err = io::Error::new(io::ErrorKind::PermissionDenied, "permission denied");
+        let short_msg = format_sim_bind_error("control.sock", &short, &io_err);
+        assert!(short_msg.contains("/tmp/cprxd-sim/control.sock"));
+        assert!(short_msg.contains("permission denied"));
+        assert!(!short_msg.contains("UNIX_PATH_MAX"));
+
+        let long_path = PathBuf::from(format!("/tmp/{}/control.sock", "a".repeat(95)));
+        let long_err = io::Error::new(io::ErrorKind::InvalidInput, "path must be shorter");
+        let long_msg = format_sim_bind_error("control.sock", &long_path, &long_err);
+        assert!(long_msg.contains("control.sock"));
+        assert!(long_msg.contains("path must be shorter"));
+        assert!(long_msg.contains("UNIX_PATH_MAX"));
+        assert!(long_msg.contains("--run-dir /tmp/cprxd-sim"));
     }
 }

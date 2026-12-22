@@ -146,12 +146,38 @@ fn write_all_fd(fd: RawFd, mut data: &[u8], stop: &AtomicBool) -> io::Result<()>
     Ok(())
 }
 
-/// Runs a complete Bluetooth RFCOMM iAP2 bootstrap session on `fd` (takes ownership and closes `fd` on return).
+/// Runs a complete Bluetooth RFCOMM iAP2 bootstrap session on `fd` (takes ownership and closes
+/// `fd` on return), assuming host audio output is ready (`0 ms` fast path).
 pub fn run_rfcomm_session<F>(
     fd: RawFd,
     cfg: Iap2SessionConfig,
     mfi: Arc<dyn MfiProvider>,
     stop: Arc<AtomicBool>,
+    on_event: F,
+) -> Result<RfcommSessionOutcome, (RfcommSessionOutcome, String)>
+where
+    F: FnMut(Iap2Event),
+{
+    run_rfcomm_session_with_readiness(
+        fd,
+        cfg,
+        mfi,
+        stop,
+        Arc::new(AtomicBool::new(true)),
+        on_event,
+    )
+}
+
+/// Runs a complete Bluetooth RFCOMM iAP2 bootstrap session on `fd` (takes ownership and closes
+/// `fd` on return) with live `audio_output_ready` gating so active phone calls during pre-wake
+/// defer `0x5703` until either `audio_output_ready` becomes `true` or `0x4155` transitions to
+/// `Disconnected`.
+pub fn run_rfcomm_session_with_readiness<F>(
+    fd: RawFd,
+    cfg: Iap2SessionConfig,
+    mfi: Arc<dyn MfiProvider>,
+    stop: Arc<AtomicBool>,
+    audio_output_ready: Arc<AtomicBool>,
     mut on_event: F,
 ) -> Result<RfcommSessionOutcome, (RfcommSessionOutcome, String)>
 where
@@ -211,6 +237,47 @@ where
     let mut wifi_sent_at: Option<Instant> = None;
     let mut close_reason = RfcommCloseReason::Stop;
 
+    let mut dispatch_csm = |replies: Vec<Vec<u8>>,
+                            events: Vec<Iap2Event>,
+                            link: &mut Iap2Link,
+                            wifi_sent_at: &mut Option<Instant>|
+     -> Result<(), (RfcommSessionOutcome, String)> {
+        for reply in replies {
+            let framed = link.send_control_payload(&reply);
+            if let Err(e) = write_all_fd(fd, &framed, &stop) {
+                return Err((
+                    make_outcome(
+                        RfcommCloseReason::Error,
+                        *wifi_sent_at,
+                        link.unacked_count(),
+                    ),
+                    format!("RFCOMM csm tx: {e}"),
+                ));
+            }
+        }
+        for ev in events {
+            if ev == Iap2Event::WifiCredentialsSent {
+                *wifi_sent_at = Some(Instant::now());
+            }
+            let fatal = matches!(
+                ev,
+                Iap2Event::AuthFailed | Iap2Event::IdentificationRejected
+            );
+            on_event(ev);
+            if fatal {
+                return Err((
+                    make_outcome(
+                        RfcommCloseReason::Error,
+                        *wifi_sent_at,
+                        link.unacked_count(),
+                    ),
+                    "iAP2 auth/identification rejected by peer".into(),
+                ));
+            }
+        }
+        Ok(())
+    };
+
     loop {
         if stop.load(Ordering::Relaxed) {
             close_reason = RfcommCloseReason::Stop;
@@ -221,7 +288,7 @@ where
         }
         let poll_ms = if wifi_sent_at.is_some() {
             5
-        } else if link.phase() == LinkPhase::Detecting {
+        } else if link.phase() == LinkPhase::Detecting || ctrl.has_deferred_wifi_handoff() {
             20
         } else {
             200
@@ -291,53 +358,25 @@ where
                             break;
                         }
                         if let Some(csm_bytes) = csm_opt {
-                            let (csm_replies, events) =
-                                match ctrl.handle_message(&csm_bytes, mfi.as_ref()) {
-                                    Ok(pair) => pair,
-                                    Err(e) => {
-                                        return Err((
-                                            make_outcome(
-                                                RfcommCloseReason::Error,
-                                                wifi_sent_at,
-                                                link.unacked_count(),
-                                            ),
-                                            e,
-                                        ));
-                                    }
-                                };
-                            for reply in csm_replies {
-                                let framed = link.send_control_payload(&reply);
-                                if let Err(e) = write_all_fd(fd, &framed, &stop) {
+                            let (csm_replies, events) = match ctrl.handle_message_with_readiness(
+                                &csm_bytes,
+                                mfi.as_ref(),
+                                audio_output_ready.load(Ordering::Acquire),
+                                Instant::now(),
+                            ) {
+                                Ok(pair) => pair,
+                                Err(e) => {
                                     return Err((
                                         make_outcome(
                                             RfcommCloseReason::Error,
                                             wifi_sent_at,
                                             link.unacked_count(),
                                         ),
-                                        format!("RFCOMM csm tx: {e}"),
+                                        e,
                                     ));
                                 }
-                            }
-                            for ev in events {
-                                if ev == Iap2Event::WifiCredentialsSent {
-                                    wifi_sent_at = Some(Instant::now());
-                                }
-                                let fatal = matches!(
-                                    ev,
-                                    Iap2Event::AuthFailed | Iap2Event::IdentificationRejected
-                                );
-                                on_event(ev);
-                                if fatal {
-                                    return Err((
-                                        make_outcome(
-                                            RfcommCloseReason::Error,
-                                            wifi_sent_at,
-                                            link.unacked_count(),
-                                        ),
-                                        "iAP2 auth/identification rejected by peer".into(),
-                                    ));
-                                }
-                            }
+                            };
+                            dispatch_csm(csm_replies, events, &mut link, &mut wifi_sent_at)?;
                         }
                     }
                     if link.phase() == LinkPhase::Closed {
@@ -345,6 +384,17 @@ where
                     }
                 }
             }
+        }
+
+        if ctrl.has_deferred_wifi_handoff() {
+            let (deferred_replies, deferred_events) = ctrl
+                .poll_deferred_handoff(audio_output_ready.load(Ordering::Acquire), Instant::now());
+            dispatch_csm(
+                deferred_replies,
+                deferred_events,
+                &mut link,
+                &mut wifi_sent_at,
+            )?;
         }
 
         // Retry iAP2 detect calmly (180 ms for first 500 ms, then 200 ms) so we never flood the
@@ -506,14 +556,15 @@ mod tests {
             let peer_handle = thread::spawn(move || {
                 let mut parser = LinkStreamParser::default();
                 let mut buf = [0u8; 1024];
-                let mut read_next = |sock: &mut UnixStream, p: &mut LinkStreamParser| {
+                let read_next = |sock: &mut UnixStream, p: &mut LinkStreamParser| {
+                    let mut tmp = [0u8; 1024];
                     loop {
                         if let Some(item) = p.next_item() {
                             return item;
                         }
-                        let n = sock.read(&mut buf).expect("peer read");
+                        let n = sock.read(&mut tmp).expect("peer read");
                         assert!(n > 0, "unexpected peer EOF");
-                        p.push(&buf[..n]);
+                        p.push(&tmp[..n]);
                     }
                 };
                 // 1) Detect -> echo Detect
@@ -658,5 +709,259 @@ mod tests {
         .expect("pre-stopped session should return Ok(Stop)");
         assert_eq!(stop_out.close_reason, RfcommCloseReason::Stop);
         assert_eq!(stop_out.close_reason.as_str(), "stop");
+    }
+
+    #[test]
+    fn rfcomm_session_defers_wifi_creds_on_active_call_until_ready_or_hangup() {
+        use crate::control::{
+            CsmMessage, Iap2TransportMode, MSG_CALL_STATE_UPDATE, MSG_IDENTIFICATION_ACCEPTED,
+            MSG_REQUEST_WIFI_CONFIG, MSG_START_CALL_STATE, MSG_STOP_CALL_STATE,
+            MSG_WIFI_CONFIG_INFO,
+        };
+        use crate::link::{
+            CTRL_ACK, CTRL_SYN, DEFAULT_CONTROL_SESSION_ID, IAP2_DETECT, LinkPacket,
+            LinkSyncPayload, ParsedLinkItem,
+        };
+        use cprx_mfi::MockMfiProvider;
+        use std::io::{Read, Write};
+        use std::os::fd::IntoRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::thread;
+
+        let run_case = |release_via_ready: bool| {
+            let (worker_sock, mut peer_sock) = UnixStream::pair().unwrap();
+            peer_sock
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            peer_sock
+                .set_write_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let audio_ready = Arc::new(AtomicBool::new(false));
+            let audio_ready_peer = Arc::clone(&audio_ready);
+
+            let peer_handle = thread::spawn(move || {
+                let mut parser = LinkStreamParser::default();
+                let mut buf = [0u8; 1024];
+                let read_next = |sock: &mut UnixStream, p: &mut LinkStreamParser| {
+                    let mut tmp = [0u8; 1024];
+                    loop {
+                        if let Some(item) = p.next_item() {
+                            return item;
+                        }
+                        let n = sock.read(&mut tmp).expect("peer read");
+                        assert!(n > 0, "unexpected peer EOF");
+                        p.push(&tmp[..n]);
+                    }
+                };
+                assert_eq!(
+                    read_next(&mut peer_sock, &mut parser),
+                    ParsedLinkItem::Detect
+                );
+                peer_sock.write_all(&IAP2_DETECT).unwrap();
+                let syn = match read_next(&mut peer_sock, &mut parser) {
+                    ParsedLinkItem::Packet(p) => p,
+                    other => panic!("expected SYN, got {other:?}"),
+                };
+                let mut peer_seq = 0x40u8;
+                let mut last_acc_seq = syn.seq;
+                peer_sock
+                    .write_all(
+                        &LinkPacket {
+                            control: CTRL_SYN | CTRL_ACK,
+                            seq: peer_seq,
+                            ack: last_acc_seq,
+                            session_id: 0,
+                            payload: LinkSyncPayload::default().encode(),
+                        }
+                        .encode(),
+                    )
+                    .unwrap();
+                let _ = read_next(&mut peer_sock, &mut parser);
+
+                // Send 0x1D02 IdentificationAccepted -> expect 0x4154 StartCallStateUpdates
+                peer_seq = peer_seq.wrapping_add(1);
+                peer_sock
+                    .write_all(
+                        &LinkPacket {
+                            control: CTRL_ACK,
+                            seq: peer_seq,
+                            ack: last_acc_seq,
+                            session_id: DEFAULT_CONTROL_SESSION_ID,
+                            payload: CsmMessage::new(MSG_IDENTIFICATION_ACCEPTED).encode(),
+                        }
+                        .encode(),
+                    )
+                    .unwrap();
+                let mut saw_start_call = false;
+                for _ in 0..4 {
+                    if let ParsedLinkItem::Packet(p) = read_next(&mut peer_sock, &mut parser)
+                        && !p.payload.is_empty()
+                    {
+                        last_acc_seq = p.seq;
+                        let csm = CsmMessage::decode(&p.payload).unwrap();
+                        assert_eq!(csm.msg_id, MSG_START_CALL_STATE);
+                        saw_start_call = true;
+                        break;
+                    }
+                }
+                assert!(saw_start_call, "expected 0x4154 StartCallStateUpdates");
+
+                // Send 0x4155 CallStateUpdate(status=4 Active), then 0x5702 RequestWiFiConfig
+                let mut active_call = CsmMessage::new(MSG_CALL_STATE_UPDATE);
+                active_call.push_u8(0x0002, 4);
+                peer_seq = peer_seq.wrapping_add(1);
+                peer_sock
+                    .write_all(
+                        &LinkPacket {
+                            control: CTRL_ACK,
+                            seq: peer_seq,
+                            ack: last_acc_seq,
+                            session_id: DEFAULT_CONTROL_SESSION_ID,
+                            payload: active_call.encode(),
+                        }
+                        .encode(),
+                    )
+                    .unwrap();
+                peer_seq = peer_seq.wrapping_add(1);
+                peer_sock
+                    .write_all(
+                        &LinkPacket {
+                            control: CTRL_ACK,
+                            seq: peer_seq,
+                            ack: last_acc_seq,
+                            session_id: DEFAULT_CONTROL_SESSION_ID,
+                            payload: CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(),
+                        }
+                        .encode(),
+                    )
+                    .unwrap();
+
+                // Verify NO 0x5703 arrives while deferred for 80 ms!
+                peer_sock
+                    .set_read_timeout(Some(Duration::from_millis(80)))
+                    .unwrap();
+                let mut saw_premature_csm = false;
+                loop {
+                    match peer_sock.read(&mut buf) {
+                        Ok(0) => panic!("unexpected EOF while deferred"),
+                        Ok(n) => {
+                            parser.push(&buf[..n]);
+                            while let Some(item) = parser.next_item() {
+                                if let ParsedLinkItem::Packet(p) = item
+                                    && !p.payload.is_empty()
+                                {
+                                    saw_premature_csm = true;
+                                }
+                            }
+                        }
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                            ) =>
+                        {
+                            break;
+                        }
+                        Err(e) => panic!("unexpected peer read err: {e}"),
+                    }
+                }
+                assert!(
+                    !saw_premature_csm,
+                    "0x5703 must stay deferred while call active and audio_output_ready=false"
+                );
+                peer_sock
+                    .set_read_timeout(Some(Duration::from_secs(2)))
+                    .unwrap();
+
+                // Release via either set_audio_output_ready(true) or 0x4155 Disconnected
+                let release_t0 = Instant::now();
+                if release_via_ready {
+                    audio_ready_peer.store(true, Ordering::Release);
+                } else {
+                    let mut hangup = CsmMessage::new(MSG_CALL_STATE_UPDATE);
+                    hangup.push_u8(0x0002, 0);
+                    peer_seq = peer_seq.wrapping_add(1);
+                    peer_sock
+                        .write_all(
+                            &LinkPacket {
+                                control: CTRL_ACK,
+                                seq: peer_seq,
+                                ack: last_acc_seq,
+                                session_id: DEFAULT_CONTROL_SESSION_ID,
+                                payload: hangup.encode(),
+                            }
+                            .encode(),
+                        )
+                        .unwrap();
+                }
+
+                let mut rx_msgs = Vec::new();
+                while rx_msgs.len() < 2 {
+                    if let ParsedLinkItem::Packet(p) = read_next(&mut peer_sock, &mut parser)
+                        && !p.payload.is_empty()
+                    {
+                        last_acc_seq = p.seq;
+                        rx_msgs.push(CsmMessage::decode(&p.payload).unwrap().msg_id);
+                    }
+                }
+                assert!(
+                    release_t0.elapsed() < Duration::from_millis(250),
+                    "deferred 0x5703 must release promptly, took {:?}",
+                    release_t0.elapsed()
+                );
+                assert_eq!(rx_msgs, vec![MSG_WIFI_CONFIG_INFO, MSG_STOP_CALL_STATE]);
+                // ACK both 0x5703 and 0x4156 so session closes promptly as Acked
+                peer_sock
+                    .write_all(
+                        &LinkPacket {
+                            control: CTRL_ACK,
+                            seq: peer_seq,
+                            ack: last_acc_seq,
+                            session_id: 0,
+                            payload: Vec::new(),
+                        }
+                        .encode(),
+                    )
+                    .unwrap();
+                let _ = peer_sock.read(&mut buf);
+            });
+
+            let cfg = Iap2SessionConfig {
+                mode: Iap2TransportMode::BluetoothBootstrap,
+                name: "cprxd-test".into(),
+                model: "cprxd-1".into(),
+                manufacturer: "cprxd".into(),
+                serial: "CP11223344".into(),
+                firmware_version: "0.1.0".into(),
+                hardware_version: "1.0".into(),
+                bt_mac: [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+                wifi_bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+                wifi_ssid: "TestAP".into(),
+                wifi_passphrase: "test-passphrase".into(),
+                wifi_channel: 11,
+                enable_location: false,
+                enable_route_guidance: false,
+                enable_call_state: true,
+            };
+            let mfi: Arc<dyn MfiProvider> =
+                Arc::new(MockMfiProvider::new(vec![0x30; 64], vec![0xAA; 64]));
+            let mut events = Vec::new();
+            let outcome = run_rfcomm_session_with_readiness(
+                worker_sock.into_raw_fd(),
+                cfg,
+                mfi,
+                Arc::new(AtomicBool::new(false)),
+                audio_ready,
+                |ev| events.push(ev),
+            )
+            .expect("clean deferred handoff");
+            peer_handle.join().unwrap();
+            assert_eq!(outcome.close_reason, RfcommCloseReason::Acked);
+            assert!(events.contains(&Iap2Event::WifiCredentialsDeferred { call_active: true }));
+            assert!(events.contains(&Iap2Event::WifiCredentialsSent));
+        };
+
+        run_case(true);
+        run_case(false);
     }
 }

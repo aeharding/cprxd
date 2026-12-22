@@ -2,6 +2,7 @@
 //! Shared 48 kHz Stereo Real-Time Audio Mixer, `AltAudioState` Classifier, Media Ducking,
 //! `SetNavGain`, and 20 ms Smooth Bose L/R Navigation Channel Split (`docs/WIRE_SPEC.md` §§11.2–11.3).
 
+use crate::aec::AecRefRing;
 use crate::alsa::{AlsaStreamInfo, StereoPlaybackSink};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -1211,6 +1212,7 @@ pub struct AudioMixerHandle {
     flush_pending: Arc<AtomicBool>,
     alsa_xruns: Arc<AtomicU32>,
     rt_sched_fifo: Arc<AtomicBool>,
+    aec_ref: Arc<AecRefRing>,
 }
 
 impl AudioMixerHandle {
@@ -1225,6 +1227,7 @@ impl AudioMixerHandle {
         let flush_pending = Arc::new(AtomicBool::new(false));
         let alsa_xruns = Arc::new(AtomicU32::new(0));
         let rt_sched_fifo = Arc::new(AtomicBool::new(false));
+        let aec_ref = Arc::new(AecRefRing::new());
 
         let core_t = Arc::clone(&core);
         let wake_t = Arc::clone(&wake);
@@ -1232,6 +1235,7 @@ impl AudioMixerHandle {
         let flush_t = Arc::clone(&flush_pending);
         let xruns_t = Arc::clone(&alsa_xruns);
         let rt_t = Arc::clone(&rt_sched_fifo);
+        let aec_ref_t = Arc::clone(&aec_ref);
 
         if let Err(e) = thread::Builder::new()
             .name("cprx-alsa-mix".into())
@@ -1374,6 +1378,7 @@ impl AudioMixerHandle {
                                 }
                             }
                         } else {
+                            aec_ref_t.push_stereo_48k_if_active(&period_buf);
                             open_err_logged = false;
                             let is_open_now = sink.is_open();
                             if !was_open
@@ -1415,7 +1420,14 @@ impl AudioMixerHandle {
             flush_pending,
             alsa_xruns,
             rt_sched_fifo,
+            aec_ref,
         }
+    }
+
+    /// Returns the shared lock-free 48 kHz mono far-end playback reference ring used by
+    /// duplex telephony AEC (zero overhead when no telephony stream is active).
+    pub fn aec_ref_ring(&self) -> Arc<AecRefRing> {
+        Arc::clone(&self.aec_ref)
     }
 
     /// Returns the achieved scheduling policy label for `cprx-alsa-mix` (`fifo:50` or `nice:-15`).

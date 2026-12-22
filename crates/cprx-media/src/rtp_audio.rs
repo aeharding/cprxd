@@ -3,6 +3,7 @@
 //! Microphone Transmitter (`type=100`, `input=true`, `PT=100`, `SO_SNDBUF=32768`, `AC_BE=0x00`,
 //! drop `>160 ms` stale frames) (`docs/WIRE_SPEC.md` §11.1).
 
+use crate::aec::{AecRefRing, TelephonyAec};
 use crate::codecs::{
     AudioCodecKind, AudioFormatSpec, DownlinkDecoder, Stereo48kResampler, UplinkEncoder,
     downsample_48k_to_mono,
@@ -79,6 +80,14 @@ pub struct RtpAudioStreamConfig {
     pub shared_secret: [u8; 32],
     pub alsa_dev: String,
     pub mic_tx_sndbuf: u32,
+    pub telephony_aec: bool,
+}
+
+/// Returns `true` iff the pure-Rust telephony AEC should engage for an uplink stream
+/// (strictly enabled ONLY for `audioType == "telephony"` when `telephony_aec` is on; 100%
+/// bypassed for Siri / `speechRecognition` / media / alerts).
+pub fn should_enable_telephony_aec(telephony_aec: bool, audio_type: &str) -> bool {
+    telephony_aec && audio_type.eq_ignore_ascii_case("telephony")
 }
 
 /// Bound local UDP ports allocated for an AirPlay RTP audio stream.
@@ -971,6 +980,8 @@ where
         );
         let alsa_dev = cfg.alsa_dev.clone();
         let sndbuf = cfg.mic_tx_sndbuf;
+        let aec_ref = should_enable_telephony_aec(cfg.telephony_aec, &cfg.audio_type)
+            .then(|| mixer.aec_ref_ring());
 
         let _ = thread::Builder::new()
             .name("cprx-mic-tx".into())
@@ -983,6 +994,7 @@ where
                     peer_addr,
                     &alsa_dev,
                     sndbuf,
+                    aec_ref,
                     stop_tx,
                     &*log_tx,
                 );
@@ -1015,6 +1027,7 @@ fn run_uplink_mic_tx(
     peer_addr: SocketAddr,
     alsa_dev: &str,
     mic_tx_sndbuf: u32,
+    aec_ref: Option<Arc<AecRefRing>>,
     stop: Arc<AtomicBool>,
     on_log: &dyn Fn(&str),
 ) {
@@ -1097,9 +1110,21 @@ fn run_uplink_mic_tx(
     };
 
     let mut raw_cap = vec![0i16; 480 * 2];
-    let mut mono_acc: Vec<i16> = Vec::with_capacity(target_pkt_frames * 2);
+    let mut mono_acc: Vec<i16> = Vec::with_capacity(target_pkt_frames * 2 + 512);
     let mut encoded: Vec<u8> = Vec::with_capacity(1024);
     let mut rtp_wire: Vec<u8> = Vec::with_capacity(1100);
+    // Activate pure-Rust telephony AEC ONLY when `audioType == "telephony"` and enabled;
+    // RAII guard releases `AecRefRing` cleanly on thread exit.
+    let mut aec_state = aec_ref.and_then(|ring| {
+        let guard = ring.try_activate()?;
+        Some((
+            ring,
+            guard,
+            TelephonyAec::new_boxed(spec.sample_rate),
+            [0i16; 480],
+        ))
+    });
+    let aec_active = aec_state.is_some();
     let mut seq: u16 = 0;
     let mut rtp_ts: u32 = 0;
     let mut nonce_ctr: u64 = 0;
@@ -1138,7 +1163,13 @@ fn run_uplink_mic_tx(
         if acc_started_ms.is_none() {
             acc_started_ms = Some(now_ms);
         }
-        downsample_48k_to_mono(&raw_cap, cap_ch, spec.sample_rate, &mut mono_acc);
+        if let Some((ref ring, _, ref mut aec, ref mut ref_48k)) = aec_state {
+            let n_frames = (raw_cap.len() / usize::from(cap_ch.clamp(1, 2))).min(ref_48k.len());
+            ring.pop_48k_frame(&mut ref_48k[..n_frames]);
+            aec.process_48k_interleaved(&raw_cap, cap_ch, &ref_48k[..n_frames], &mut mono_acc);
+        } else {
+            downsample_48k_to_mono(&raw_cap, cap_ch, spec.sample_rate, &mut mono_acc);
+        }
 
         while mono_acc.len() >= target_pkt_frames {
             let frame: Vec<i16> = mono_acc.drain(..target_pkt_frames).collect();
@@ -1170,10 +1201,11 @@ fn run_uplink_mic_tx(
                 let _ = sock.send_to(&rtp_wire, peer_addr);
                 if first_pkt {
                     on_log(&format!(
-                        "CARPLAY_MIC_TX_ACTIVE: codec={:?} rate={} spf={} peer={} wire_bytes={}",
+                        "CARPLAY_MIC_TX_ACTIVE: codec={:?} rate={} spf={} aec={} peer={} wire_bytes={}",
                         spec.codec,
                         spec.sample_rate,
                         target_pkt_frames,
+                        if aec_active { "on" } else { "off" },
                         peer_addr,
                         rtp_wire.len()
                     ));
@@ -1392,6 +1424,7 @@ mod tests {
             shared_secret: secret,
             alsa_dev: "null".into(),
             mic_tx_sndbuf: 32_768,
+            telephony_aec: true,
         };
         let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
             logs_c.lock().unwrap().push(msg.to_string());
@@ -1516,6 +1549,7 @@ mod tests {
             shared_secret: secret,
             alsa_dev: "null".into(),
             mic_tx_sndbuf: 32_768,
+            telephony_aec: true,
         };
         let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
             logs_c.lock().unwrap().push(msg.to_string());
@@ -1648,6 +1682,7 @@ mod tests {
             shared_secret: secret,
             alsa_dev: "null".into(),
             mic_tx_sndbuf: 32_768,
+            telephony_aec: true,
         };
         let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
             logs_c.lock().unwrap().push(msg.to_string());
@@ -1782,6 +1817,7 @@ mod tests {
             shared_secret: secret,
             alsa_dev: "null".into(),
             mic_tx_sndbuf: 32_768,
+            telephony_aec: true,
         };
         let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
             logs_c.lock().unwrap().push(msg.to_string());
@@ -1887,6 +1923,7 @@ mod tests {
             shared_secret: secret,
             alsa_dev: "null".into(),
             mic_tx_sndbuf: 32_768,
+            telephony_aec: true,
         };
         let (ports_opus, handle_opus) =
             spawn_rtp_audio_stream(cfg_opus, mixer.clone(), move |msg| {
@@ -1963,6 +2000,7 @@ mod tests {
             shared_secret: secret,
             alsa_dev: "null".into(),
             mic_tx_sndbuf: 32_768,
+            telephony_aec: true,
         };
         let (ports_pcm, handle_pcm) = spawn_rtp_audio_stream(cfg_pcm, mixer, move |msg| {
             logs_pcm_c.lock().unwrap().push(msg.to_string());
@@ -2066,6 +2104,7 @@ mod tests {
             shared_secret: secret,
             alsa_dev: "null".into(),
             mic_tx_sndbuf: 32_768,
+            telephony_aec: true,
         };
         let (ports, handle) =
             spawn_rtp_audio_stream(cfg, mixer, |_| {}).expect("spawn MainHighAudio 102");
@@ -2214,6 +2253,7 @@ mod tests {
             shared_secret: secret,
             alsa_dev: "null".into(),
             mic_tx_sndbuf: 32_768,
+            telephony_aec: true,
         };
         let (ports, handle) =
             spawn_rtp_audio_stream(cfg, mixer, |_| {}).expect("spawn MainHighAudio 102");
@@ -2361,6 +2401,7 @@ mod tests {
             shared_secret: [0x11u8; 32],
             alsa_dev: "null".into(),
             mic_tx_sndbuf: 32_768,
+            telephony_aec: true,
         };
         let (ports, handle) = spawn_rtp_audio_stream(cfg, mixer, move |msg| {
             logs_c.lock().unwrap().push(msg.to_string());
@@ -2393,5 +2434,17 @@ mod tests {
             }),
             "expected failed RTCP 0xD6 decrypt log with full 8-bit pt=0xd6, got: {got:?}"
         );
+    }
+
+    #[test]
+    fn telephony_aec_gating_engages_strictly_for_telephony_streams() {
+        assert!(should_enable_telephony_aec(true, "telephony"));
+        assert!(should_enable_telephony_aec(true, "Telephony"));
+        assert!(!should_enable_telephony_aec(false, "telephony"));
+        assert!(!should_enable_telephony_aec(true, "speechRecognition"));
+        assert!(!should_enable_telephony_aec(true, "default"));
+        assert!(!should_enable_telephony_aec(true, "media"));
+        assert!(!should_enable_telephony_aec(true, "alert"));
+        assert!(!should_enable_telephony_aec(true, ""));
     }
 }

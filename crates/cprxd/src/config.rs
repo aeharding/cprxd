@@ -145,6 +145,8 @@ pub struct EnvConfig {
     pub sim_mode: bool,
     pub sim_script: Option<PathBuf>,
     pub sim_auto_attach: bool,
+    pub start_audio_output_unready: bool,
+    pub telephony_aec: bool,
     pub rtsp_port: u16,
     pub alsa_dev: String,
 }
@@ -186,6 +188,11 @@ impl fmt::Debug for EnvConfig {
             .field("sim_mode", &self.sim_mode)
             .field("sim_script", &self.sim_script)
             .field("sim_auto_attach", &self.sim_auto_attach)
+            .field(
+                "start_audio_output_unready",
+                &self.start_audio_output_unready,
+            )
+            .field("telephony_aec", &self.telephony_aec)
             .finish()
     }
 }
@@ -199,6 +206,14 @@ fn parse_bool_str(val: &str, default: bool) -> bool {
         "1" | "true" | "TRUE" | "yes" | "on" => true,
         "0" | "false" | "FALSE" | "no" | "off" => false,
         _ => default,
+    }
+}
+
+fn parse_strict_on_off(raw: &str, flag: &str) -> Result<bool, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        _ => Err(format!("invalid {flag} '{raw}' (expected on|off)")),
     }
 }
 
@@ -453,6 +468,8 @@ impl EnvConfig {
             sim_mode: false,
             sim_script: None,
             sim_auto_attach: false,
+            start_audio_output_unready: parse_bool_env("CPRX_START_AUDIO_OUTPUT_UNREADY", false),
+            telephony_aec: parse_bool_env("CPRX_TELEPHONY_AEC", true),
             rtsp_port: env_var("CPRX_RTSP_PORT")
                 .and_then(|s| s.parse::<u16>().ok())
                 .filter(|&p| p > 0)
@@ -632,6 +649,17 @@ impl EnvConfig {
                 "--sim-auto-attach" => {
                     self.sim_auto_attach =
                         inline_val.map(|v| parse_bool_str(v, true)).unwrap_or(true);
+                }
+                "--start-audio-output-unready" => {
+                    self.start_audio_output_unready =
+                        inline_val.map(|v| parse_bool_str(v, true)).unwrap_or(true);
+                }
+                "--telephony-aec" => {
+                    let v = next_val(&mut i, inline_val, "--telephony-aec")?;
+                    self.telephony_aec = parse_strict_on_off(&v, "--telephony-aec")?;
+                }
+                "--no-telephony-aec" => {
+                    self.telephony_aec = false;
                 }
                 other => {
                     return Err(format!("unknown option '{other}' (try --help)"));
@@ -888,6 +916,33 @@ mod tests {
         assert_eq!(
             cfg_sim3.hid_sock,
             PathBuf::from("/tmp/cprxd-sim-test/hid.sock")
+        );
+
+        // Pre-ACC audio-output-unready and telephony AEC flags
+        let mut cfg_call = EnvConfig::from_env();
+        assert!(!cfg_call.start_audio_output_unready);
+        assert!(cfg_call.telephony_aec);
+        cfg_call
+            .apply_cli_args(&[
+                "--start-audio-output-unready".into(),
+                "--telephony-aec".into(),
+                "off".into(),
+            ])
+            .unwrap();
+        assert!(cfg_call.start_audio_output_unready);
+        assert!(!cfg_call.telephony_aec);
+        cfg_call
+            .apply_cli_args(&["--telephony-aec=on".into()])
+            .unwrap();
+        assert!(cfg_call.telephony_aec);
+        cfg_call
+            .apply_cli_args(&["--no-telephony-aec".into()])
+            .unwrap();
+        assert!(!cfg_call.telephony_aec);
+        assert!(
+            cfg_call
+                .apply_cli_args(&["--telephony-aec".into(), "maybe".into()])
+                .is_err()
         );
     }
 }

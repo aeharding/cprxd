@@ -135,9 +135,9 @@ pub struct ModeStateSnapshot {
     pub reverse_active: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[cfg_attr(test, derive(Serialize))]
-#[serde(tag = "kind", rename_all = "camelCase")]
+#[cfg_attr(test, serde(tag = "kind", rename_all = "camelCase"))]
 pub enum CarPlayHidAction {
     AcHomePulse,
     AcBack { pressed: bool },
@@ -147,6 +147,74 @@ pub enum CarPlayHidAction {
     PrevTrackPulse,
     CallAnswerPulse,
     CallHangupPulse,
+}
+
+impl<'de> Deserialize<'de> for CarPlayHidAction {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = CarPlayHidAction;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a CarPlayHidAction object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut kind: Option<String> = None;
+                let mut pressed: Option<bool> = None;
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "kind" => {
+                            if kind.is_some() {
+                                return Err(serde::de::Error::duplicate_field("kind"));
+                            }
+                            kind = Some(map.next_value()?);
+                        }
+                        "pressed" => {
+                            if pressed.is_some() {
+                                return Err(serde::de::Error::duplicate_field("pressed"));
+                            }
+                            pressed = Some(map.next_value()?);
+                        }
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+                let kind = kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?;
+                match kind.as_str() {
+                    "acHomePulse" => Ok(CarPlayHidAction::AcHomePulse),
+                    "acBack" => Ok(CarPlayHidAction::AcBack {
+                        pressed: pressed
+                            .ok_or_else(|| serde::de::Error::missing_field("pressed"))?,
+                    }),
+                    "siriVoicePulse" => Ok(CarPlayHidAction::SiriVoicePulse),
+                    "playPausePulse" => Ok(CarPlayHidAction::PlayPausePulse),
+                    "nextTrackPulse" => Ok(CarPlayHidAction::NextTrackPulse),
+                    "prevTrackPulse" => Ok(CarPlayHidAction::PrevTrackPulse),
+                    "callAnswerPulse" => Ok(CarPlayHidAction::CallAnswerPulse),
+                    "callHangupPulse" => Ok(CarPlayHidAction::CallHangupPulse),
+                    other => Err(serde::de::Error::unknown_variant(
+                        other,
+                        &[
+                            "acHomePulse",
+                            "acBack",
+                            "siriVoicePulse",
+                            "playPausePulse",
+                            "nextTrackPulse",
+                            "prevTrackPulse",
+                            "callAnswerPulse",
+                            "callHangupPulse",
+                        ],
+                    )),
+                }
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -371,9 +439,9 @@ impl PhoneTimeSample {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq)]
 #[cfg_attr(test, derive(Serialize))]
-#[serde(tag = "type", rename_all = "snake_case")]
+#[cfg_attr(test, serde(tag = "type", rename_all = "snake_case"))]
 pub enum ContinuityCommand {
     SetNightMode {
         enabled: bool,
@@ -393,7 +461,6 @@ pub enum ContinuityCommand {
         icons: Vec<OemIconDescriptor>,
     },
     SendLocation {
-        #[serde(default)]
         fix: Option<GnssFix>,
         nmea_sentences: Vec<String>,
     },
@@ -404,32 +471,174 @@ pub enum ContinuityCommand {
     /// post-prompt hold (`hold`, keeping Ch 0 Left clear of Media until released).
     SetNavSplit {
         enabled: bool,
-        #[serde(default)]
         hold: bool,
     },
+    /// Informs `cprxd` whether vehicle speakers / audio output are currently powered and ready
+    /// (`ready = true` by default for backward compatibility; `ready = false` defers CarPlay
+    /// handoff while an active Bluetooth phone call is detected via iAP2 `0x4154`/`0x4155`).
+    SetAudioOutputReady {
+        ready: bool,
+    },
     DisconnectSession {
-        #[serde(default)]
         clear_bt_last: bool,
-        #[serde(default)]
         bt_mac: Option<String>,
     },
     /// Explicitly clears user-disconnect / pairing-mode suppression and resumes CarPlay discovery
     /// & Bluetooth paging (optionally prioritizing `bt_mac`).
     ConnectSession {
-        #[serde(default)]
         bt_mac: Option<String>,
     },
     SetPairingMode {
         active: bool,
     },
     ForgetDevice {
-        #[serde(default)]
         bt_mac: Option<String>,
-        #[serde(default)]
         controller_id: Option<String>,
     },
     ClearPairings,
     DumpDiag,
+}
+
+/// Direct `MapAccess` deserializer for `ContinuityCommand` (avoids `serde::private::de::Content`
+/// intermediate buffering and duplicate `ContentDeserializer` monomorphizations on embedded ARMv7).
+impl<'de> Deserialize<'de> for ContinuityCommand {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visitor;
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ContinuityCommand;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a ContinuityCommand object")
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut cmd_type: Option<String> = None;
+                let mut enabled: Option<bool> = None;
+                let mut request: Option<ModeChangeRequest> = None;
+                let mut url: Option<String> = None;
+                let mut action: Option<CarPlayHidAction> = None;
+                let mut label: Option<String> = None;
+                let mut icons: Option<Vec<OemIconDescriptor>> = None;
+                let mut fix: Option<GnssFix> = None;
+                let mut nmea_sentences: Option<Vec<String>> = None;
+                let mut gain_db: Option<f32> = None;
+                let mut hold: Option<bool> = None;
+                let mut ready: Option<bool> = None;
+                let mut clear_bt_last: Option<bool> = None;
+                let mut bt_mac: Option<String> = None;
+                let mut active: Option<bool> = None;
+                let mut controller_id: Option<String> = None;
+
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "type" => {
+                            if cmd_type.is_some() {
+                                return Err(serde::de::Error::duplicate_field("type"));
+                            }
+                            cmd_type = Some(map.next_value()?);
+                        }
+                        "enabled" => enabled = Some(map.next_value()?),
+                        "request" => request = Some(map.next_value()?),
+                        "url" => url = Some(map.next_value()?),
+                        "action" => action = Some(map.next_value()?),
+                        "label" => label = Some(map.next_value()?),
+                        "icons" => icons = Some(map.next_value()?),
+                        "fix" => fix = map.next_value()?,
+                        "nmea_sentences" => nmea_sentences = Some(map.next_value()?),
+                        "gain_db" => gain_db = Some(map.next_value()?),
+                        "hold" => hold = Some(map.next_value()?),
+                        "ready" => ready = Some(map.next_value()?),
+                        "clear_bt_last" => clear_bt_last = Some(map.next_value()?),
+                        "bt_mac" => bt_mac = map.next_value()?,
+                        "active" => active = Some(map.next_value()?),
+                        "controller_id" => controller_id = map.next_value()?,
+                        _ => {
+                            let _: serde::de::IgnoredAny = map.next_value()?;
+                        }
+                    }
+                }
+
+                let cmd_type = cmd_type.ok_or_else(|| serde::de::Error::missing_field("type"))?;
+                match cmd_type.as_str() {
+                    "set_night_mode" => Ok(ContinuityCommand::SetNightMode {
+                        enabled: enabled
+                            .ok_or_else(|| serde::de::Error::missing_field("enabled"))?,
+                    }),
+                    "change_modes" => Ok(ContinuityCommand::ChangeModes {
+                        request: request
+                            .ok_or_else(|| serde::de::Error::missing_field("request"))?,
+                    }),
+                    "request_ui" => Ok(ContinuityCommand::RequestUi {
+                        url: url.ok_or_else(|| serde::de::Error::missing_field("url"))?,
+                    }),
+                    "request_keyframe" => Ok(ContinuityCommand::RequestKeyframe),
+                    "send_hid" => Ok(ContinuityCommand::SendHid {
+                        action: action.ok_or_else(|| serde::de::Error::missing_field("action"))?,
+                    }),
+                    "set_oem_icons" => Ok(ContinuityCommand::SetOemIcons {
+                        label: label.ok_or_else(|| serde::de::Error::missing_field("label"))?,
+                        icons: icons.ok_or_else(|| serde::de::Error::missing_field("icons"))?,
+                    }),
+                    "send_location" => Ok(ContinuityCommand::SendLocation {
+                        fix,
+                        nmea_sentences: nmea_sentences
+                            .ok_or_else(|| serde::de::Error::missing_field("nmea_sentences"))?,
+                    }),
+                    "set_nav_gain" => Ok(ContinuityCommand::SetNavGain {
+                        gain_db: gain_db
+                            .ok_or_else(|| serde::de::Error::missing_field("gain_db"))?,
+                    }),
+                    "set_nav_split" => Ok(ContinuityCommand::SetNavSplit {
+                        enabled: enabled
+                            .ok_or_else(|| serde::de::Error::missing_field("enabled"))?,
+                        hold: hold.unwrap_or(false),
+                    }),
+                    "set_audio_output_ready" => Ok(ContinuityCommand::SetAudioOutputReady {
+                        ready: ready.ok_or_else(|| serde::de::Error::missing_field("ready"))?,
+                    }),
+                    "disconnect_session" => Ok(ContinuityCommand::DisconnectSession {
+                        clear_bt_last: clear_bt_last.unwrap_or(false),
+                        bt_mac,
+                    }),
+                    "connect_session" => Ok(ContinuityCommand::ConnectSession { bt_mac }),
+                    "set_pairing_mode" => Ok(ContinuityCommand::SetPairingMode {
+                        active: active.ok_or_else(|| serde::de::Error::missing_field("active"))?,
+                    }),
+                    "forget_device" => Ok(ContinuityCommand::ForgetDevice {
+                        bt_mac,
+                        controller_id,
+                    }),
+                    "clear_pairings" => Ok(ContinuityCommand::ClearPairings),
+                    "dump_diag" => Ok(ContinuityCommand::DumpDiag),
+                    other => Err(serde::de::Error::unknown_variant(
+                        other,
+                        &[
+                            "set_night_mode",
+                            "change_modes",
+                            "request_ui",
+                            "request_keyframe",
+                            "send_hid",
+                            "set_oem_icons",
+                            "send_location",
+                            "set_nav_gain",
+                            "set_nav_split",
+                            "set_audio_output_ready",
+                            "disconnect_session",
+                            "connect_session",
+                            "set_pairing_mode",
+                            "forget_device",
+                            "clear_pairings",
+                            "dump_diag",
+                        ],
+                    )),
+                }
+            }
+        }
+        deserializer.deserialize_map(Visitor)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -1242,9 +1451,9 @@ mod tests {
     }
 
     #[test]
-    fn golden_ipc_v1_commands_fixture_parses_all_15_variants() {
+    fn golden_ipc_v1_commands_fixture_parses_all_16_variants() {
         let fixture = include_str!("../../../fixtures/ipc_v1_commands.ndjson");
-        let mut seen = [false; 15];
+        let mut seen = [false; 16];
         let mut count = 0usize;
         for (idx, line) in fixture.lines().enumerate() {
             if line.trim().is_empty() {
@@ -1272,14 +1481,15 @@ mod tests {
                 ContinuityCommand::DumpDiag => 12,
                 ContinuityCommand::ConnectSession { .. } => 13,
                 ContinuityCommand::SetNavSplit { .. } => 14,
+                ContinuityCommand::SetAudioOutputReady { .. } => 15,
             };
             seen[slot] = true;
             count += 1;
         }
-        assert_eq!(count, 26);
+        assert_eq!(count, 28);
         assert!(
             seen.iter().all(|&b| b),
-            "every one of the 15 v1 command variants must be covered in golden fixture: {seen:?}"
+            "every one of the 16 v1 command variants must be covered in golden fixture: {seen:?}"
         );
 
         // Verify optional `hold` defaults cleanly to `false` for backward-compatible senders.
@@ -1768,7 +1978,7 @@ mod tests {
             collect_keys(&orig_val["cmd"], &mut cmd_keys);
             collect_keys(&rt_cmd_val, &mut cmd_keys);
         }
-        assert_eq!(cmd_types.len(), 15, "expected all 15 v1 command types");
+        assert_eq!(cmd_types.len(), 16, "expected all 16 v1 command types");
         for ct in &cmd_types {
             assert_doc_token(doc, ct, "command type");
         }
@@ -1887,6 +2097,7 @@ mod tests {
                 enabled: true,
                 hold: true,
             },
+            ContinuityCommand::SetAudioOutputReady { ready: false },
             ContinuityCommand::DisconnectSession {
                 clear_bt_last: true,
                 bt_mac: Some("02:00:00:00:00:01".into()),
@@ -1914,6 +2125,7 @@ mod tests {
                 | ContinuityCommand::SendLocation { .. }
                 | ContinuityCommand::SetNavGain { .. }
                 | ContinuityCommand::SetNavSplit { .. }
+                | ContinuityCommand::SetAudioOutputReady { .. }
                 | ContinuityCommand::DisconnectSession { .. }
                 | ContinuityCommand::ConnectSession { .. }
                 | ContinuityCommand::SetPairingMode { .. }
@@ -2345,12 +2557,64 @@ mod tests {
             "docs/IPC_V1.md concrete event examples must cover every v1 event type"
         );
         assert!(
-            validated_doc_cmds >= 15,
-            "expected >= 15 live-validated command examples in docs/IPC_V1.md, found {validated_doc_cmds}"
+            validated_doc_cmds >= 16,
+            "expected >= 16 live-validated command examples in docs/IPC_V1.md, found {validated_doc_cmds}"
         );
         assert!(
             validated_doc_evts >= 14,
             "expected >= 14 live-validated event examples in docs/IPC_V1.md, found {validated_doc_evts}"
         );
+    }
+
+    #[test]
+    fn direct_command_and_hid_deserializers_handle_field_order_nulls_and_rejections() {
+        // Tag after fields + extra unknown additive field
+        let env = ContinuityEnvelope::from_ndjson_line(
+            r#"{"v":1,"ts_ms":42,"cmd":{"ready":false,"future_ext":123,"type":"set_audio_output_ready"}}"#,
+        )
+        .expect("out-of-order set_audio_output_ready must parse");
+        assert_eq!(
+            env.body,
+            ContinuityMessage::Command(ContinuityCommand::SetAudioOutputReady { ready: false })
+        );
+
+        // Out-of-order CarPlayHidAction
+        let env_hid = ContinuityEnvelope::from_ndjson_line(
+            r#"{"v":1,"ts_ms":43,"cmd":{"action":{"pressed":true,"kind":"acBack"},"type":"send_hid"}}"#,
+        )
+        .expect("out-of-order acBack must parse");
+        assert_eq!(
+            env_hid.body,
+            ContinuityMessage::Command(ContinuityCommand::SendHid {
+                action: CarPlayHidAction::AcBack { pressed: true },
+            })
+        );
+
+        // Explicit null optional fields parse identically to omitted
+        let env_null = ContinuityEnvelope::from_ndjson_line(
+            r#"{"v":1,"ts_ms":44,"cmd":{"type":"disconnect_session","bt_mac":null}}"#,
+        )
+        .expect("explicit null bt_mac must parse");
+        assert_eq!(
+            env_null.body,
+            ContinuityMessage::Command(ContinuityCommand::DisconnectSession {
+                clear_bt_last: false,
+                bt_mac: None,
+            })
+        );
+
+        // Missing required fields, duplicate tags, and unknown variants fail closed
+        for bad in [
+            r#"{"v":1,"ts_ms":1,"cmd":{"type":"set_audio_output_ready"}}"#,
+            r#"{"v":1,"ts_ms":2,"cmd":{"type":"set_audio_output_ready","ready":null}}"#,
+            r#"{"v":1,"ts_ms":3,"cmd":{"type":"send_hid","action":{"kind":"acBack"}}}"#,
+            r#"{"v":1,"ts_ms":4,"cmd":{"type":"send_hid","action":{"kind":"bogus"}}}"#,
+            r#"{"v":1,"ts_ms":5,"cmd":{"type":"dump_diag","type":"clear_pairings"}}"#,
+        ] {
+            assert!(
+                ContinuityEnvelope::from_ndjson_line(bad).is_err(),
+                "malformed command must fail closed: {bad}"
+            );
+        }
     }
 }

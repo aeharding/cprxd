@@ -3705,3 +3705,92 @@ fn route_guidance_maps_all_maneuvers_0_to_53_route_states_and_backward_compat_js
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn active_call_mid_wifi_handoff_defers_ctrl_invite_and_mdns_until_ready_or_call_end() {
+    use cprx_rtsp::server::RtspCallbacks;
+
+    let dir = std::env::temp_dir().join(format!("cprxd-call-defer-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let mut cfg = EnvConfig::from_env();
+    cfg.run_dir = dir.clone();
+    cfg.homekit_path = dir.join("homekit.bin");
+    cfg.bt_cache_path = dir.join("bt-last.txt");
+    cfg.start_audio_output_unready = true;
+
+    let mut store = PairingStore::load_or_init(&cfg.homekit_path).unwrap();
+    store
+        .upsert_controller("11111111-2222-4333-8444-555555555555".into(), [0x55; 32])
+        .unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let st = SharedRuntimeState::new(
+        cfg,
+        Arc::clone(&stop),
+        "02:00:00:00:00:01".into(),
+        [0x02, 0x00, 0x00, 0x00, 0x00, 0x01],
+        "02:00:00:00:00:02".into(),
+        [0x02, 0x00, 0x00, 0x00, 0x00, 0x02],
+        Arc::new(Mutex::new(store)),
+        ActiveSessionControl::new(),
+    );
+    let cb = DaemonRtspCallbacks {
+        state: Arc::clone(&st),
+    };
+    let peer = CarPlayCtrlPeer {
+        instance: "TestPhone".into(),
+        bt_id: Some("AA:BB:CC:DD:EE:01".into()),
+        port: 49152,
+        addrs: vec!["192.0.2.10".parse().unwrap()],
+    };
+
+    // Started unready, no active call yet -> normal Wi-Fi invite & mDNS allowed!
+    assert!(!st.is_audio_output_ready());
+    assert!(!st.is_call_hijack_deferred());
+    assert!(!st.should_suppress_ctrl_invite());
+    assert!(st.can_advertise_mdns());
+    assert!(st.should_invite_mdns_peer(&peer));
+    assert!(!cb.should_suppress_incoming_session());
+
+    // Call becomes active mid-Wi-Fi-handoff while speakers are still off -> defer ALL connect paths!
+    st.set_bt_call_active(true);
+    assert!(st.is_call_hijack_deferred());
+    assert!(st.should_suppress_ctrl_invite());
+    assert!(!st.can_advertise_mdns());
+    assert!(!st.should_invite_mdns_peer(&peer));
+    assert!(cb.should_suppress_incoming_session());
+
+    // Release #1: IPC `SetAudioOutputReady { ready: true }` unblocks immediately + boosts mDNS!
+    let boosts_before = st.mdns_boost_count.load(Ordering::Relaxed);
+    st.handle_continuity_command(ContinuityCommand::SetAudioOutputReady { ready: true });
+    assert!(st.is_audio_output_ready());
+    assert!(!st.is_call_hijack_deferred());
+    assert!(!st.should_suppress_ctrl_invite());
+    assert!(st.can_advertise_mdns());
+    assert!(st.should_invite_mdns_peer(&peer));
+    assert!(!cb.should_suppress_incoming_session());
+    assert_eq!(
+        st.mdns_boost_count.load(Ordering::Relaxed),
+        boosts_before + 1
+    );
+
+    // Re-enter unready while call is still active -> deferred again;
+    // Release #2: BT call ends (`set_bt_call_active(false)`) unblocks immediately + boosts mDNS!
+    st.handle_continuity_command(ContinuityCommand::SetAudioOutputReady { ready: false });
+    assert!(st.is_call_hijack_deferred());
+    assert!(st.should_suppress_ctrl_invite());
+
+    let boosts_before2 = st.mdns_boost_count.load(Ordering::Relaxed);
+    st.set_bt_call_active(false);
+    assert!(!st.is_call_hijack_deferred());
+    assert!(!st.should_suppress_ctrl_invite());
+    assert!(st.should_invite_mdns_peer(&peer));
+    assert_eq!(
+        st.mdns_boost_count.load(Ordering::Relaxed),
+        boosts_before2 + 1
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = std::fs::remove_dir_all(&dir);
+}

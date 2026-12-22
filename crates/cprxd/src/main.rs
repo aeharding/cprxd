@@ -282,6 +282,9 @@ fn main() -> ExitCode {
                --bose-split / --no-bose-split Enable/disable 20 ms Bose L-nav / R-media split (default off)\n\
                --advertise-aac-lc             Advertise MainHighAudio stream_type=102 AAC-LC (default on)\n\
                --no-advertise-aac-lc          Disable MainHighAudio stream_type=102 advertisement (PCM 100 fallback)\n\
+               --start-audio-output-unready   Start with audio_output_ready=false until IPC set_audio_output_ready(true)\n\
+               --telephony-aec <on|off>       Enable/disable pure-Rust telephony echo canceller (default on)\n\
+               --no-telephony-aec             Disable telephony echo canceller\n\
                --iface <ifname>               Wi-Fi AP interface (default wlan0)\n\
                --hci <hci>                    BlueZ HCI adapter (default hci0)\n\
                --ssid <ssid>                  Wi-Fi AP SSID advertised via iAP2 (passphrase via CPRX_PASS)\n\
@@ -349,7 +352,7 @@ fn main() -> ExitCode {
 
     cprx_life!(
         "DAEMON_START",
-        "version={} neon={} bluez_dbus={} iface={} hci={} channel={} ssid={:?} rtsp_port={} geom={}x{} disp_feat=0x{:x} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} touch_resample={} alsa_dev={} aac_lc={} mfi_sap_bit26={} bose_nav_split={} bt_agent={} bt_disc={}",
+        "version={} neon={} bluez_dbus={} iface={} hci={} channel={} ssid={:?} rtsp_port={} geom={}x{} disp_feat=0x{:x} coex={:?} run_dir={} vpu_sock={} primary_input={:?} ev_stop_wait={} touch_resample={} alsa_dev={} aac_lc={} mfi_sap_bit26={} bose_nav_split={} audio_ready={} telephony_aec={} bt_agent={} bt_disc={}",
         env!("CARGO_PKG_VERSION"),
         aead::neon_enabled(),
         cfg!(all(target_os = "linux", feature = "bluez-dbus")),
@@ -371,6 +374,8 @@ fn main() -> ExitCode {
         cfg.advertise_aac_lc,
         cfg.mfi_sap_bit26,
         cfg.bose_nav_split,
+        !cfg.start_audio_output_unready,
+        cfg.telephony_aec,
         cfg.bt_manage_agent,
         cfg.bt_manage_discoverable
     );
@@ -450,6 +455,7 @@ fn main() -> ExitCode {
             firmware_version: env!("CARGO_PKG_VERSION").to_string(),
             manage_agent: cfg.bt_manage_agent,
             manage_discoverable: cfg.bt_manage_discoverable,
+            audio_output_ready: Arc::clone(&state.audio_output_ready),
         };
         let state_bt = Arc::clone(&state);
         let ctl = cprx_iap2::bluez::dbus_impl::spawn_bluez_manager(
@@ -544,7 +550,18 @@ fn main() -> ExitCode {
                         cprx_iap2::control::Iap2Event::Authenticated => {
                             log::emit_boot_stage("iap2_auth_ok", Some(&peer_mac));
                         }
+                        cprx_iap2::control::Iap2Event::CallState(ref cs) => {
+                            let active = cprx_iap2::control::is_call_state_active(cs.status);
+                            state_bt.set_bt_call_active(active);
+                        }
+                        cprx_iap2::control::Iap2Event::WifiCredentialsDeferred { call_active } => {
+                            cprx_life!(
+                                "CALL_HIJACK_DEFER",
+                                "stage=bt_wifi_creds peer_mac={peer_mac} call_active={call_active}"
+                            );
+                        }
                         cprx_iap2::control::Iap2Event::WifiCredentialsSent => {
+                            state_bt.clear_bt_call_active();
                             state_bt.record_bt_peer_mac(&peer_mac);
                             state_bt.touch_carplay_incoming();
                             log::emit_boot_stage("iap2_wifi_sent", Some(&peer_mac));
@@ -680,11 +697,7 @@ fn main() -> ExitCode {
             iface_index,
             session_ctl.clone(),
             Arc::clone(&stop),
-            move || {
-                state_for_inviter.is_mdns_autoconnect_suppressed()
-                    || (!state_for_inviter.has_eligible_paired_controllers()
-                        && !state_for_inviter.is_pair_setup_allowed())
-            },
+            move || state_for_inviter.should_suppress_ctrl_invite(),
             move |msg| {
                 if msg.contains("CARPLAY_CTRL_INVITE:")
                     && msg.contains("200")

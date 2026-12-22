@@ -50,6 +50,16 @@ pub const MAX_RAW_PARAM_SUMMARY: usize = 20;
 pub const MSG_START_CALL_STATE: u16 = 0x4154;
 pub const MSG_CALL_STATE_UPDATE: u16 = 0x4155;
 pub const MSG_STOP_CALL_STATE: u16 = 0x4156;
+/// Maximum probe window when `0x5702 RequestWiFiConfig` arrives before the peer's initial
+/// `0x4155 CallStateUpdate` snapshot while audio output is not yet ready (bounds non-call pre-wake).
+pub const BT_CALL_PROBE_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Returns `true` when an iAP2 `CallStateUpdate` (`0x4155`) status represents an active/in-progress
+/// phone call (`1=Sending/Dialing`, `2=Ringing`, `3=Connecting`, `4=Active`, `5=Held`).
+/// `0=Disconnected` and `6=Disconnecting` return `false`.
+pub const fn is_call_state_active(status: u8) -> bool {
+    matches!(status, 1..=5)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CsmMessage {
@@ -369,6 +379,11 @@ pub enum Iap2Event {
     Identified,
     IdentificationRejected,
     WifiCredentialsSent,
+    /// Emitted when BT bootstrap defers `0x5703 WiFiConfigurationInformation` while audio output
+    /// is not ready (`call_active=true`: active phone call; `false`: bounded initial probe window).
+    WifiCredentialsDeferred {
+        call_active: bool,
+    },
     LocationControl {
         active: bool,
         mask: LocationMask,
@@ -399,6 +414,9 @@ impl std::fmt::Debug for Iap2Event {
             Self::Identified => f.write_str("Identified"),
             Self::IdentificationRejected => f.write_str("IdentificationRejected"),
             Self::WifiCredentialsSent => f.write_str("WifiCredentialsSent"),
+            Self::WifiCredentialsDeferred { call_active } => {
+                write!(f, "WifiCredentialsDeferred(call_active={call_active})")
+            }
             Self::LocationControl { active, .. } => write!(f, "LocationControl(active={active})"),
             Self::RouteGuidance(rg) => write!(f, "RouteGuidance(state={})", rg.route_state),
             Self::RouteGuidanceManeuverCached { index, .. } => {
@@ -412,6 +430,12 @@ impl std::fmt::Debug for Iap2Event {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DeferredWifiHandoff {
+    AwaitingProbe { since: Instant },
+    ActiveCall,
+}
+
 /// Stateful iAP2 Control Session handler for both BT bootstrap and Wi-Fi CarPlay sessions.
 pub struct Iap2ControlSession {
     cfg: Iap2SessionConfig,
@@ -419,6 +443,10 @@ pub struct Iap2ControlSession {
     maneuver_cache: Vec<RouteGuidanceManeuverEntry>,
     active_maneuver_index: Option<u16>,
     last_wifi_creds_sent: Option<Instant>,
+    bt_call_updates_started: bool,
+    bt_call_state_seen: bool,
+    bt_call_active: bool,
+    wifi_handoff_deferred: Option<DeferredWifiHandoff>,
 }
 
 impl Iap2ControlSession {
@@ -429,7 +457,55 @@ impl Iap2ControlSession {
             maneuver_cache: Vec::new(),
             active_maneuver_index: None,
             last_wifi_creds_sent: None,
+            bt_call_updates_started: false,
+            bt_call_state_seen: false,
+            bt_call_active: false,
+            wifi_handoff_deferred: None,
         }
+    }
+
+    pub fn has_deferred_wifi_handoff(&self) -> bool {
+        self.wifi_handoff_deferred.is_some()
+    }
+
+    fn emit_wifi_handoff(
+        &mut self,
+        out: &mut Vec<Vec<u8>>,
+        events: &mut Vec<Iap2Event>,
+        now: Instant,
+    ) {
+        self.wifi_handoff_deferred = None;
+        self.last_wifi_creds_sent = Some(now);
+        out.push(self.build_wifi_config_info().encode());
+        if self.cfg.mode == Iap2TransportMode::BluetoothBootstrap && self.bt_call_updates_started {
+            self.bt_call_updates_started = false;
+            out.push(CsmMessage::new(MSG_STOP_CALL_STATE).encode());
+        }
+        events.push(Iap2Event::WifiCredentialsSent);
+    }
+
+    /// Checks whether a deferred Bluetooth Wi-Fi handoff (`0x5703`) should now be flushed because
+    /// `audio_output_ready` transitioned to `true` or the bounded initial `0x4155` probe window
+    /// (`BT_CALL_PROBE_TIMEOUT = 250 ms`) elapsed with no active call reported.
+    pub fn poll_deferred_handoff(
+        &mut self,
+        audio_output_ready: bool,
+        now: Instant,
+    ) -> (Vec<Vec<u8>>, Vec<Iap2Event>) {
+        let should_release = match self.wifi_handoff_deferred {
+            None => false,
+            Some(DeferredWifiHandoff::AwaitingProbe { since }) => {
+                audio_output_ready || now.saturating_duration_since(since) >= BT_CALL_PROBE_TIMEOUT
+            }
+            Some(DeferredWifiHandoff::ActiveCall) => audio_output_ready,
+        };
+        if !should_release {
+            return (Vec::new(), Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut events = Vec::new();
+        self.emit_wifi_handoff(&mut out, &mut events, now);
+        (out, events)
     }
 
     /// Builds `StartRouteGuidanceUpdates` (`0x5200`) with required `0x0000 ComponentID`.
@@ -487,11 +563,23 @@ impl Iap2ControlSession {
         self.last_guidance.exit_number = entry.exit_number;
     }
 
-    /// Processes an incoming Control Session payload and returns `(outbound_csm_frames, events)`.
+    /// Processes an incoming Control Session payload assuming audio output is ready (`0 ms` fast path).
     pub fn handle_message(
         &mut self,
         csm_bytes: &[u8],
         mfi: &dyn MfiProvider,
+    ) -> Result<(Vec<Vec<u8>>, Vec<Iap2Event>), String> {
+        self.handle_message_with_readiness(csm_bytes, mfi, true, Instant::now())
+    }
+
+    /// Processes an incoming Control Session payload with explicit host `audio_output_ready`
+    /// state and monotonic clock `now`, returning `(outbound_csm_frames, events)`.
+    pub fn handle_message_with_readiness(
+        &mut self,
+        csm_bytes: &[u8],
+        mfi: &dyn MfiProvider,
+        audio_output_ready: bool,
+        now: Instant,
     ) -> Result<(Vec<Vec<u8>>, Vec<Iap2Event>), String> {
         let msg = CsmMessage::decode(csm_bytes).ok_or_else(|| "malformed iAP2 CSM".to_string())?;
         let mut out = Vec::new();
@@ -525,12 +613,20 @@ impl Iap2ControlSession {
             }
             MSG_IDENTIFICATION_ACCEPTED => {
                 events.push(Iap2Event::Identified);
-                if self.cfg.mode == Iap2TransportMode::WifiInSession {
-                    if self.cfg.enable_route_guidance {
-                        out.push(Self::build_start_route_guidance().encode());
+                match self.cfg.mode {
+                    Iap2TransportMode::WifiInSession => {
+                        if self.cfg.enable_route_guidance {
+                            out.push(Self::build_start_route_guidance().encode());
+                        }
+                        if self.cfg.enable_call_state {
+                            out.push(CsmMessage::new(MSG_START_CALL_STATE).encode());
+                        }
                     }
-                    if self.cfg.enable_call_state {
-                        out.push(CsmMessage::new(MSG_START_CALL_STATE).encode());
+                    Iap2TransportMode::BluetoothBootstrap => {
+                        if self.cfg.enable_call_state && !audio_output_ready {
+                            out.push(CsmMessage::new(MSG_START_CALL_STATE).encode());
+                            self.bt_call_updates_started = true;
+                        }
                     }
                 }
             }
@@ -542,11 +638,30 @@ impl Iap2ControlSession {
                 // mid-scan (which triggers iOS WiFiDeviceAbortScan / -3925 AssociationFailure).
                 let recently_sent = self
                     .last_wifi_creds_sent
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(5));
+                    .is_some_and(|t| now.saturating_duration_since(t) < Duration::from_secs(5));
                 if !recently_sent {
-                    self.last_wifi_creds_sent = Some(Instant::now());
-                    out.push(self.build_wifi_config_info().encode());
-                    events.push(Iap2Event::WifiCredentialsSent);
+                    if audio_output_ready
+                        || self.cfg.mode != Iap2TransportMode::BluetoothBootstrap
+                        || !self.cfg.enable_call_state
+                    {
+                        self.emit_wifi_handoff(&mut out, &mut events, now);
+                    } else if self.bt_call_active {
+                        if !matches!(
+                            self.wifi_handoff_deferred,
+                            Some(DeferredWifiHandoff::ActiveCall)
+                        ) {
+                            self.wifi_handoff_deferred = Some(DeferredWifiHandoff::ActiveCall);
+                            events.push(Iap2Event::WifiCredentialsDeferred { call_active: true });
+                        }
+                    } else if !self.bt_call_state_seen && self.bt_call_updates_started {
+                        if self.wifi_handoff_deferred.is_none() {
+                            self.wifi_handoff_deferred =
+                                Some(DeferredWifiHandoff::AwaitingProbe { since: now });
+                            events.push(Iap2Event::WifiCredentialsDeferred { call_active: false });
+                        }
+                    } else {
+                        self.emit_wifi_handoff(&mut out, &mut events, now);
+                    }
                 }
             }
             MSG_START_LOCATION => {
@@ -734,6 +849,21 @@ impl Iap2ControlSession {
                     call_uuid: msg.find_str(0x0004),
                 };
                 events.push(Iap2Event::CallState(data));
+                if self.cfg.mode == Iap2TransportMode::BluetoothBootstrap {
+                    self.bt_call_state_seen = true;
+                    self.bt_call_active = is_call_state_active(status);
+                    if self.wifi_handoff_deferred.is_some() {
+                        if !self.bt_call_active || audio_output_ready {
+                            self.emit_wifi_handoff(&mut out, &mut events, now);
+                        } else if !matches!(
+                            self.wifi_handoff_deferred,
+                            Some(DeferredWifiHandoff::ActiveCall)
+                        ) {
+                            self.wifi_handoff_deferred = Some(DeferredWifiHandoff::ActiveCall);
+                            events.push(Iap2Event::WifiCredentialsDeferred { call_active: true });
+                        }
+                    }
+                }
             }
             other_id => {
                 events.push(Iap2Event::UnhandledMessage {
@@ -766,8 +896,20 @@ impl Iap2ControlSession {
 
         match self.cfg.mode {
             Iap2TransportMode::BluetoothBootstrap => {
-                msg.push_u16_list(0x0006, &[MSG_WIFI_CONFIG_INFO]);
-                msg.push_u16_list(0x0007, &[MSG_REQUEST_WIFI_CONFIG]);
+                if self.cfg.enable_call_state {
+                    msg.push_u16_list(
+                        0x0006,
+                        &[
+                            MSG_WIFI_CONFIG_INFO,
+                            MSG_START_CALL_STATE,
+                            MSG_STOP_CALL_STATE,
+                        ],
+                    );
+                    msg.push_u16_list(0x0007, &[MSG_REQUEST_WIFI_CONFIG, MSG_CALL_STATE_UPDATE]);
+                } else {
+                    msg.push_u16_list(0x0006, &[MSG_WIFI_CONFIG_INFO]);
+                    msg.push_u16_list(0x0007, &[MSG_REQUEST_WIFI_CONFIG]);
+                }
             }
             Iap2TransportMode::WifiInSession => {
                 // Omit 0x5702/0x5703 on Wi-Fi iAP2 so iOS accessoryd doesn't auto-send
@@ -1340,6 +1482,269 @@ mod tests {
                 msg_id: 0x5999,
                 param_summary: vec![(0x0000, 2), (0x0005, 1)],
             }]
+        );
+    }
+
+    #[test]
+    fn bt_call_state_deferral_covers_ready_active_call_release_hangup_and_probe_timeout() {
+        let mfi = MockMfiProvider::new(vec![0x30; 64], vec![0xAA; 64]);
+        let make_bt_cfg = |enable_call_state: bool| Iap2SessionConfig {
+            mode: Iap2TransportMode::BluetoothBootstrap,
+            name: "CarPlay".into(),
+            model: "cprxd-1".into(),
+            manufacturer: "cprxd".into(),
+            serial: "CP00112233".into(),
+            firmware_version: "0.3.0".into(),
+            hardware_version: "1.0".into(),
+            bt_mac: [0x02, 0x11, 0x22, 0x33, 0x44, 0x55],
+            wifi_bssid: [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+            wifi_ssid: "CarPlay-AP".into(),
+            wifi_passphrase: "test-passphrase-123".into(),
+            wifi_channel: 6,
+            enable_location: false,
+            enable_route_guidance: false,
+            enable_call_state,
+        };
+        let call_msg = |status: u8| {
+            let mut m = CsmMessage::new(MSG_CALL_STATE_UPDATE);
+            m.push_u8(0x0002, status);
+            m.encode()
+        };
+        let t0 = Instant::now();
+
+        // Status classification helper check (1..=5 active; 0 Disconnected, 6 Disconnecting inactive)
+        assert!(!is_call_state_active(0));
+        for active in 1..=5 {
+            assert!(is_call_state_active(active));
+        }
+        assert!(!is_call_state_active(6));
+
+        // (a) audio_output_ready=true -> 0 ms immediate 0x5703, zero 0x4154/0x4155/0x4156 overhead
+        let mut sess_ready = Iap2ControlSession::new(make_bt_cfg(false));
+        let (id_out, _) = sess_ready
+            .handle_message_with_readiness(
+                &CsmMessage::new(MSG_START_IDENTIFICATION).encode(),
+                &mfi,
+                true,
+                t0,
+            )
+            .unwrap();
+        let id_csm = CsmMessage::decode(&id_out[0]).unwrap();
+        assert_eq!(
+            id_csm.find(0x0006).unwrap(),
+            &MSG_WIFI_CONFIG_INFO.to_be_bytes()
+        );
+        assert_eq!(
+            id_csm.find(0x0007).unwrap(),
+            &MSG_REQUEST_WIFI_CONFIG.to_be_bytes()
+        );
+        let (acc_out, _) = sess_ready
+            .handle_message_with_readiness(
+                &CsmMessage::new(MSG_IDENTIFICATION_ACCEPTED).encode(),
+                &mfi,
+                true,
+                t0,
+            )
+            .unwrap();
+        assert!(acc_out.is_empty());
+        let (wifi_out, wifi_evs) = sess_ready
+            .handle_message_with_readiness(
+                &CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(),
+                &mfi,
+                true,
+                t0,
+            )
+            .unwrap();
+        assert_eq!(wifi_evs, vec![Iap2Event::WifiCredentialsSent]);
+        assert_eq!(wifi_out.len(), 1);
+        assert_eq!(
+            CsmMessage::decode(&wifi_out[0]).unwrap().msg_id,
+            MSG_WIFI_CONFIG_INFO
+        );
+        assert!(!sess_ready.has_deferred_wifi_handoff());
+
+        // (b) audio_output_ready=false + 0x4155 Active -> 0x5703 deferred;
+        // (c) set_audio_output_ready(true) releases deferred 0x5703 + 0x4156 immediately!
+        let mut sess_call = Iap2ControlSession::new(make_bt_cfg(true));
+        let (id_out2, _) = sess_call
+            .handle_message_with_readiness(
+                &CsmMessage::new(MSG_START_IDENTIFICATION).encode(),
+                &mfi,
+                false,
+                t0,
+            )
+            .unwrap();
+        let id_csm2 = CsmMessage::decode(&id_out2[0]).unwrap();
+        let sent_ids: Vec<u16> = id_csm2
+            .find(0x0006)
+            .unwrap()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        let recv_ids: Vec<u16> = id_csm2
+            .find(0x0007)
+            .unwrap()
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_be_bytes(c))
+            .collect();
+        assert_eq!(
+            sent_ids,
+            vec![
+                MSG_WIFI_CONFIG_INFO,
+                MSG_START_CALL_STATE,
+                MSG_STOP_CALL_STATE
+            ]
+        );
+        assert_eq!(
+            recv_ids,
+            vec![MSG_REQUEST_WIFI_CONFIG, MSG_CALL_STATE_UPDATE]
+        );
+
+        let (acc_out2, _) = sess_call
+            .handle_message_with_readiness(
+                &CsmMessage::new(MSG_IDENTIFICATION_ACCEPTED).encode(),
+                &mfi,
+                false,
+                t0,
+            )
+            .unwrap();
+        assert_eq!(acc_out2.len(), 1);
+        assert_eq!(
+            CsmMessage::decode(&acc_out2[0]).unwrap().msg_id,
+            MSG_START_CALL_STATE
+        );
+
+        let (call_out, call_evs) = sess_call
+            .handle_message_with_readiness(&call_msg(4), &mfi, false, t0)
+            .unwrap();
+        assert!(call_out.is_empty());
+        assert!(matches!(call_evs[0], Iap2Event::CallState(ref c) if c.status == 4));
+
+        let (def_out, def_evs) = sess_call
+            .handle_message_with_readiness(
+                &CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(),
+                &mfi,
+                false,
+                t0,
+            )
+            .unwrap();
+        assert!(def_out.is_empty());
+        assert_eq!(
+            def_evs,
+            vec![Iap2Event::WifiCredentialsDeferred { call_active: true }]
+        );
+        assert!(sess_call.has_deferred_wifi_handoff());
+        // Must remain deferred even well past 250 ms while call is active & audio not ready
+        let (still_out, still_evs) =
+            sess_call.poll_deferred_handoff(false, t0 + Duration::from_secs(60));
+        assert!(still_out.is_empty());
+        assert!(still_evs.is_empty());
+        assert!(sess_call.has_deferred_wifi_handoff());
+
+        // Flipping audio_output_ready=true flushes 0x5703 + 0x4156 immediately
+        let (rel_out, rel_evs) =
+            sess_call.poll_deferred_handoff(true, t0 + Duration::from_secs(61));
+        assert_eq!(rel_evs, vec![Iap2Event::WifiCredentialsSent]);
+        assert_eq!(rel_out.len(), 2);
+        assert_eq!(
+            CsmMessage::decode(&rel_out[0]).unwrap().msg_id,
+            MSG_WIFI_CONFIG_INFO
+        );
+        assert_eq!(
+            CsmMessage::decode(&rel_out[1]).unwrap().msg_id,
+            MSG_STOP_CALL_STATE
+        );
+        assert!(!sess_call.has_deferred_wifi_handoff());
+
+        // (d) 0x5702 arrives BEFORE 0x4155 -> bounded probe upgraded by 0x4155 Active -> released
+        //     immediately on 0x4155 Disconnected even while audio_output_ready remains false!
+        let mut sess_hangup = Iap2ControlSession::new(make_bt_cfg(true));
+        let _ = sess_hangup
+            .handle_message_with_readiness(
+                &CsmMessage::new(MSG_IDENTIFICATION_ACCEPTED).encode(),
+                &mfi,
+                false,
+                t0,
+            )
+            .unwrap();
+        let (p_out, p_evs) = sess_hangup
+            .handle_message_with_readiness(
+                &CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(),
+                &mfi,
+                false,
+                t0,
+            )
+            .unwrap();
+        assert!(p_out.is_empty());
+        assert_eq!(
+            p_evs,
+            vec![Iap2Event::WifiCredentialsDeferred { call_active: false }]
+        );
+        // Active call arrives at +40 ms -> upgrades probe to ActiveCall deferral
+        let (a_out, a_evs) = sess_hangup
+            .handle_message_with_readiness(
+                &call_msg(2),
+                &mfi,
+                false,
+                t0 + Duration::from_millis(40),
+            )
+            .unwrap();
+        assert!(a_out.is_empty());
+        assert!(a_evs.contains(&Iap2Event::WifiCredentialsDeferred { call_active: true }));
+        let (hold_out, _) = sess_hangup.poll_deferred_handoff(false, t0 + Duration::from_secs(5));
+        assert!(hold_out.is_empty());
+        // Call ends (status=0 Disconnected) -> immediately flushes 0x5703 + 0x4156!
+        let (h_out, h_evs) = sess_hangup
+            .handle_message_with_readiness(&call_msg(0), &mfi, false, t0 + Duration::from_secs(6))
+            .unwrap();
+        assert!(h_evs.contains(&Iap2Event::WifiCredentialsSent));
+        assert_eq!(h_out.len(), 2);
+        assert_eq!(
+            CsmMessage::decode(&h_out[0]).unwrap().msg_id,
+            MSG_WIFI_CONFIG_INFO
+        );
+        assert_eq!(
+            CsmMessage::decode(&h_out[1]).unwrap().msg_id,
+            MSG_STOP_CALL_STATE
+        );
+
+        // (e) Non-call pre-wake safety bound: if peer never sends 0x4155, bounded 250 ms probe
+        //     releases 0x5703 automatically so pre-wake never hangs!
+        let mut sess_probe = Iap2ControlSession::new(make_bt_cfg(true));
+        let _ = sess_probe
+            .handle_message_with_readiness(
+                &CsmMessage::new(MSG_IDENTIFICATION_ACCEPTED).encode(),
+                &mfi,
+                false,
+                t0,
+            )
+            .unwrap();
+        let (w_out, _) = sess_probe
+            .handle_message_with_readiness(
+                &CsmMessage::new(MSG_REQUEST_WIFI_CONFIG).encode(),
+                &mfi,
+                false,
+                t0,
+            )
+            .unwrap();
+        assert!(w_out.is_empty());
+        let (early_out, _) =
+            sess_probe.poll_deferred_handoff(false, t0 + Duration::from_millis(200));
+        assert!(early_out.is_empty());
+        let (tm_out, tm_evs) = sess_probe.poll_deferred_handoff(false, t0 + BT_CALL_PROBE_TIMEOUT);
+        assert_eq!(tm_evs, vec![Iap2Event::WifiCredentialsSent]);
+        assert_eq!(tm_out.len(), 2);
+        assert_eq!(
+            CsmMessage::decode(&tm_out[0]).unwrap().msg_id,
+            MSG_WIFI_CONFIG_INFO
+        );
+        assert_eq!(
+            CsmMessage::decode(&tm_out[1]).unwrap().msg_id,
+            MSG_STOP_CALL_STATE
         );
     }
 }

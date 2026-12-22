@@ -206,7 +206,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
     }
 
     fn should_suppress_incoming_session(&self) -> bool {
-        self.state.is_mdns_autoconnect_suppressed()
+        self.state.is_mdns_autoconnect_suppressed() || self.state.is_call_hijack_deferred()
     }
 
     fn should_suppress_incoming_peer(&self, peer_ip: IpAddr) -> bool {
@@ -317,6 +317,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         }
         self.state.reset_location_forwarder();
         self.state.consume_bt_handoff_on_session_live();
+        self.state.clear_bt_call_active();
         self.state.post_creds_rfcomm.notify_all();
         self.state
             .disconnect_cmd_active
@@ -595,6 +596,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             shared_secret: setup.shared_secret,
             alsa_dev: self.state.cfg.alsa_dev.clone(),
             mic_tx_sndbuf: self.state.cfg.mic_tx_sndbuf,
+            telephony_aec: self.state.cfg.telephony_aec,
         };
         let (ports, handle) = spawn_rtp_audio_stream(rtp_cfg, mixer, |msg| {
             if msg.starts_with("AUDIO_RX_ERR:") {
