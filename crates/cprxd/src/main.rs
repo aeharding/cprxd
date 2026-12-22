@@ -523,6 +523,7 @@ fn main() -> ExitCode {
                         "peer_mac={peer_mac} wifi_creds_sent={wifi_creds_sent} close_reason={} elapsed_ms={elapsed_ms} unacked={unacked}",
                         close_reason.as_str()
                     );
+                    state_bt.on_bt_rfcomm_closed();
                     if wifi_creds_sent {
                         state_bt.notify_post_creds_rfcomm_closed();
                     }
@@ -550,8 +551,7 @@ fn main() -> ExitCode {
                         cprx_iap2::control::Iap2Event::Authenticated => {
                             log::emit_boot_stage("iap2_auth_ok", Some(&peer_mac));
                         }
-                        cprx_iap2::control::Iap2Event::CallState(ref cs) => {
-                            let active = cprx_iap2::control::is_call_state_active(cs.status);
+                        cprx_iap2::control::Iap2Event::BtCallActivity { active } => {
                             state_bt.set_bt_call_active(active);
                         }
                         cprx_iap2::control::Iap2Event::WifiCredentialsDeferred { call_active } => {

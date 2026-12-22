@@ -3,7 +3,7 @@
 //! Microphone Transmitter (`type=100`, `input=true`, `PT=100`, `SO_SNDBUF=32768`, `AC_BE=0x00`,
 //! drop `>160 ms` stale frames) (`docs/WIRE_SPEC.md` §11.1).
 
-use crate::aec::{AecRefRing, TelephonyAec};
+use crate::aec::{AecRefConsumerGuard, AecRefRing, TelephonyAec};
 use crate::codecs::{
     AudioCodecKind, AudioFormatSpec, DownlinkDecoder, Stereo48kResampler, UplinkEncoder,
     downsample_48k_to_mono,
@@ -32,6 +32,43 @@ pub const RTP_MIN_ENC_PACKET_LEN: usize = RTP_HEADER_LEN + RTP_TAG_LEN + RTP_NON
 pub const MIC_MAX_FRAME_AGE_MS: u64 = 160;
 pub const L16_MAX_UPLINK_FRAMES: usize = 352;
 pub const AUDIO_RX_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+/// Bounded startup wait when claiming `AecRefRing` during back-to-back telephony stream handover
+/// (a dying `cprx-mic-tx` thread may still be blocked in a `10 ms` ALSA read/sleep while holding
+/// `AecRefConsumerGuard`). Zero delay when uncontended.
+const AEC_ACTIVATE_RETRY_WINDOW: Duration = Duration::from_millis(60);
+const AEC_ACTIVATE_RETRY_POLL: Duration = Duration::from_millis(3);
+
+fn try_activate_aec_with_retry(
+    ring: &Arc<AecRefRing>,
+    stop: &AtomicBool,
+    max_wait: Duration,
+) -> Option<AecRefConsumerGuard> {
+    if let Some(guard) = ring.try_activate() {
+        return Some(guard);
+    }
+    if max_wait.is_zero() {
+        return None;
+    }
+    let started = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        let elapsed = started.elapsed();
+        if elapsed >= max_wait {
+            break;
+        }
+        thread::sleep(
+            max_wait
+                .saturating_sub(elapsed)
+                .min(AEC_ACTIVATE_RETRY_POLL),
+        );
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        if let Some(guard) = ring.try_activate() {
+            return Some(guard);
+        }
+    }
+    None
+}
 
 /// Per-category rate limiter for RTP audio RX decrypt/decode errors so malformed or
 /// wrong-key packets fail loudly without spamming stderr at 50 Hz.
@@ -1082,6 +1119,27 @@ fn run_uplink_mic_tx(
         return;
     };
 
+    // Activate pure-Rust telephony AEC ONLY when `audioType == "telephony"` and enabled.
+    // Declared BEFORE `cap_pcm` so on thread exit `cap_pcm` closes ALSA capture FIRST and
+    // `AecRefConsumerGuard` releases SECOND; `try_activate_aec_with_retry` handles back-to-back
+    // telephony stream handovers without blocking uncontended starts (0 ms when free).
+    let mut aec_ref = aec_ref;
+    let mut aec_state = aec_ref.as_ref().and_then(|ring| {
+        let guard = try_activate_aec_with_retry(ring, &stop, AEC_ACTIVATE_RETRY_WINDOW)?;
+        Some((
+            Arc::clone(ring),
+            guard,
+            TelephonyAec::new_boxed(spec.sample_rate),
+            [0i16; 480],
+        ))
+    });
+    if aec_state.is_some() {
+        aec_ref = None;
+    }
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+
     #[cfg(target_os = "linux")]
     let mut cap_pcm = {
         let (card, dev) = crate::alsa::parse_alsa_card_dev(alsa_dev);
@@ -1113,18 +1171,6 @@ fn run_uplink_mic_tx(
     let mut mono_acc: Vec<i16> = Vec::with_capacity(target_pkt_frames * 2 + 512);
     let mut encoded: Vec<u8> = Vec::with_capacity(1024);
     let mut rtp_wire: Vec<u8> = Vec::with_capacity(1100);
-    // Activate pure-Rust telephony AEC ONLY when `audioType == "telephony"` and enabled;
-    // RAII guard releases `AecRefRing` cleanly on thread exit.
-    let mut aec_state = aec_ref.and_then(|ring| {
-        let guard = ring.try_activate()?;
-        Some((
-            ring,
-            guard,
-            TelephonyAec::new_boxed(spec.sample_rate),
-            [0i16; 480],
-        ))
-    });
-    let aec_active = aec_state.is_some();
     let mut seq: u16 = 0;
     let mut rtp_ts: u32 = 0;
     let mut nonce_ctr: u64 = 0;
@@ -1162,6 +1208,26 @@ fn run_uplink_mic_tx(
 
         if acc_started_ms.is_none() {
             acc_started_ms = Some(now_ms);
+        }
+        // Lazy capture-loop retry: even if a prior `cprx-mic-tx` took >60 ms to exit ALSA,
+        // claim `AecRefRing` as soon as it frees instead of staying stuck `aec=off` for the call.
+        if aec_state.is_none()
+            && let Some(ref ring) = aec_ref
+            && let Some(guard) = ring.try_activate()
+        {
+            aec_state = Some((
+                Arc::clone(ring),
+                guard,
+                TelephonyAec::new_boxed(spec.sample_rate),
+                [0i16; 480],
+            ));
+            aec_ref = None;
+            if !first_pkt {
+                on_log(&format!(
+                    "CARPLAY_MIC_AEC_ACTIVE: codec={:?} rate={} late=true",
+                    spec.codec, spec.sample_rate
+                ));
+            }
         }
         if let Some((ref ring, _, ref mut aec, ref mut ref_48k)) = aec_state {
             let n_frames = (raw_cap.len() / usize::from(cap_ch.clamp(1, 2))).min(ref_48k.len());
@@ -1205,7 +1271,7 @@ fn run_uplink_mic_tx(
                         spec.codec,
                         spec.sample_rate,
                         target_pkt_frames,
-                        if aec_active { "on" } else { "off" },
+                        if aec_state.is_some() { "on" } else { "off" },
                         peer_addr,
                         rtp_wire.len()
                     ));
@@ -2446,5 +2512,191 @@ mod tests {
         assert!(!should_enable_telephony_aec(true, "media"));
         assert!(!should_enable_telephony_aec(true, "alert"));
         assert!(!should_enable_telephony_aec(true, ""));
+    }
+
+    #[test]
+    fn telephony_aec_handover_reclaims_ring_across_async_prior_guard_drop() {
+        use crate::alsa::StereoPlaybackSink;
+        use crate::mixer::{AudioMixerHandle, MixerCallbacks};
+        use std::net::Ipv4Addr;
+        use std::sync::Mutex;
+
+        // 1) Unit checks on `try_activate_aec_with_retry`: uncontended, contended+release, stop abort
+        let ring_u = Arc::new(AecRefRing::new());
+        let stop_u = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let g0 = try_activate_aec_with_retry(&ring_u, &stop_u, Duration::from_millis(60))
+            .expect("uncontended ring must activate immediately");
+        assert!(
+            t0.elapsed() < Duration::from_millis(15),
+            "uncontended activate should not sleep"
+        );
+        // Contended + stop abort exits promptly well before max_wait
+        let stop_abort = Arc::new(AtomicBool::new(false));
+        let stop_abort_t = Arc::clone(&stop_abort);
+        let abort_setter = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(8));
+            stop_abort_t.store(true, Ordering::Release);
+        });
+        let t1 = Instant::now();
+        assert!(
+            try_activate_aec_with_retry(&ring_u, &stop_abort, Duration::from_millis(250)).is_none()
+        );
+        assert!(
+            t1.elapsed() < Duration::from_millis(100),
+            "stop flag must abort AEC retry early"
+        );
+        abort_setter.join().unwrap();
+        // Contended + async release succeeds cleanly
+        let dropper = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(12));
+            drop(g0);
+        });
+        let g1 = try_activate_aec_with_retry(&ring_u, &stop_u, Duration::from_millis(100))
+            .expect("must claim ring after async guard drop");
+        dropper.join().unwrap();
+        assert!(ring_u.is_active());
+        drop(g1);
+        assert!(!ring_u.is_active());
+
+        // 2) Full `spawn_rtp_audio_stream` back-to-back telephony handover tests:
+        //    (a) prior guard drops inside startup retry window (18 ms) -> `aec=on` on first packet
+        //    (b) prior guard drops after startup retry window (95 ms) -> lazy loop activates AEC!
+        struct DummySink;
+        impl StereoPlaybackSink for DummySink {
+            fn ensure_open(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+            fn is_open(&self) -> bool {
+                false
+            }
+            fn write_frames(&mut self, buf: &[i16]) -> io::Result<usize> {
+                Ok(buf.len() / 2)
+            }
+            fn delay_frames(&self) -> Option<isize> {
+                Some(0)
+            }
+            fn drop_and_prepare(&mut self) {}
+            fn close(&mut self) {}
+        }
+        struct DummyCb;
+        impl MixerCallbacks for DummyCb {
+            fn on_alt_audio_state(&self, _active: bool) {}
+            fn on_nav_split_state(&self, _active: bool) {}
+            fn on_audio_error(&self, _msg: &str) {}
+        }
+
+        let mixer_stop = Arc::new(AtomicBool::new(false));
+        let mixer =
+            AudioMixerHandle::spawn(false, DummySink, Arc::new(DummyCb), Arc::clone(&mixer_stop));
+        let aec_ring = mixer.aec_ref_ring();
+        let peer_rx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let peer_port = peer_rx.local_addr().unwrap().port();
+
+        let make_tel_cfg = |conn_id: u64| RtpAudioStreamConfig {
+            stream_type: 100,
+            stream_connection_id: conn_id,
+            audio_format: 1 << 28, // 16 kHz Opus mono telephony
+            audio_type: "telephony".into(),
+            input: true,
+            spf: 320,
+            peer_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            peer_scope_id: 0,
+            peer_data_port: Some(peer_port),
+            peer_control_port: None,
+            shared_secret: [0x22u8; 32],
+            alsa_dev: "null".into(),
+            mic_tx_sndbuf: 32_768,
+            telephony_aec: true,
+        };
+
+        // Case (a): Prior telephony guard dropped asynchronously at +18 ms (inside 60 ms window)
+        let prior_a = aec_ring.try_activate().expect("acquire prior guard A");
+        let logs_a: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_a_c = Arc::clone(&logs_a);
+        let (_ports_a, handle_a) =
+            spawn_rtp_audio_stream(make_tel_cfg(5001), mixer.clone(), move |m| {
+                logs_a_c.lock().unwrap().push(m.to_string());
+            })
+            .expect("spawn telephony A");
+        let drop_a = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(18));
+            drop(prior_a);
+        });
+        let mut saw_aec_on = false;
+        for _ in 0..80 {
+            if logs_a
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|l| l.contains("CARPLAY_MIC_TX_ACTIVE:") && l.contains("aec=on"))
+            {
+                saw_aec_on = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop_a.join().unwrap();
+        assert!(
+            saw_aec_on,
+            "handover within startup retry window must log aec=on, got: {:?}",
+            logs_a.lock().unwrap()
+        );
+        assert!(aec_ring.is_active());
+        handle_a.stop();
+        for _ in 0..50 {
+            if !aec_ring.is_active() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !aec_ring.is_active(),
+            "stopping stream A must release AEC ring"
+        );
+
+        // Case (b): Prior telephony guard held past 60 ms window (+95 ms) -> lazy loop claims AEC!
+        let prior_b = aec_ring.try_activate().expect("acquire prior guard B");
+        let logs_b: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let logs_b_c = Arc::clone(&logs_b);
+        let (_ports_b, handle_b) = spawn_rtp_audio_stream(make_tel_cfg(5002), mixer, move |m| {
+            logs_b_c.lock().unwrap().push(m.to_string());
+        })
+        .expect("spawn telephony B");
+        let drop_b = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(95));
+            drop(prior_b);
+        });
+        let mut saw_late_or_on = false;
+        for _ in 0..100 {
+            let g = logs_b.lock().unwrap();
+            if g.iter().any(|l| {
+                l.contains("CARPLAY_MIC_AEC_ACTIVE:") && l.contains("late=true")
+                    || (l.contains("CARPLAY_MIC_TX_ACTIVE:") && l.contains("aec=on"))
+            }) {
+                saw_late_or_on = true;
+                break;
+            }
+            drop(g);
+            thread::sleep(Duration::from_millis(10));
+        }
+        drop_b.join().unwrap();
+        assert!(
+            saw_late_or_on && aec_ring.is_active(),
+            "late guard release must still activate telephony AEC, got: {:?}",
+            logs_b.lock().unwrap()
+        );
+        handle_b.stop();
+        for _ in 0..50 {
+            if !aec_ring.is_active() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            !aec_ring.is_active(),
+            "stopping stream B must release AEC ring"
+        );
+        mixer_stop.store(true, Ordering::SeqCst);
     }
 }

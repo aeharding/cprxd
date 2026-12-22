@@ -522,39 +522,43 @@ impl<'de> Deserialize<'de> for ContinuityCommand {
                 let mut action: Option<CarPlayHidAction> = None;
                 let mut label: Option<String> = None;
                 let mut icons: Option<Vec<OemIconDescriptor>> = None;
-                let mut fix: Option<GnssFix> = None;
+                let mut fix: Option<Option<GnssFix>> = None;
                 let mut nmea_sentences: Option<Vec<String>> = None;
                 let mut gain_db: Option<f32> = None;
                 let mut hold: Option<bool> = None;
                 let mut ready: Option<bool> = None;
                 let mut clear_bt_last: Option<bool> = None;
-                let mut bt_mac: Option<String> = None;
+                let mut bt_mac: Option<Option<String>> = None;
                 let mut active: Option<bool> = None;
-                let mut controller_id: Option<String> = None;
+                let mut controller_id: Option<Option<String>> = None;
+
+                macro_rules! set_once {
+                    ($slot:ident, $name:literal) => {{
+                        if $slot.is_some() {
+                            return Err(serde::de::Error::duplicate_field($name));
+                        }
+                        $slot = Some(map.next_value()?);
+                    }};
+                }
 
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
-                        "type" => {
-                            if cmd_type.is_some() {
-                                return Err(serde::de::Error::duplicate_field("type"));
-                            }
-                            cmd_type = Some(map.next_value()?);
-                        }
-                        "enabled" => enabled = Some(map.next_value()?),
-                        "request" => request = Some(map.next_value()?),
-                        "url" => url = Some(map.next_value()?),
-                        "action" => action = Some(map.next_value()?),
-                        "label" => label = Some(map.next_value()?),
-                        "icons" => icons = Some(map.next_value()?),
-                        "fix" => fix = map.next_value()?,
-                        "nmea_sentences" => nmea_sentences = Some(map.next_value()?),
-                        "gain_db" => gain_db = Some(map.next_value()?),
-                        "hold" => hold = Some(map.next_value()?),
-                        "ready" => ready = Some(map.next_value()?),
-                        "clear_bt_last" => clear_bt_last = Some(map.next_value()?),
-                        "bt_mac" => bt_mac = map.next_value()?,
-                        "active" => active = Some(map.next_value()?),
-                        "controller_id" => controller_id = map.next_value()?,
+                        "type" => set_once!(cmd_type, "type"),
+                        "enabled" => set_once!(enabled, "enabled"),
+                        "request" => set_once!(request, "request"),
+                        "url" => set_once!(url, "url"),
+                        "action" => set_once!(action, "action"),
+                        "label" => set_once!(label, "label"),
+                        "icons" => set_once!(icons, "icons"),
+                        "fix" => set_once!(fix, "fix"),
+                        "nmea_sentences" => set_once!(nmea_sentences, "nmea_sentences"),
+                        "gain_db" => set_once!(gain_db, "gain_db"),
+                        "hold" => set_once!(hold, "hold"),
+                        "ready" => set_once!(ready, "ready"),
+                        "clear_bt_last" => set_once!(clear_bt_last, "clear_bt_last"),
+                        "bt_mac" => set_once!(bt_mac, "bt_mac"),
+                        "active" => set_once!(active, "active"),
+                        "controller_id" => set_once!(controller_id, "controller_id"),
                         _ => {
                             let _: serde::de::IgnoredAny = map.next_value()?;
                         }
@@ -583,7 +587,7 @@ impl<'de> Deserialize<'de> for ContinuityCommand {
                         icons: icons.ok_or_else(|| serde::de::Error::missing_field("icons"))?,
                     }),
                     "send_location" => Ok(ContinuityCommand::SendLocation {
-                        fix,
+                        fix: fix.flatten(),
                         nmea_sentences: nmea_sentences
                             .ok_or_else(|| serde::de::Error::missing_field("nmea_sentences"))?,
                     }),
@@ -601,15 +605,17 @@ impl<'de> Deserialize<'de> for ContinuityCommand {
                     }),
                     "disconnect_session" => Ok(ContinuityCommand::DisconnectSession {
                         clear_bt_last: clear_bt_last.unwrap_or(false),
-                        bt_mac,
+                        bt_mac: bt_mac.flatten(),
                     }),
-                    "connect_session" => Ok(ContinuityCommand::ConnectSession { bt_mac }),
+                    "connect_session" => Ok(ContinuityCommand::ConnectSession {
+                        bt_mac: bt_mac.flatten(),
+                    }),
                     "set_pairing_mode" => Ok(ContinuityCommand::SetPairingMode {
                         active: active.ok_or_else(|| serde::de::Error::missing_field("active"))?,
                     }),
                     "forget_device" => Ok(ContinuityCommand::ForgetDevice {
-                        bt_mac,
-                        controller_id,
+                        bt_mac: bt_mac.flatten(),
+                        controller_id: controller_id.flatten(),
                     }),
                     "clear_pairings" => Ok(ContinuityCommand::ClearPairings),
                     "dump_diag" => Ok(ContinuityCommand::DumpDiag),
@@ -2603,13 +2609,20 @@ mod tests {
             })
         );
 
-        // Missing required fields, duplicate tags, and unknown variants fail closed
+        // Missing required fields, duplicate tags/payload fields, and unknown variants fail closed
         for bad in [
             r#"{"v":1,"ts_ms":1,"cmd":{"type":"set_audio_output_ready"}}"#,
             r#"{"v":1,"ts_ms":2,"cmd":{"type":"set_audio_output_ready","ready":null}}"#,
             r#"{"v":1,"ts_ms":3,"cmd":{"type":"send_hid","action":{"kind":"acBack"}}}"#,
             r#"{"v":1,"ts_ms":4,"cmd":{"type":"send_hid","action":{"kind":"bogus"}}}"#,
             r#"{"v":1,"ts_ms":5,"cmd":{"type":"dump_diag","type":"clear_pairings"}}"#,
+            r#"{"v":1,"ts_ms":6,"cmd":{"type":"set_audio_output_ready","ready":false,"ready":true}}"#,
+            r#"{"v":1,"ts_ms":7,"cmd":{"type":"set_night_mode","enabled":false,"enabled":true}}"#,
+            r#"{"v":1,"ts_ms":8,"cmd":{"type":"disconnect_session","bt_mac":null,"bt_mac":null}}"#,
+            r#"{"v":1,"ts_ms":9,"cmd":{"type":"disconnect_session","bt_mac":null,"bt_mac":"AA:BB:CC:DD:EE:01"}}"#,
+            r#"{"v":1,"ts_ms":10,"cmd":{"type":"forget_device","controller_id":null,"controller_id":"cid-1"}}"#,
+            r#"{"v":1,"ts_ms":11,"cmd":{"type":"send_location","fix":null,"fix":null,"nmea_sentences":[]}}"#,
+            r#"{"v":1,"ts_ms":12,"cmd":{"type":"send_hid","action":{"kind":"acBack","pressed":true,"pressed":false}}}"#,
         ] {
             assert!(
                 ContinuityEnvelope::from_ndjson_line(bad).is_err(),

@@ -3791,6 +3791,30 @@ fn active_call_mid_wifi_handoff_defers_ctrl_invite_and_mdns_until_ready_or_call_
         boosts_before2 + 1
     );
 
+    // Release #3: RFCOMM closes (`on_bt_rfcomm_closed`) while a call was active & audio unready ->
+    // MUST clear `bt_call_active`, release deferral, and boost mDNS so Wi-Fi reconnects never wedge!
+    st.set_bt_call_active(true);
+    assert!(st.is_call_hijack_deferred());
+    assert!(st.should_suppress_ctrl_invite());
+    let boosts_before3 = st.mdns_boost_count.load(Ordering::Relaxed);
+    st.on_bt_rfcomm_closed();
+    assert!(!st.is_bt_call_active());
+    assert!(!st.is_call_hijack_deferred());
+    assert!(!st.should_suppress_ctrl_invite());
+    assert!(st.can_advertise_mdns());
+    assert!(st.should_invite_mdns_peer(&peer));
+    assert_eq!(
+        st.mdns_boost_count.load(Ordering::Relaxed),
+        boosts_before3 + 1
+    );
+
+    // Calling `on_bt_rfcomm_closed` while no call is deferred is a silent no-op (0 extra mDNS boost)
+    st.on_bt_rfcomm_closed();
+    assert_eq!(
+        st.mdns_boost_count.load(Ordering::Relaxed),
+        boosts_before3 + 1
+    );
+
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
 }

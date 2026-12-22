@@ -1846,6 +1846,16 @@ impl SharedRuntimeState {
         self.bt_call_active.store(false, Ordering::Release);
     }
 
+    /// Clears Bluetooth active-call state when BT RFCOMM closes without a prior `0x4155 Disconnected`
+    /// (e.g., peer walked out of BT range during an active call), releasing any deferred CarPlay
+    /// handoff so future Wi-Fi reconnects or other paired phones are never wedged.
+    #[allow(dead_code)]
+    pub fn on_bt_rfcomm_closed(&self) {
+        let was_deferred = self.is_call_hijack_deferred();
+        self.bt_call_active.store(false, Ordering::Release);
+        self.on_call_hijack_transition(was_deferred, "bt_rfcomm_closed");
+    }
+
     /// Returns `true` when `_carplay-ctrl` auto-invites, incoming RTSP auto-reconnects, and
     /// `bt_coex_state=0` must be suppressed (either while a bounded pairing window is active OR
     /// indefinitely after an explicit user `DisconnectSession` / `ForgetDevice` / `ClearPairings`).
