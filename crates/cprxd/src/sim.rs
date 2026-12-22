@@ -1436,6 +1436,31 @@ mod tests {
         panic!("timed out waiting for socket {}", path.display());
     }
 
+    fn connect_control_with_retry(path: &Path) -> UnixStream {
+        let mut last_err = None;
+        for _ in 0..200 {
+            match UnixStream::connect(path) {
+                Ok(s) => return s,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::NotFound
+                            | io::ErrorKind::ConnectionRefused
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    last_err = Some(e);
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(e) => panic!("connect {} failed: {e}", path.display()),
+            }
+        }
+        panic!(
+            "timed out connecting to {} (last_err={last_err:?})",
+            path.display()
+        );
+    }
+
     fn read_event(reader: &mut BufReader<UnixStream>) -> serde_json::Value {
         let mut line = String::new();
         let n = reader.read_line(&mut line).expect("read NDJSON event line");
@@ -1586,10 +1611,8 @@ mod tests {
             .unwrap()
         });
 
-        wait_for_path(&cfg.control_sock);
         wait_for_path(&cfg.hid_sock);
-
-        let client = UnixStream::connect(&cfg.control_sock).unwrap();
+        let client = connect_control_with_retry(&cfg.control_sock);
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -1765,8 +1788,7 @@ mod tests {
             res.unwrap()
         });
 
-        wait_for_path(&cfg.control_sock);
-        let client = UnixStream::connect(&cfg.control_sock).unwrap();
+        let client = connect_control_with_retry(&cfg.control_sock);
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -1895,8 +1917,7 @@ mod tests {
             res.unwrap()
         });
 
-        wait_for_path(&cfg.control_sock);
-        let client = UnixStream::connect(&cfg.control_sock).unwrap();
+        let client = connect_control_with_retry(&cfg.control_sock);
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
@@ -1970,8 +1991,7 @@ mod tests {
             res.unwrap()
         });
 
-        wait_for_path(&cfg.control_sock);
-        let client = UnixStream::connect(&cfg.control_sock).unwrap();
+        let client = connect_control_with_retry(&cfg.control_sock);
         client
             .set_read_timeout(Some(Duration::from_secs(5)))
             .unwrap();
