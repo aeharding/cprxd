@@ -592,7 +592,43 @@ impl SimState {
         );
     }
 
+    fn clear_session_substates(&mut self, server: &mut ControlServer) {
+        if self.alt_audio_active {
+            self.alt_audio_active = false;
+            self.emit(server, ContinuityEvent::AltAudioState { active: false });
+        }
+        if self.call.status != CallStatus::Idle {
+            self.call = Self::idle_call();
+            self.emit(
+                server,
+                ContinuityEvent::CallState {
+                    call: self.call.clone(),
+                },
+            );
+        }
+        if self.guidance.take().is_some() {
+            self.emit(
+                server,
+                ContinuityEvent::RouteGuidance {
+                    guidance: Self::empty_guidance(
+                        CarPlayRouteState::NotSet,
+                        CarPlayManeuverType::NoTurn,
+                    ),
+                },
+            );
+        }
+        if self.location_active {
+            self.location_active = false;
+            self.emit(server, Self::location_event(false));
+        }
+    }
+
     fn attach(&mut self, server: &mut ControlServer, device_name: String, bt_mac: String) {
+        if self.connected {
+            self.disconnect(server, "reattach");
+        } else {
+            self.clear_session_substates(server);
+        }
         self.connected = true;
         self.device_name = Some(device_name.clone());
         self.bt_mac = Some(bt_mac.clone());
@@ -628,35 +664,7 @@ impl SimState {
         self.bt_mac = None;
         self.vpu_stream = None;
         self.clear_carplay_incoming();
-
-        if self.alt_audio_active {
-            self.alt_audio_active = false;
-            self.emit(server, ContinuityEvent::AltAudioState { active: false });
-        }
-        if self.call.status != CallStatus::Idle {
-            self.call = Self::idle_call();
-            self.emit(
-                server,
-                ContinuityEvent::CallState {
-                    call: self.call.clone(),
-                },
-            );
-        }
-        if self.guidance.take().is_some() {
-            self.emit(
-                server,
-                ContinuityEvent::RouteGuidance {
-                    guidance: Self::empty_guidance(
-                        CarPlayRouteState::NotSet,
-                        CarPlayManeuverType::NoTurn,
-                    ),
-                },
-            );
-        }
-        if self.location_active {
-            self.location_active = false;
-            self.emit(server, Self::location_event(false));
-        }
+        self.clear_session_substates(server);
         self.modes = Self::base_modes(false);
         self.wifi_priority = false;
         if was_connected {
@@ -738,10 +746,10 @@ impl SimState {
                 } else {
                     None
                 },
-                direction: Some(if status == CallStatus::Dialing {
-                    CallDirection::Outgoing
-                } else {
-                    CallDirection::Incoming
+                direction: Some(match status {
+                    CallStatus::Dialing => CallDirection::Outgoing,
+                    CallStatus::Incoming => CallDirection::Incoming,
+                    _ => self.call.direction.unwrap_or(CallDirection::Incoming),
                 }),
                 muted: false,
             }
@@ -766,8 +774,10 @@ impl SimState {
                 self.emit(server, ContinuityEvent::NightModeAck { enabled });
             }
             ContinuityCommand::ChangeModes { request } => {
-                self.apply_mode_change(&request);
-                self.emit_modes(server);
+                if self.connected {
+                    self.apply_mode_change(&request);
+                    self.emit_modes(server);
+                }
             }
             ContinuityCommand::RequestUi { .. } => {
                 if self.connected && self.modes.screen_owner != Entity::Controller {
@@ -1030,12 +1040,20 @@ impl SimState {
     }
 }
 
+impl Drop for SimState {
+    fn drop(&mut self) {
+        self.vpu_stream = None;
+        self.clear_carplay_incoming();
+    }
+}
+
 pub(crate) enum SimDriver {
     Script(VecDeque<SimAction>),
     /// Pollable line-oriented fd (`STDIN_FILENO` in CLI mode, or pipe read fd in tests).
     InteractiveFd {
         fd: Option<RawFd>,
         buf: Vec<u8>,
+        oversized: bool,
         pending_lines: VecDeque<String>,
     },
 }
@@ -1045,6 +1063,7 @@ impl SimDriver {
         Self::InteractiveFd {
             fd: Some(fd),
             buf: Vec::with_capacity(256),
+            oversized: false,
             pending_lines: VecDeque::new(),
         }
     }
@@ -1053,6 +1072,7 @@ impl SimDriver {
         let SimDriver::InteractiveFd {
             fd,
             buf,
+            oversized,
             pending_lines,
         } = self
         else {
@@ -1072,9 +1092,15 @@ impl SimDriver {
         let rc = unsafe { libc::read(raw_fd, tmp.as_mut_ptr() as *mut libc::c_void, tmp.len()) };
         if rc == 0 {
             // EOF (e.g. `</dev/null`): stop polling fd, keep daemon alive until SIGINT/SIGTERM.
-            if !buf.is_empty() {
+            if *oversized {
+                cprx_err!("SIM_CMD_ERR: line exceeds {MAX_STDIN_LINE_BYTES} bytes");
+                *oversized = false;
+                buf.clear();
+            } else if !buf.is_empty() {
                 if let Ok(s) = std::str::from_utf8(buf) {
                     pending_lines.push_back(s.to_string());
+                } else {
+                    cprx_err!("SIM_CMD_ERR: non-utf8 input line");
                 }
                 buf.clear();
             }
@@ -1091,13 +1117,21 @@ impl SimDriver {
         let n = rc as usize;
         for &b in &tmp[..n] {
             if b == b'\n' {
-                if let Ok(s) = std::str::from_utf8(buf) {
+                if *oversized {
+                    cprx_err!("SIM_CMD_ERR: line exceeds {MAX_STDIN_LINE_BYTES} bytes");
+                    *oversized = false;
+                } else if let Ok(s) = std::str::from_utf8(buf) {
                     pending_lines.push_back(s.to_string());
                 } else {
                     cprx_err!("SIM_CMD_ERR: non-utf8 input line");
                 }
                 buf.clear();
-            } else if buf.len() < MAX_STDIN_LINE_BYTES {
+            } else if *oversized {
+                continue;
+            } else if buf.len() >= MAX_STDIN_LINE_BYTES {
+                *oversized = true;
+                buf.clear();
+            } else {
                 buf.push(b);
             }
         }
@@ -1905,6 +1939,186 @@ mod tests {
         );
 
         let _ = sim_handle.join().unwrap();
+        assert!(!cfg.control_sock.exists());
+        assert!(!cfg.hid_sock.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sim_audit_regressions_disconnected_change_modes_reattach_outgoing_call_and_oversized_line() {
+        let dir = temp_sim_dir("regressions");
+        let cfg = sim_cfg(&dir);
+
+        let mut pipe_fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) = (pipe_fds[0], pipe_fds[1]);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let dump = Arc::new(AtomicBool::new(false));
+        let cfg_bg = cfg.clone();
+        let stop_bg = Arc::clone(&stop);
+        let dump_bg = Arc::clone(&dump);
+
+        let sim_handle = thread::spawn(move || {
+            let res = run_sim_loop(
+                &cfg_bg,
+                SimDriver::interactive_fd(read_fd),
+                &stop_bg,
+                &dump_bg,
+            );
+            unsafe { libc::close(read_fd) };
+            res.unwrap()
+        });
+
+        wait_for_path(&cfg.control_sock);
+        let client = UnixStream::connect(&cfg.control_sock).unwrap();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = client.try_clone().unwrap();
+        let mut reader = BufReader::new(client);
+        for _ in 0..4 {
+            let _ = read_event(&mut reader);
+        }
+
+        // P2-1: ChangeModes while disconnected MUST be a silent no-op (matching continuity.rs:100).
+        send_cmd(
+            &mut writer,
+            r#"{"type":"change_modes","request":{"screen":{"transfer":"take","entity":"controller"}}}"#,
+        );
+        send_cmd(&mut writer, r#"{"type":"set_night_mode","enabled":true}"#);
+        let ev_after_disc_cm = read_event(&mut reader);
+        assert_eq!(
+            ev_after_disc_cm["event"]["type"], "night_mode_ack",
+            "disconnected change_modes must not emit modes_changed"
+        );
+
+        // P2-3: Oversized interactive line (> 4096 B) must be rejected fail-closed (never truncated & executed!).
+        let write_pipe = |bytes: &[u8]| {
+            let mut off = 0usize;
+            while off < bytes.len() {
+                let rc = unsafe {
+                    libc::write(
+                        write_fd,
+                        bytes[off..].as_ptr() as *const libc::c_void,
+                        bytes.len() - off,
+                    )
+                };
+                assert!(rc > 0, "pipe write failed");
+                off += rc as usize;
+            }
+        };
+        let mut huge_line = String::from("attach ");
+        huge_line.push_str(&"A".repeat(MAX_STDIN_LINE_BYTES + 64));
+        huge_line.push('\n');
+        write_pipe(huge_line.as_bytes());
+        write_pipe(b"radio-priority wifi\n");
+        let ev_after_huge = read_event(&mut reader);
+        assert_eq!(
+            ev_after_huge["event"]["type"], "radio_priority",
+            "oversized attach line must be dropped fail-closed without attaching"
+        );
+
+        // Nit 1 + P2-2: Outgoing call preserves direction="outgoing" on dialing -> active, and
+        // re-attaching PhoneB while PhoneA has active call + guidance + alt-audio cleanly clears
+        // all stale state before attaching PhoneB.
+        write_pipe(
+            b"attach \"Phone A\" 02:00:00:00:00:0A\n\
+              call dialing \"Mom\"\n\
+              call active\n\
+              alt-audio on\n\
+              route-guidance active left 100 \"Main St\"\n\
+              attach \"Phone B\" 02:00:00:00:00:0B\n",
+        );
+
+        let mut saw_outgoing_active = false;
+        let mut saw_phone_b_modes = false;
+        let mut saw_reattach_clears = (false, false, false); // (alt_false, call_idle, rg_not_set)
+        for _ in 0..32 {
+            let ev = read_event(&mut reader);
+            let et = ev["event"]["type"].as_str().unwrap_or("");
+            if et == "call_state" && ev["event"]["call"]["status"] == "active" {
+                assert_eq!(
+                    ev["event"]["call"]["direction"], "outgoing",
+                    "outgoing call must preserve direction=outgoing across dialing -> active"
+                );
+                saw_outgoing_active = true;
+            }
+            if saw_outgoing_active {
+                if et == "alt_audio_state" && ev["event"]["active"] == false {
+                    saw_reattach_clears.0 = true;
+                }
+                if et == "call_state" && ev["event"]["call"]["status"] == "idle" {
+                    saw_reattach_clears.1 = true;
+                }
+                if et == "route_guidance" && ev["event"]["guidance"]["route_state"] == "not_set" {
+                    saw_reattach_clears.2 = true;
+                }
+                if et == "session_state"
+                    && ev["event"]["connected"] == true
+                    && ev["event"]["device_name"] == "Phone B"
+                {
+                    let modes_ev = read_event(&mut reader);
+                    assert_eq!(modes_ev["event"]["type"], "modes_changed");
+                    assert_eq!(modes_ev["event"]["snapshot"]["carplay_connected"], true);
+                    assert!(modes_ev["event"]["snapshot"]["phone_call"].is_null());
+                    assert!(modes_ev["event"]["snapshot"]["turn_by_turn"].is_null());
+                    saw_phone_b_modes = true;
+                    break;
+                }
+            }
+        }
+        assert!(saw_outgoing_active);
+        assert_eq!(saw_reattach_clears, (true, true, true));
+        assert!(saw_phone_b_modes);
+
+        // A freshly connecting 2nd client must receive ONLY the clean Phone B snapshot (no stale
+        // call_state / route_guidance / alt_audio_state leaked from Phone A!).
+        let client2 = UnixStream::connect(&cfg.control_sock).unwrap();
+        client2
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer2 = client2.try_clone().unwrap();
+        let mut reader2 = BufReader::new(client2);
+        assert_eq!(read_event(&mut reader2)["event"]["type"], "hello");
+        assert_eq!(read_event(&mut reader2)["event"]["type"], "radio_priority");
+        let c2_sess = read_event(&mut reader2);
+        assert_eq!(c2_sess["event"]["type"], "session_state");
+        assert_eq!(c2_sess["event"]["device_name"], "Phone B");
+        assert_eq!(read_event(&mut reader2)["event"]["type"], "modes_changed");
+        send_cmd(&mut writer2, r#"{"type":"set_night_mode","enabled":false}"#);
+        assert_eq!(
+            read_event(&mut reader2)["event"]["type"],
+            "night_mode_ack",
+            "newly connected client must not receive stale Phone A substates"
+        );
+
+        write_pipe(b"quit\n");
+        unsafe { libc::close(write_fd) };
+        let _ = sim_handle.join().unwrap();
+        assert!(!cfg.control_sock.exists());
+        assert!(!cfg.hid_sock.exists());
+        assert!(!dir.join("carplay-incoming").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sim_drop_cleans_carplay_incoming_on_early_wait_client_timeout() {
+        let dir = temp_sim_dir("early-drop");
+        let cfg = sim_cfg(&dir);
+        let stop = AtomicBool::new(false);
+        let dump = AtomicBool::new(false);
+        // Attach before waiting for a client that never arrives -> early Err return must still
+        // clean up `carplay-incoming` via SimState::drop!
+        let actions = parse_sim_script("attach\nwait-client 30\nquit\n").unwrap();
+        let res = run_sim_loop(
+            &cfg,
+            SimDriver::Script(VecDeque::from(actions)),
+            &stop,
+            &dump,
+        );
+        assert!(res.is_err());
+        assert!(!dir.join("carplay-incoming").exists());
         assert!(!cfg.control_sock.exists());
         assert!(!cfg.hid_sock.exists());
         let _ = fs::remove_dir_all(&dir);
