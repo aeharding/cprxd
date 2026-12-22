@@ -973,7 +973,7 @@ pub(super) fn map_iap2_route_state(state: u8) -> CarPlayRouteState {
     }
 }
 
-pub(super) fn map_iap2_maneuver(
+pub(crate) fn map_iap2_maneuver(
     code: u16,
     exit_number: Option<u8>,
     driving_side_left: Option<bool>,

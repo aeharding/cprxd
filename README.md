@@ -47,6 +47,10 @@ cargo test --workspace --locked
 
 # Cross-compile stripped ARMv7 Cortex-A9 + NEON release binary (< 2 MiB, GLIBC <= 2.34, zero libatomic)
 ./scripts/build-armhf.sh ./target-armhf/cprxd
+
+# Run standalone simulated CarPlay daemon locally on macOS or Linux (no phone/BT/Wi-Fi/MFi needed)
+cargo run -p cprxd -- --sim --run-dir /tmp/cprxd-sim --sim-auto-attach
+# Or drive deterministic headless CI scenarios with --sim-script scenario.sim (docs/IPC_V1.md §10)
 ```
 
 ## CLI Options
@@ -65,6 +69,9 @@ cprxd [OPTIONS]
   --bt-coex-path <auto|none|p>   Wi-Fi/BT coex mode (default auto; 'none' delegates via RadioPriority)
   --width <px> / --height <px>   Display geometry (default 800x480)
   --bose-split / --no-bose-split Enable/disable 20 ms Bose L-nav / R-media split (default off)
+  --sim                          Run standalone simulated CarPlay daemon (no phone/BT/Wi-Fi/MFi)
+  --sim-script <path>            Run line-oriented scenario script in --sim mode
+  --sim-auto-attach              Auto-attach simulated phone 100 ms after first control client
 ```
 
 Full CLI flags, `CPRX_*` environment variables, NDJSON `v1` schemas, and golden conformance fixtures are specified in [docs/IPC_V1.md](docs/IPC_V1.md).

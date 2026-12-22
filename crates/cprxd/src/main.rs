@@ -13,6 +13,8 @@ mod ipc;
 mod log;
 mod oem_icons;
 mod session;
+#[cfg(feature = "sim")]
+mod sim;
 
 use config::EnvConfig;
 use cprx_hap::aead;
@@ -294,6 +296,9 @@ fn main() -> ExitCode {
                --bt-lib-dir <dir>             BlueZ persistent state dir for direct-MGMT [LinkKey] reads (default /var/lib/bluetooth)\n\
                --oem-icon-dir <dir>           Directory of validated square OEM return icon PNGs\n\
                --oem-icon-label <label>       Label under OEM return icon (default Car)\n\
+               --sim                          Run standalone simulated CarPlay daemon (no phone/BT/Wi-Fi/MFi)\n\
+               --sim-script <path>            Run line-oriented scenario script in --sim mode\n\
+               --sim-auto-attach              Auto-attach simulated phone 100 ms after first control client\n\
                -v, --verbose                  Enable verbose INFO logs\n\n\
              Configured via CLI flags and CPRX_* environment variables (docs/IPC_V1.md).\n\
              Send SIGUSR1 or Control command DumpDiag to dump the bounded 64 KiB flight recorder.",
@@ -329,6 +334,17 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
         return run_self_test_mfi(&cfg);
+    }
+    if cfg.sim_mode {
+        #[cfg(feature = "sim")]
+        return sim::run_sim(&cfg, &SHUTDOWN, &DUMP_DIAG);
+        #[cfg(not(feature = "sim"))]
+        {
+            cprx_err!(
+                "--sim is disabled in this minimal embedded build (rebuild with `--features sim`)"
+            );
+            return ExitCode::FAILURE;
+        }
     }
 
     cprx_life!(

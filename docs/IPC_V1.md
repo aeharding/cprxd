@@ -24,6 +24,7 @@
 7. [CLI Options, Environment Variables & Persistent Key Files](#7-cli-options-environment-variables--persistent-key-files)
 8. [Lifecycle Logging (`LIFE`), `BOOT_STAGE` Markers & 64 KiB Flight Recorder](#8-lifecycle-logging-life-boot_stage-markers--64-kib-flight-recorder)
 9. [Embedded ARMv7 Build, Dynamic ABI & Conformance Gate](#9-embedded-armv7-build-dynamic-abi--conformance-gate)
+10. [Standalone Simulator Mode (`--sim`)](#10-standalone-simulator-mode---sim)
 
 ---
 
@@ -444,6 +445,9 @@ Priority order (highest first): **CLI flags** → **`CPRX_*` env** → **head-un
 | `--bt-lib-dir <dir>` | `CPRX_BT_LIB_DIR` | `/var/lib/bluetooth` | Read-only BlueZ link-key directory for zero-D-Bus cold-boot direct RFCOMM |
 | `--oem-icon-dir <dir>` | `CPRX_OEM_ICON_DIR` | `/usr/share/cprxd/assets` | Validated square `120`/`180`/`256` px OEM return icon PNGs |
 | `--oem-icon-label <label>` | `CPRX_OEM_ICON_LABEL` | `Car` | Label under OEM return icon |
+| `--sim` | *(CLI only)* | `false` | Run standalone simulated CarPlay daemon (binds `control.sock`/`hid.sock`/`gps.sock` without phone, BlueZ, SoftAP, ALSA, or MFi hardware; requires default `sim` Cargo feature) |
+| `--sim-script <path>` | *(CLI only)* | *(stdin)* | Line-oriented scenario script file for `--sim` mode (fails closed on syntax errors) |
+| `--sim-auto-attach` | *(CLI only)* | `false` | In `--sim` mode, auto-attach a simulated phone `100 ms` after the first `control.sock` client connects |
 | `-v`, `--verbose` | `CPRX_VERBOSE` | `false` (`0`) | Enable `INFO` stderr logs |
 
 ### 7.2 Additional Tuning Variables (`CPRX_*`)
@@ -487,3 +491,39 @@ Production ARMv7-A release builds (`./scripts/build-armhf.sh`) enforce:
 3. **Zero 64-bit `libatomic` Imports:** No `libatomic.so.1` dependency and zero undefined `__atomic_*_8` symbols (`readelf -d` / `nm -D -u`).
 4. **100% GPL-3.0-or-later Dependency Stack:** Native L16 BE PCM (`vrev16.8` NEON), pure-Rust MPL-2.0 `symphonia-codec-aac`, and BSD-3-Clause pure-Rust `opus-pure` (zero `fdk-aac`, zero OpenSSL).
 5. **Automated Golden Fixtures:** `cargo test --workspace --locked` verifies every `v=1` command/event/invalid NDJSON fixture in `fixtures/` plus sanitized iOS 15/18/26 wire vectors (`duckAudio` dB→linear, 48 kHz omitted-`spf` Opus, `txtAirPlay`, `PAUSE`, `FLUSHBUFFERED`, `GET_PARAMETER volume`, `RadioPriority`, `SetPairingMode`, `ForgetDevice`, `ClearPairings`, and `DumpDiag`).
+
+---
+
+## 10. Standalone Simulator Mode (`--sim`)
+
+`cprxd --sim` runs a self-contained mock CarPlay daemon on macOS and Linux for local UI integration and headless CI testing with **zero** iPhone, BlueZ, SoftAP, ALSA, or MFi hardware dependencies:
+
+- **100% production wire parity:** Binds `<run-dir>/control.sock` (using `ControlServer` + all 15 `v1` `ContinuityCommand` and 14 `ContinuityEvent` types), `<run-dir>/hid.sock` (using `parse_hid_datagram_bounds` — accepting `T`/`MT`/`K` and rejecting invalid datagrams such as `M take` fail-closed via `HID_PARSE_ERR`), and `<run-dir>/gps.sock`.
+- **Optional `--vpu-sock` video framing:** If a video sink is listening on `--vpu-sock`, `attach` and `request_keyframe` deliver a valid `[u32_le len][H.264 Annex-B SPS+PPS+IDR]` test frame and `disconnect` closes the socket (sending EOF); otherwise `--sim` silently operates as a null sink.
+- **Unprivileged temp directories:** Pass `--run-dir /tmp/cprxd-sim` (or `CPRX_RUN_DIR`) to run without root privileges.
+- **Interactive vs. scripted triggers:**
+  - Without `--sim-script`, `cprxd --sim` reads line-oriented triggers from `stdin` (non-blocking) and stays alive cleanly across `stdin` EOF (e.g. `</dev/null`) until `SIGINT`, `SIGTERM`, or `quit`.
+  - With `--sim-script <path>`, the entire script is validated fail-closed up front (ignoring blank lines and `#` comments). Include `quit` as the final line for deterministic headless CI exit; omitting `quit` leaves the daemon running until `SIGINT`/`SIGTERM`.
+  - With `--sim-auto-attach`, a simulated session attaches automatically `100 ms` after the first `control.sock` client connects.
+- **Cargo feature:** Enabled by default on host builds (`default = ["sim"]`). Minimal embedded ARMv7 release builds (`./scripts/build-armhf-repro.sh`) omit `sim` via `--no-default-features` to keep flash footprint strictly `< 2 MiB` (opt in via `CPRXD_FEATURES=bluez-dbus,arm-neon,sim` if desired).
+
+### 10.1 Scenario Script & Interactive `stdin` Trigger DSL
+
+Arguments support single quotes (`'...'`) and double quotes (`"..."` with `\"` / `\\` escapes); `#` outside quotes starts a comment. Unknown commands or invalid arguments fail closed.
+
+| Command | Arguments | Effect / Emitted `v1` Events |
+|---|---|---|
+| `wait-client` | `[timeout_ms]` (default `30000`, `0` = wait forever) | Pauses script until a `control.sock` client connects (exits non-zero on timeout) |
+| `sleep` | `<ms>` | Waits `<ms>` ms while continuing to service `control.sock`, `hid.sock`, and signals |
+| `attach` | `[device_name] [bt_mac]` | Touches `carplay-incoming`, sends synthetic `--vpu-sock` IDR if connected, emits `radio_priority(true)`, `session_state(connected=true)`, `modes_changed` (`controller`) |
+| `disconnect` | *(none)* | Closes `--vpu-sock` (EOF), clears active call/guidance/alt-audio/location, emits `session_state(connected=false)`, `modes_changed` (`accessory`), `radio_priority(false)` |
+| `pairing` | `<on\|off>` | Mirrors `set_pairing_mode` (`on` disconnects any live session & clears `wifi_priority`) |
+| `call` | `<idle\|dialing\|incoming\|ringing\|active\|holding\|held\|disconnecting> [caller]` | Emits `call_state` + updated `modes_changed` (`phone_call`) |
+| `alt-audio` | `<on\|off>` | Emits `alt_audio_state` |
+| `route-guidance` | `<active\|inactive\|rerouting\|arrived\|paused\|cancelled> [maneuver] [distance_m] [road_name]` | Accepts any `snake_case` `CarPlayManeuverType` (`roundabout_exit:N`) or raw iAP2 code `0..=53`; emits `route_guidance` + `modes_changed` (`turn_by_turn`) |
+| `oem-exit` | *(none)* | Simulates tapping the OEM return icon; emits `modes_changed` returning `screen_owner` to `"accessory"` |
+| `radio-priority` | `<wifi\|bt\|balanced>` | Emits `radio_priority` (`wifi` → `true`, `bt`/`balanced` → `false`) |
+| `location` | `<on\|off>` | Emits `location_control` |
+| `speech` | `<off\|speaking\|recognizing>` | Emits `modes_changed` updating `speech` |
+| `time` | `<off \| <utc_ms> [utc_offset_min] [dst_offset_min]>` | Emits valid or invalid `time_observation` (`iap2_device_time`) |
+| `quit` | *(none)* | Cleanly shuts down and unlinks `control.sock`, `hid.sock`, and `gps.sock` |

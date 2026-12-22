@@ -5,7 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-default = []
+default = ["sim"]
+sim = []
 bluez-dbus = ["cprx-iap2/bluez-dbus"]
 arm-neon = ["cprx-hap/arm-neon", "cprx-media/arm-neon"]
 

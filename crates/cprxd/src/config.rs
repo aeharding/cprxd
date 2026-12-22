@@ -142,6 +142,9 @@ pub struct EnvConfig {
     pub bt_manage_discoverable: bool,
     pub bench_gps: bool,
     pub verbose: bool,
+    pub sim_mode: bool,
+    pub sim_script: Option<PathBuf>,
+    pub sim_auto_attach: bool,
     pub rtsp_port: u16,
     pub alsa_dev: String,
 }
@@ -180,6 +183,9 @@ impl fmt::Debug for EnvConfig {
             .field("bt_manage_discoverable", &self.bt_manage_discoverable)
             .field("bench_gps", &self.bench_gps)
             .field("verbose", &self.verbose)
+            .field("sim_mode", &self.sim_mode)
+            .field("sim_script", &self.sim_script)
+            .field("sim_auto_attach", &self.sim_auto_attach)
             .finish()
     }
 }
@@ -444,6 +450,9 @@ impl EnvConfig {
             bt_manage_discoverable: parse_bool_env("CPRX_BT_MANAGE_DISCOVERABLE", false),
             bench_gps,
             verbose: parse_bool_env("CPRX_VERBOSE", false),
+            sim_mode: false,
+            sim_script: None,
+            sim_auto_attach: false,
             rtsp_port: env_var("CPRX_RTSP_PORT")
                 .and_then(|s| s.parse::<u16>().ok())
                 .filter(|&p| p > 0)
@@ -613,6 +622,17 @@ impl EnvConfig {
                 "--verbose" | "-v" => {
                     self.verbose = true;
                 }
+                "--sim" => {
+                    self.sim_mode = inline_val.map(|v| parse_bool_str(v, true)).unwrap_or(true);
+                }
+                "--sim-script" => {
+                    self.sim_script =
+                        Some(PathBuf::from(next_val(&mut i, inline_val, "--sim-script")?));
+                }
+                "--sim-auto-attach" => {
+                    self.sim_auto_attach =
+                        inline_val.map(|v| parse_bool_str(v, true)).unwrap_or(true);
+                }
                 other => {
                     return Err(format!("unknown option '{other}' (try --help)"));
                 }
@@ -648,6 +668,10 @@ impl EnvConfig {
                 self.soft_home_xy.0.min(self.display_width),
                 self.soft_home_xy.1.min(self.display_height),
             );
+        }
+
+        if !self.sim_mode && (self.sim_script.is_some() || self.sim_auto_attach) {
+            return Err("--sim-script and --sim-auto-attach require --sim".into());
         }
 
         Ok(())
@@ -826,5 +850,44 @@ mod tests {
         // and ev_stop_wait defaults to false (bounded pipelined POST /command).
         assert!(cfg2.mfi_sap_bit26);
         assert!(!cfg2.ev_stop_wait);
+        assert!(!cfg2.sim_mode);
+        assert_eq!(cfg2.sim_script, None);
+        assert!(!cfg2.sim_auto_attach);
+
+        // Simulator CLI flags: valid with --sim, fail-closed without --sim
+        let mut cfg_sim = EnvConfig::from_env();
+        assert!(
+            cfg_sim
+                .apply_cli_args(&["--sim-script".into(), "/tmp/demo.sim".into()])
+                .is_err()
+        );
+        let mut cfg_sim2 = EnvConfig::from_env();
+        assert!(
+            cfg_sim2
+                .apply_cli_args(&["--sim-auto-attach".into()])
+                .is_err()
+        );
+
+        let mut cfg_sim3 = EnvConfig::from_env();
+        cfg_sim3
+            .apply_cli_args(&[
+                "--sim".into(),
+                "--run-dir".into(),
+                "/tmp/cprxd-sim-test".into(),
+                "--sim-script=/tmp/demo.sim".into(),
+                "--sim-auto-attach".into(),
+            ])
+            .unwrap();
+        assert!(cfg_sim3.sim_mode);
+        assert_eq!(cfg_sim3.sim_script, Some(PathBuf::from("/tmp/demo.sim")));
+        assert!(cfg_sim3.sim_auto_attach);
+        assert_eq!(
+            cfg_sim3.control_sock,
+            PathBuf::from("/tmp/cprxd-sim-test/control.sock")
+        );
+        assert_eq!(
+            cfg_sim3.hid_sock,
+            PathBuf::from("/tmp/cprxd-sim-test/hid.sock")
+        );
     }
 }

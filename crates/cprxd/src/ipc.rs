@@ -801,6 +801,18 @@ impl ControlPeer {
     fn new(stream: UnixStream) -> io::Result<Self> {
         stream.set_read_timeout(Some(Duration::from_millis(50)))?;
         stream.set_write_timeout(Some(Duration::from_millis(250)))?;
+        // Ensure the Unix stream send buffer comfortably exceeds `MAX_IPC_LINE_BYTES` (16 KiB)
+        // on platforms like macOS where default AF_UNIX SO_SNDBUF is only 8 KiB.
+        let sndbuf: libc::c_int = 65_536;
+        unsafe {
+            libc::setsockopt(
+                stream.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&sndbuf as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
         stream.set_nonblocking(true)?;
         Ok(Self {
             stream,

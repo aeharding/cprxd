@@ -175,7 +175,7 @@ fn build_touch_tap_report(multitouch: bool, down: bool, x: u16, y: u16) -> Vec<u
     }
 }
 
-pub(super) fn format_send_hid_detail(action: CarPlayHidAction, sent: bool) -> String {
+pub(crate) fn format_send_hid_detail(action: CarPlayHidAction, sent: bool) -> String {
     match action {
         CarPlayHidAction::AcHomePulse => format!("action=acHomePulse sent={sent}"),
         CarPlayHidAction::AcBack { pressed } => {

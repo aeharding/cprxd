@@ -46,6 +46,7 @@ CARGO_ARGS=(
     build
     --locked
     --release
+    --no-default-features
     --target "$TARGET_TRIPLE"
     -p cprxd
     --features "$FEATURES"

@@ -13,8 +13,12 @@ mod rtsp_callbacks;
 mod tests;
 
 pub use continuity::{ContinuityOutbox, spawn_continuity_loop};
+#[cfg(feature = "sim")]
+pub(crate) use hid_sink::format_send_hid_detail;
 pub use hid_sink::{DaemonMixerCallbacks, HidBridgeSink};
 pub use rtsp_callbacks::DaemonRtspCallbacks;
+#[cfg(feature = "sim")]
+pub(crate) use rtsp_callbacks::map_iap2_maneuver;
 
 use self::bt_map::{BtControllerMap, map_path_for_homekit};
 use self::coex::BtCoexController;
