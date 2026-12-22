@@ -26,9 +26,9 @@ env:
   # Pinned sidecar service hook sourced from public aeharding/mzd-kit (single source of truth;
   # keeps aeharding/cprxd crates and tree 100% head-unit-agnostic).
   MZD_KIT_REPO: "aeharding/mzd-kit"
-  MZD_KIT_REF: "8a8bf9f0db9836addaf6ebbd0f9e5b6acc26a944193fd3968bc5d338cf1b123e"
+  MZD_KIT_REF: "874d8564c5f7e040bcd3627e37c186e0165a1388f5c56f9bf406a8563ace8e7f"
   MZD_KIT_HOOK_PATH: "bsp/mazda-gen1/layers/cprxd/etc/mzd/services.d/cprxd.sh"
-  MZD_KIT_HOOK_SHA256: "3ca1c3b1a8ee39856f1ab823b3d0bb595e3cb08380fa0409b0804d7d1b5109e0"
+  MZD_KIT_HOOK_SHA256: "39ba8c331c1df4dac1fe1077dbf6667123029b29fba08ad042a32b58d282c4ce"
 
 jobs:
   verify-workspace:
