@@ -146,6 +146,14 @@ if [ -n "$BAD_ATOMICS" ]; then
 fi
 echo "No 64-bit libatomic symbols found."
 
+echo "=== ARMv7 NEON / EABI Attributes ==="
+READELF_A="$("$READELF" -A "$BIN")"
+printf '%s\n' "$READELF_A" | grep -E 'Tag_CPU_name:|Tag_FP_arch:|Tag_Advanced_SIMD_arch:' || true
+if ! printf '%s\n' "$READELF_A" | grep -q 'Tag_Advanced_SIMD_arch:[[:space:]]*NEON'; then
+    echo "ERROR: ARMv7 NEON attribute (Tag_Advanced_SIMD_arch: NEON*) missing from binary ($BIN)! Rebuild with --features bluez-dbus,arm-neon." >&2
+    exit 1
+fi
+
 echo "=== Required BlueZ iAP2 / CarPlay EIR Markers ==="
 for marker in "ec884348-cd41-40a2-9727-575d50bf1fd3" "bluez_profiles_ready"; do
     if ! grep -aFq "$marker" "$BIN"; then

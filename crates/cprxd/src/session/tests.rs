@@ -3818,3 +3818,30 @@ fn active_call_mid_wifi_handoff_defers_ctrl_invite_and_mdns_until_ready_or_call_
     stop.store(true, Ordering::SeqCst);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn audio_stream_error_messages_route_to_err_not_life() {
+    use super::rtsp_callbacks::is_audio_stream_error_msg;
+
+    assert!(is_audio_stream_error_msg(
+        "AUDIO_RX_ERR: stream_type=102 kind=decrypt"
+    ));
+    assert!(is_audio_stream_error_msg(
+        "CARPLAY_MIC_TX_ERR: failed to spawn cprx-mic-tx thread: EAGAIN"
+    ));
+    assert!(is_audio_stream_error_msg(
+        "CARPLAY_MIC_CAP_ERR: err=EIO suppressed=0"
+    ));
+    assert!(is_audio_stream_error_msg(
+        "CARPLAY_MIC_TX_WARN: UDP data socket clone failed"
+    ));
+    assert!(!is_audio_stream_error_msg(
+        "CARPLAY_MIC_TX_ACTIVE: codec=Opus rate=16000 spf=320 aec=on"
+    ));
+    assert!(!is_audio_stream_error_msg(
+        "CARPLAY_MIC_AEC_ACTIVE: codec=Opus rate=16000 late=true"
+    ));
+    assert!(!is_audio_stream_error_msg(
+        "CARPLAY_AUDIO_RX_ACTIVE: stream_type=102"
+    ));
+}

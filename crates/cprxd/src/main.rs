@@ -703,13 +703,17 @@ fn main() -> ExitCode {
             Arc::clone(&stop),
             move || state_for_inviter.should_suppress_ctrl_invite(),
             move |msg| {
-                if msg.contains("CARPLAY_CTRL_INVITE:")
-                    && msg.contains("200")
-                    && !invite_logged_c.swap(true, Ordering::Relaxed)
-                {
-                    log::emit_boot_stage("ctrl_invite_ok", None);
+                if msg.starts_with("CARPLAY_CTRL_INVITE_ERR:") {
+                    cprx_err!("{msg}");
+                } else {
+                    if msg.contains("CARPLAY_CTRL_INVITE:")
+                        && msg.contains("200")
+                        && !invite_logged_c.swap(true, Ordering::Relaxed)
+                    {
+                        log::emit_boot_stage("ctrl_invite_ok", None);
+                    }
+                    cprx_life!("CARPLAY_CTRL", "{msg}");
                 }
-                cprx_life!("CARPLAY_CTRL", "{msg}");
             },
         );
         state.set_ctrl_inviter(inviter.clone());

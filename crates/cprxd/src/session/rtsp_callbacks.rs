@@ -28,6 +28,15 @@ use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::Duration;
 
+/// Classifies `spawn_rtp_audio_stream` callback strings that represent runtime errors/warnings
+/// and MUST route to `cprx_err!` (incrementing `ERR_COUNT` / `DiagDump` health counters).
+pub(super) fn is_audio_stream_error_msg(msg: &str) -> bool {
+    msg.starts_with("AUDIO_RX_ERR:")
+        || msg.starts_with("CARPLAY_MIC_TX_ERR:")
+        || msg.starts_with("CARPLAY_MIC_CAP_ERR:")
+        || msg.starts_with("CARPLAY_MIC_TX_WARN:")
+}
+
 pub(super) fn snapshot_from_wire_modes(
     m: &WireModesState,
     screen_accessory_override: bool,
@@ -599,7 +608,7 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             telephony_aec: self.state.cfg.telephony_aec,
         };
         let (ports, handle) = spawn_rtp_audio_stream(rtp_cfg, mixer, |msg| {
-            if msg.starts_with("AUDIO_RX_ERR:") {
+            if is_audio_stream_error_msg(msg) {
                 cprx_err!("{msg}");
             } else if msg.starts_with("CARPLAY_AUDIO_") || msg.starts_with("CARPLAY_MIC_") {
                 cprx_life!("AUDIO_DATA", "{msg}");

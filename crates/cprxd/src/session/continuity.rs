@@ -544,7 +544,7 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                 }
             };
 
-            let gps_server = match GpsDgramServer::bind(&state.cfg.gps_sock) {
+            let mut gps_server = match GpsDgramServer::bind(&state.cfg.gps_sock) {
                 Ok(g) => {
                     cprx_life!("GPS_LISTENING", "unix={}", state.cfg.gps_sock.display());
                     Some(g)
@@ -569,7 +569,7 @@ pub fn spawn_continuity_loop(state: Arc<SharedRuntimeState>, stop: Arc<AtomicBoo
                 }
 
                 // 0. Drain raw NMEA-0183 datagrams from /run/cprxd/gps.sock (non-blocking, bounded).
-                if let Some(ref gps) = gps_server {
+                if let Some(ref mut gps) = gps_server {
                     for raw in gps.drain_datagrams(32) {
                         state.handle_gps_datagram(&raw);
                     }

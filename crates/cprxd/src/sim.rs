@@ -1275,7 +1275,7 @@ pub(crate) fn run_sim_loop(
         .map_err(|e| format_sim_bind_error("control.sock", &cfg.control_sock, &e))?;
     let hid = SimHidDgram::bind(&cfg.hid_sock)
         .map_err(|e| format_sim_bind_error("hid.sock", &cfg.hid_sock, &e))?;
-    let gps = match GpsDgramServer::bind(&cfg.gps_sock) {
+    let mut gps = match GpsDgramServer::bind(&cfg.gps_sock) {
         Ok(g) => Some(g),
         Err(e) => {
             cprx_err!(
@@ -1307,7 +1307,7 @@ pub(crate) fn run_sim_loop(
         }
 
         state.drain_hid_datagrams(&hid.sock);
-        if let Some(ref gps_srv) = gps {
+        if let Some(ref mut gps_srv) = gps {
             let mask = LocationMask {
                 gpgga: true,
                 gprmc: true,

@@ -1087,13 +1087,36 @@ impl ControlPeer {
     }
 }
 
+const IPC_ERR_LOG_INTERVAL: Duration = Duration::from_secs(1);
+
+#[derive(Default)]
+struct LogRateLimiter {
+    last: Option<Instant>,
+    suppressed: u32,
+}
+
+impl LogRateLimiter {
+    fn record(&mut self, now: Instant, interval: Duration) -> Option<u32> {
+        if self
+            .last
+            .is_some_and(|t| now.saturating_duration_since(t) < interval)
+        {
+            self.suppressed = self.suppressed.saturating_add(1);
+            None
+        } else {
+            self.last = Some(now);
+            Some(std::mem::take(&mut self.suppressed))
+        }
+    }
+}
+
 /// Bounded streaming Unix NDJSON Control server bound by `cprxd` at `/run/cprxd/control.sock`.
 pub struct ControlServer {
     path: PathBuf,
     listener: UnixListener,
     clients: Vec<ControlPeer>,
-    last_invalid_cmd_log: Option<Instant>,
-    suppressed_invalid_cmds: u32,
+    invalid_cmd_log: LogRateLimiter,
+    accept_err_log: LogRateLimiter,
 }
 
 impl ControlServer {
@@ -1103,8 +1126,8 @@ impl ControlServer {
             path: path.to_path_buf(),
             listener,
             clients: Vec::with_capacity(MAX_CONTROL_CLIENTS),
-            last_invalid_cmd_log: None,
-            suppressed_invalid_cmds: 0,
+            invalid_cmd_log: LogRateLimiter::default(),
+            accept_err_log: LogRateLimiter::default(),
         })
     }
 
@@ -1141,16 +1164,28 @@ impl ControlServer {
             match self.listener.accept() {
                 Ok((stream, _)) => {
                     if self.clients.len() >= MAX_CONTROL_CLIENTS {
-                        cprx_err!(
-                            "CONTROL_IPC_REJECT: max_clients={MAX_CONTROL_CLIENTS} reached; dropping incoming client"
-                        );
+                        if let Some(suppressed) = self
+                            .accept_err_log
+                            .record(Instant::now(), IPC_ERR_LOG_INTERVAL)
+                        {
+                            cprx_err!(
+                                "CONTROL_IPC_REJECT: max_clients={MAX_CONTROL_CLIENTS} reached; dropping incoming client suppressed={suppressed}"
+                            );
+                        }
                         drop(stream);
                         continue;
                     }
                     let mut peer = match ControlPeer::new(stream) {
                         Ok(p) => p,
                         Err(e) => {
-                            cprx_err!("CONTROL_IPC_ERR: peer socket setup failed: {e}");
+                            if let Some(suppressed) = self
+                                .accept_err_log
+                                .record(Instant::now(), IPC_ERR_LOG_INTERVAL)
+                            {
+                                cprx_err!(
+                                    "CONTROL_IPC_ERR: peer socket setup failed: {e} suppressed={suppressed}"
+                                );
+                            }
                             continue;
                         }
                     };
@@ -1178,7 +1213,14 @@ impl ControlServer {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    cprx_err!("CONTROL_IPC_ERR: listener accept failed: {e}");
+                    if let Some(suppressed) = self
+                        .accept_err_log
+                        .record(Instant::now(), IPC_ERR_LOG_INTERVAL)
+                    {
+                        cprx_err!(
+                            "CONTROL_IPC_ERR: listener accept failed: {e} suppressed={suppressed}"
+                        );
+                    }
                     break;
                 }
             }
@@ -1208,8 +1250,7 @@ impl ControlServer {
         let mut out = Vec::new();
         let Self {
             clients,
-            last_invalid_cmd_log,
-            suppressed_invalid_cmds,
+            invalid_cmd_log,
             ..
         } = self;
         clients.retain_mut(|peer| {
@@ -1217,14 +1258,9 @@ impl ControlServer {
                 match peer.poll_next() {
                     PeerReadOutcome::Command(cmd) => out.push(cmd),
                     PeerReadOutcome::InvalidLine(err) => {
-                        let now = Instant::now();
-                        if last_invalid_cmd_log.is_some_and(|t| {
-                            now.saturating_duration_since(t) < Duration::from_secs(1)
-                        }) {
-                            *suppressed_invalid_cmds = suppressed_invalid_cmds.saturating_add(1);
-                        } else {
-                            let suppressed = std::mem::take(suppressed_invalid_cmds);
-                            *last_invalid_cmd_log = Some(now);
+                        if let Some(suppressed) =
+                            invalid_cmd_log.record(Instant::now(), IPC_ERR_LOG_INTERVAL)
+                        {
                             cprx_err!("CONTROL_IPC_INVALID_CMD: {err} suppressed={suppressed}");
                         }
                         continue;
@@ -1252,6 +1288,7 @@ impl Drop for ControlServer {
 pub struct GpsDgramServer {
     path: PathBuf,
     sock: UnixDatagram,
+    recv_err_log: LogRateLimiter,
 }
 
 impl GpsDgramServer {
@@ -1260,6 +1297,7 @@ impl GpsDgramServer {
         Ok(Self {
             path: path.to_path_buf(),
             sock,
+            recv_err_log: LogRateLimiter::default(),
         })
     }
 
@@ -1270,7 +1308,7 @@ impl GpsDgramServer {
     /// Drains up to `max_batch` pending NMEA datagrams without blocking.
     /// Reads into a `MAX_GPS_DATAGRAM_BYTES + 1` buffer so any oversized (`> 1,024 B`) datagram
     /// preserves its oversized length and fails closed cleanly instead of being silently truncated.
-    pub fn drain_datagrams(&self, max_batch: usize) -> Vec<Vec<u8>> {
+    pub fn drain_datagrams(&mut self, max_batch: usize) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
         let mut buf = [0u8; cprx_iap2::nmea::MAX_GPS_DATAGRAM_BYTES + 1];
         while out.len() < max_batch {
@@ -1280,7 +1318,12 @@ impl GpsDgramServer {
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => {
-                    cprx_err!("GPS_DGRAM_ERR: recv failed: {e}");
+                    if let Some(suppressed) = self
+                        .recv_err_log
+                        .record(Instant::now(), IPC_ERR_LOG_INTERVAL)
+                    {
+                        cprx_err!("GPS_DGRAM_ERR: recv failed: {e} suppressed={suppressed}");
+                    }
                     break;
                 }
             }
@@ -1902,7 +1945,7 @@ mod tests {
 
         // Bind real gps.sock (`0660`), receive normal + oversized (>1024 B) datagrams
         let gps_path = dir.join("gps.sock");
-        let srv = GpsDgramServer::bind(&gps_path).unwrap();
+        let mut srv = GpsDgramServer::bind(&gps_path).unwrap();
         let mode = fs::metadata(&gps_path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o660);
 
@@ -2669,5 +2712,32 @@ mod tests {
                 "malformed command must fail closed: {bad}"
             );
         }
+    }
+
+    #[test]
+    fn ipc_error_log_rate_limiter_bounds_storms_and_reports_suppressed_count() {
+        let mut lim = LogRateLimiter::default();
+        let t0 = Instant::now();
+        assert_eq!(lim.record(t0, IPC_ERR_LOG_INTERVAL), Some(0));
+        assert_eq!(
+            lim.record(t0 + Duration::from_millis(10), IPC_ERR_LOG_INTERVAL),
+            None
+        );
+        assert_eq!(
+            lim.record(t0 + Duration::from_millis(500), IPC_ERR_LOG_INTERVAL),
+            None
+        );
+        assert_eq!(
+            lim.record(t0 + Duration::from_millis(999), IPC_ERR_LOG_INTERVAL),
+            None
+        );
+        assert_eq!(
+            lim.record(t0 + Duration::from_secs(1), IPC_ERR_LOG_INTERVAL),
+            Some(3)
+        );
+        assert_eq!(
+            lim.record(t0 + Duration::from_secs(2), IPC_ERR_LOG_INTERVAL),
+            Some(0)
+        );
     }
 }
