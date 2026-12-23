@@ -45,7 +45,7 @@ aeharding/cprxd (this repo)        Standalone head-unit-agnostic GPL-3.0 Wireles
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
 
-# Cross-compile stripped ARMv7 Cortex-A9 + NEON release binary (< 2 MiB, GLIBC <= 2.34, zero libatomic)
+# Cross-compile stripped ARMv7 Cortex-A9 + NEON release binary (< 3.0 MiB soft guardrail, GLIBC <= 2.34, zero libatomic)
 ./scripts/build-armhf.sh ./target-armhf/cprxd
 
 # Run standalone simulated CarPlay daemon locally on macOS or Linux (no phone/BT/Wi-Fi/MFi needed)

@@ -53,7 +53,7 @@ codegen-units = 1
 panic = "abort"
 strip = true
 
-# Keep Poly1305 AEAD tag verification at -O3 on Cortex-A9 while keeping overall stripped ELF < 2 MiB;
+# Keep Poly1305 AEAD tag verification at -O3 on Cortex-A9 while staying well within the < 3.0 MiB soft stripped-ELF guardrail;
 # ChaCha20 & L16 swap are hand-tuned ARMv7 NEON asm!.
 [profile.release.package.poly1305]
 opt-level = 3

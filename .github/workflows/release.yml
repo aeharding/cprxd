@@ -424,7 +424,7 @@ jobs:
           Clean-room, GPL-3.0-or-later **cprxd ${RELEASE_TAG}** reproducible ARMv7-A + host simulator release.
 
           ### Verified Release Assets
-          - \`cprxd-armhf\` (${BIN_BYTES} bytes, \`< 2.0 MiB\`, ARMv7-A hard-float Cortex-A9 + NEON, \`GLIBC <= 2.34\`, \`0 libatomic\`, zero OpenSSL/X11)
+          - \`cprxd-armhf\` (${BIN_BYTES} bytes, \`< 3.0 MiB\`, ARMv7-A hard-float Cortex-A9 + NEON, \`GLIBC <= 2.34\`, \`0 libatomic\`, zero OpenSSL/X11)
           - \`${LAYER_NAME}\` (${LAYER_BYTES} bytes, deterministic USTAR + \`zstd -19 -T1\` \`mzd-pack\` \`[[layers]]\` sidecar archive with \`usr/bin/cprxd\` and pinned \`etc/mzd/services.d/cprxd.sh\`)
           - \`cprxd-sim-linux-x86_64\` (${SIM_LINUX_BYTES} bytes, stripped Linux x86_64 host binary with \`--sim\` standalone simulator)
           - \`cprxd-sim-macos-arm64\` (${SIM_MACOS_BYTES} bytes, stripped Apple Silicon macOS host binary with \`--sim\` standalone simulator)

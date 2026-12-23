@@ -136,9 +136,9 @@ pub struct ModeStateSnapshot {
     pub reverse_active: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
-#[cfg_attr(test, serde(tag = "kind", rename_all = "camelCase"))]
+#[serde(tag = "kind", rename_all = "camelCase")]
 pub enum CarPlayHidAction {
     AcHomePulse,
     AcBack { pressed: bool },
@@ -148,74 +148,6 @@ pub enum CarPlayHidAction {
     PrevTrackPulse,
     CallAnswerPulse,
     CallHangupPulse,
-}
-
-impl<'de> Deserialize<'de> for CarPlayHidAction {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = CarPlayHidAction;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a CarPlayHidAction object")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut kind: Option<String> = None;
-                let mut pressed: Option<bool> = None;
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "kind" => {
-                            if kind.is_some() {
-                                return Err(serde::de::Error::duplicate_field("kind"));
-                            }
-                            kind = Some(map.next_value()?);
-                        }
-                        "pressed" => {
-                            if pressed.is_some() {
-                                return Err(serde::de::Error::duplicate_field("pressed"));
-                            }
-                            pressed = Some(map.next_value()?);
-                        }
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-                let kind = kind.ok_or_else(|| serde::de::Error::missing_field("kind"))?;
-                match kind.as_str() {
-                    "acHomePulse" => Ok(CarPlayHidAction::AcHomePulse),
-                    "acBack" => Ok(CarPlayHidAction::AcBack {
-                        pressed: pressed
-                            .ok_or_else(|| serde::de::Error::missing_field("pressed"))?,
-                    }),
-                    "siriVoicePulse" => Ok(CarPlayHidAction::SiriVoicePulse),
-                    "playPausePulse" => Ok(CarPlayHidAction::PlayPausePulse),
-                    "nextTrackPulse" => Ok(CarPlayHidAction::NextTrackPulse),
-                    "prevTrackPulse" => Ok(CarPlayHidAction::PrevTrackPulse),
-                    "callAnswerPulse" => Ok(CarPlayHidAction::CallAnswerPulse),
-                    "callHangupPulse" => Ok(CarPlayHidAction::CallHangupPulse),
-                    other => Err(serde::de::Error::unknown_variant(
-                        other,
-                        &[
-                            "acHomePulse",
-                            "acBack",
-                            "siriVoicePulse",
-                            "playPausePulse",
-                            "nextTrackPulse",
-                            "prevTrackPulse",
-                            "callAnswerPulse",
-                            "callHangupPulse",
-                        ],
-                    )),
-                }
-            }
-        }
-        deserializer.deserialize_map(Visitor)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -440,9 +372,9 @@ impl PhoneTimeSample {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Deserialize)]
 #[cfg_attr(test, derive(Serialize))]
-#[cfg_attr(test, serde(tag = "type", rename_all = "snake_case"))]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContinuityCommand {
     SetNightMode {
         enabled: bool,
@@ -462,6 +394,7 @@ pub enum ContinuityCommand {
         icons: Vec<OemIconDescriptor>,
     },
     SendLocation {
+        #[serde(default)]
         fix: Option<GnssFix>,
         nmea_sentences: Vec<String>,
     },
@@ -472,6 +405,7 @@ pub enum ContinuityCommand {
     /// post-prompt hold (`hold`, keeping Ch 0 Left clear of Media until released).
     SetNavSplit {
         enabled: bool,
+        #[serde(default)]
         hold: bool,
     },
     /// Informs `cprxd` whether vehicle speakers / audio output are currently powered and ready
@@ -481,171 +415,28 @@ pub enum ContinuityCommand {
         ready: bool,
     },
     DisconnectSession {
+        #[serde(default)]
         clear_bt_last: bool,
+        #[serde(default)]
         bt_mac: Option<String>,
     },
     /// Explicitly clears user-disconnect / pairing-mode suppression and resumes CarPlay discovery
     /// & Bluetooth paging (optionally prioritizing `bt_mac`).
     ConnectSession {
+        #[serde(default)]
         bt_mac: Option<String>,
     },
     SetPairingMode {
         active: bool,
     },
     ForgetDevice {
+        #[serde(default)]
         bt_mac: Option<String>,
+        #[serde(default)]
         controller_id: Option<String>,
     },
     ClearPairings,
     DumpDiag,
-}
-
-/// Direct `MapAccess` deserializer for `ContinuityCommand` (avoids `serde::private::de::Content`
-/// intermediate buffering and duplicate `ContentDeserializer` monomorphizations on embedded ARMv7).
-impl<'de> Deserialize<'de> for ContinuityCommand {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-        impl<'de> serde::de::Visitor<'de> for Visitor {
-            type Value = ContinuityCommand;
-
-            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("a ContinuityCommand object")
-            }
-
-            fn visit_map<A: serde::de::MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> Result<Self::Value, A::Error> {
-                let mut cmd_type: Option<String> = None;
-                let mut enabled: Option<bool> = None;
-                let mut request: Option<ModeChangeRequest> = None;
-                let mut url: Option<String> = None;
-                let mut action: Option<CarPlayHidAction> = None;
-                let mut label: Option<String> = None;
-                let mut icons: Option<Vec<OemIconDescriptor>> = None;
-                let mut fix: Option<Option<GnssFix>> = None;
-                let mut nmea_sentences: Option<Vec<String>> = None;
-                let mut gain_db: Option<f32> = None;
-                let mut hold: Option<bool> = None;
-                let mut ready: Option<bool> = None;
-                let mut clear_bt_last: Option<bool> = None;
-                let mut bt_mac: Option<Option<String>> = None;
-                let mut active: Option<bool> = None;
-                let mut controller_id: Option<Option<String>> = None;
-
-                macro_rules! set_once {
-                    ($slot:ident, $name:literal) => {{
-                        if $slot.is_some() {
-                            return Err(serde::de::Error::duplicate_field($name));
-                        }
-                        $slot = Some(map.next_value()?);
-                    }};
-                }
-
-                while let Some(key) = map.next_key::<String>()? {
-                    match key.as_str() {
-                        "type" => set_once!(cmd_type, "type"),
-                        "enabled" => set_once!(enabled, "enabled"),
-                        "request" => set_once!(request, "request"),
-                        "url" => set_once!(url, "url"),
-                        "action" => set_once!(action, "action"),
-                        "label" => set_once!(label, "label"),
-                        "icons" => set_once!(icons, "icons"),
-                        "fix" => set_once!(fix, "fix"),
-                        "nmea_sentences" => set_once!(nmea_sentences, "nmea_sentences"),
-                        "gain_db" => set_once!(gain_db, "gain_db"),
-                        "hold" => set_once!(hold, "hold"),
-                        "ready" => set_once!(ready, "ready"),
-                        "clear_bt_last" => set_once!(clear_bt_last, "clear_bt_last"),
-                        "bt_mac" => set_once!(bt_mac, "bt_mac"),
-                        "active" => set_once!(active, "active"),
-                        "controller_id" => set_once!(controller_id, "controller_id"),
-                        _ => {
-                            let _: serde::de::IgnoredAny = map.next_value()?;
-                        }
-                    }
-                }
-
-                let cmd_type = cmd_type.ok_or_else(|| serde::de::Error::missing_field("type"))?;
-                match cmd_type.as_str() {
-                    "set_night_mode" => Ok(ContinuityCommand::SetNightMode {
-                        enabled: enabled
-                            .ok_or_else(|| serde::de::Error::missing_field("enabled"))?,
-                    }),
-                    "change_modes" => Ok(ContinuityCommand::ChangeModes {
-                        request: request
-                            .ok_or_else(|| serde::de::Error::missing_field("request"))?,
-                    }),
-                    "request_ui" => Ok(ContinuityCommand::RequestUi {
-                        url: url.ok_or_else(|| serde::de::Error::missing_field("url"))?,
-                    }),
-                    "request_keyframe" => Ok(ContinuityCommand::RequestKeyframe),
-                    "send_hid" => Ok(ContinuityCommand::SendHid {
-                        action: action.ok_or_else(|| serde::de::Error::missing_field("action"))?,
-                    }),
-                    "set_oem_icons" => Ok(ContinuityCommand::SetOemIcons {
-                        label: label.ok_or_else(|| serde::de::Error::missing_field("label"))?,
-                        icons: icons.ok_or_else(|| serde::de::Error::missing_field("icons"))?,
-                    }),
-                    "send_location" => Ok(ContinuityCommand::SendLocation {
-                        fix: fix.flatten(),
-                        nmea_sentences: nmea_sentences
-                            .ok_or_else(|| serde::de::Error::missing_field("nmea_sentences"))?,
-                    }),
-                    "set_nav_gain" => Ok(ContinuityCommand::SetNavGain {
-                        gain_db: gain_db
-                            .ok_or_else(|| serde::de::Error::missing_field("gain_db"))?,
-                    }),
-                    "set_nav_split" => Ok(ContinuityCommand::SetNavSplit {
-                        enabled: enabled
-                            .ok_or_else(|| serde::de::Error::missing_field("enabled"))?,
-                        hold: hold.unwrap_or(false),
-                    }),
-                    "set_audio_output_ready" => Ok(ContinuityCommand::SetAudioOutputReady {
-                        ready: ready.ok_or_else(|| serde::de::Error::missing_field("ready"))?,
-                    }),
-                    "disconnect_session" => Ok(ContinuityCommand::DisconnectSession {
-                        clear_bt_last: clear_bt_last.unwrap_or(false),
-                        bt_mac: bt_mac.flatten(),
-                    }),
-                    "connect_session" => Ok(ContinuityCommand::ConnectSession {
-                        bt_mac: bt_mac.flatten(),
-                    }),
-                    "set_pairing_mode" => Ok(ContinuityCommand::SetPairingMode {
-                        active: active.ok_or_else(|| serde::de::Error::missing_field("active"))?,
-                    }),
-                    "forget_device" => Ok(ContinuityCommand::ForgetDevice {
-                        bt_mac: bt_mac.flatten(),
-                        controller_id: controller_id.flatten(),
-                    }),
-                    "clear_pairings" => Ok(ContinuityCommand::ClearPairings),
-                    "dump_diag" => Ok(ContinuityCommand::DumpDiag),
-                    other => Err(serde::de::Error::unknown_variant(
-                        other,
-                        &[
-                            "set_night_mode",
-                            "change_modes",
-                            "request_ui",
-                            "request_keyframe",
-                            "send_hid",
-                            "set_oem_icons",
-                            "send_location",
-                            "set_nav_gain",
-                            "set_nav_split",
-                            "set_audio_output_ready",
-                            "disconnect_session",
-                            "connect_session",
-                            "set_pairing_mode",
-                            "forget_device",
-                            "clear_pairings",
-                            "dump_diag",
-                        ],
-                    )),
-                }
-            }
-        }
-        deserializer.deserialize_map(Visitor)
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -2656,7 +2447,7 @@ mod tests {
     }
 
     #[test]
-    fn direct_command_and_hid_deserializers_handle_field_order_nulls_and_rejections() {
+    fn command_and_hid_deserializers_handle_field_order_nulls_and_rejections() {
         // Tag after fields + extra unknown additive field
         let env = ContinuityEnvelope::from_ndjson_line(
             r#"{"v":1,"ts_ms":42,"cmd":{"ready":false,"future_ext":123,"type":"set_audio_output_ready"}}"#,

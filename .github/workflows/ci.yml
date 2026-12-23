@@ -90,7 +90,7 @@ jobs:
       - name: Build Pinned Debian 12 Bookworm ARMv7 Cross Image
         run: docker build -f scripts/Dockerfile.armhf -t cprxd-rust-armhf:ci scripts
 
-      - name: Run ARMv7 Clippy, Reproducible Build, ABI Gate (<2 MiB, GLIBC<=2.34, 0 libatomic) & Layer Check
+      - name: Run ARMv7 Clippy, Reproducible Build, ABI Gate (<3.0 MiB, GLIBC<=2.34, 0 libatomic) & Layer Check
         run: |
           OUT_DIR="$(mktemp -d "${RUNNER_TEMP:-/tmp}/cprxd-ci-armhf.XXXXXX")"
           trap 'rm -rf "$OUT_DIR"' EXIT

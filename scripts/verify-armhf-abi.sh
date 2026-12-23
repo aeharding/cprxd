@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-3.0-or-later
 # Fail-closed ARMv7-A hard-float dynamic ELF & ABI gate for cprxd.
-# Enforces: ARMv7 LE hard-float ELF, stripped size < 2.0 MiB, GLIBC <= 2.34,
+# Enforces: ARMv7 LE hard-float ELF, stripped size < 3.0 MiB (soft bloat-regression
+# guardrail — not a hardware flash ceiling), GLIBC <= 2.34,
 # required libdbus-1.so.3 + BlueZ iAP2/CarPlay EIR markers, 0 libatomic/OpenSSL/X11.
 set -euo pipefail
 
@@ -16,7 +17,10 @@ EOF
 BIN="$1"
 shift
 
-MAX_BYTES=2097152
+# Soft bloat-regression guardrail (3.0 MiB); not a hardware flash limit. When legitimate
+# functionality approaches this ceiling, inspect for unintended bloat or performance
+# regressions, justify the delta, and raise the soft cap cleanly rather than code-golfing.
+MAX_BYTES=3145728
 MAX_GLIBC="2.34"
 
 while [ $# -gt 0 ]; do

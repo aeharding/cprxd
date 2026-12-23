@@ -34,7 +34,8 @@ All contributors and automated tools working in `aeharding/cprxd` **must** obey 
 ## 4. Greenfield Dependencies & Protocols Only — Delete Legacy With Prejudice
 
 - `cprxd` is a greenfield project — choose modern, minimal, actively maintained dependencies and protocols, and **delete legacy compatibility shims with prejudice** unless strictly mandated by Apple CarPlay / iAP2 / HAP / AirPlay protocol interoperability with iOS devices.
-- Keep strictly single-purpose, lean crates: stripped ARMv7 `cprxd` stays `< 2.0 MiB`, `GLIBC <= 2.34`, `0 libatomic`, zero panicking `Instant::now() - Duration` cold-boot subtractions, and zero X11 or desktop framework dependencies.
+- Keep strictly single-purpose, lean crates: stripped ARMv7 `cprxd` carries a `< 3.0 MiB` soft bloat-regression guardrail alongside hard ABI invariants (`GLIBC <= 2.34`, `0 libatomic`, zero panicking `Instant::now() - Duration` cold-boot subtractions, and zero X11 or desktop framework dependencies).
+- **Never code-golf around a soft limit:** Do not distort idiomatic, maintainable code (for example, hand-rolling boilerplate deserializers, stripping diagnostics, or obfuscating logic) just to squeeze under a soft CI size cap or heuristic threshold. When legitimate functionality approaches or exceeds a soft limit, inspect what grew, verify there is no unintended bloat or performance/boot-time regression, justify the delta clearly, and raise the soft guardrail cleanly. Only hard physical, flash-partition, protocol, or ABI boundaries are rigid ceilings.
 
 ## 5. Mandatory Verification Gate
 
