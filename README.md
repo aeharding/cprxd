@@ -53,6 +53,26 @@ cargo run -p cprxd -- --sim --run-dir /tmp/cprxd-sim --sim-auto-attach
 # Or drive deterministic headless CI scenarios with --sim-script scenario.sim (docs/IPC_V1.md §10)
 ```
 
+### Installing Prebuilt Host Simulator Binaries (macOS ARM64 & Linux x86_64)
+
+Each GitHub Release publishes standalone, stripped host simulator binaries verified in `SHA256SUMS` (`cprxd-sim-macos-arm64` and `cprxd-sim-linux-x86_64`) alongside the reproducible ARMv7 target assets:
+
+```bash
+# Recommended: download the prebuilt host simulator binary from GitHub Releases
+# (replace cprxd-sim-macos-arm64 with cprxd-sim-linux-x86_64 on Linux x86_64)
+curl -fsSLO https://github.com/aeharding/cprxd/releases/latest/download/cprxd-sim-macos-arm64
+curl -fsSLO https://github.com/aeharding/cprxd/releases/latest/download/SHA256SUMS
+grep ' cprxd-sim-macos-arm64$' SHA256SUMS | shasum -a 256 -c -   # (or sha256sum -c - on Linux)
+chmod +x cprxd-sim-macos-arm64
+./cprxd-sim-macos-arm64 --sim --run-dir /tmp/cprxd-sim --sim-auto-attach
+
+# Or build from a GitHub release tarball on any host architecture:
+curl -fsSL https://github.com/aeharding/cprxd/archive/refs/tags/v0.4.1.tar.gz | tar -xz
+cargo install --locked --path cprxd-0.4.1/crates/cprxd
+```
+
+> **Note on `cargo install --git`:** Because `aeharding/cprxd` uses Git's SHA-256 object format, `cargo install --git https://github.com/aeharding/cprxd.git cprxd` is not yet supported by Cargo's `libgit2` backend. Use the prebuilt `cprxd-sim-*` release binary or the GitHub `.tar.gz` archive above instead.
+
 ## CLI Options
 
 ```text

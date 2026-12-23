@@ -371,13 +371,15 @@ impl ReverseEventSender {
         self.knob_acks.load(Ordering::Acquire)
     }
 
-    pub fn send_command(&self, cmd_type: &str, params: Plist, priority: EventPriority) {
+    /// Queues a reverse-event `POST /command` onto the open channel. Returns `false` if closed.
+    #[must_use]
+    pub fn send_command(&self, cmd_type: &str, params: Plist, priority: EventPriority) -> bool {
         let kind = if priority == EventPriority::Hid {
             EventCommandKind::OtherHid
         } else {
             EventCommandKind::ControlOrIap2
         };
-        let _ = self.send_command_inner(cmd_type, params, priority, None, kind);
+        self.send_command_inner(cmd_type, params, priority, None, kind)
     }
 
     fn send_command_inner(
@@ -441,6 +443,7 @@ impl ReverseEventSender {
     }
 
     /// Queues a generic `hidSendReport` onto the open reverse event channel. Returns `false` if closed.
+    #[must_use]
     pub fn send_hid_report(&self, uuid: &str, report: &[u8]) -> bool {
         self.send_command_inner(
             "hidSendReport",
@@ -457,6 +460,7 @@ impl ReverseEventSender {
     /// Queues a rotary Commander knob `hidSendReport` onto the open reverse event channel,
     /// tracking its `200 OK` ACK separately in [`Self::knob_ack_count`] so touch ACKs never
     /// prematurely complete a knob report in stop-and-wait mode.
+    #[must_use]
     pub fn send_knob_hid_report(&self, uuid: &str, report: &[u8]) -> bool {
         self.send_command_inner(
             "hidSendReport",
@@ -473,6 +477,7 @@ impl ReverseEventSender {
     /// Sends a touch HID report (5B single-touch or 24B 4-slot multi-touch), optionally coalescing
     /// back-to-back moves that preserve the exact same tip-switch contact bitmask.
     /// Returns `false` if the reverse event channel is closed.
+    #[must_use]
     pub fn send_touch_hid_report(&self, uuid: &str, report: &[u8], coalesce: bool) -> bool {
         let tip_mask = if coalesce {
             touch_tip_bitmask(report)
@@ -491,37 +496,41 @@ impl ReverseEventSender {
         )
     }
 
-    pub fn send_force_keyframe(&self, display_uuid: &str) {
+    #[must_use]
+    pub fn send_force_keyframe(&self, display_uuid: &str) -> bool {
         self.send_command(
             "forceKeyFrame",
             Plist::dict(vec![("uuid", Plist::String(display_uuid.to_string()))]),
             EventPriority::Control,
-        );
+        )
     }
 
-    pub fn send_night_mode(&self, enabled: bool) {
+    #[must_use]
+    pub fn send_night_mode(&self, enabled: bool) -> bool {
         self.send_command(
             "setNightMode",
             Plist::dict(vec![("nightMode", Plist::Bool(enabled))]),
             EventPriority::Control,
-        );
+        )
     }
 
-    pub fn send_request_ui(&self, url: &str) {
+    #[must_use]
+    pub fn send_request_ui(&self, url: &str) -> bool {
         let params = if url.is_empty() {
             Plist::dict(vec![])
         } else {
             Plist::dict(vec![("url", Plist::String(url.to_string()))])
         };
-        self.send_command("requestUI", params, EventPriority::Control);
+        self.send_command("requestUI", params, EventPriority::Control)
     }
 
-    pub fn send_request_siri(&self, action: u8) {
+    #[must_use]
+    pub fn send_request_siri(&self, action: u8) -> bool {
         self.send_command(
             "requestSiri",
             Plist::dict(vec![("siriAction", Plist::UInt(u64::from(action)))]),
             EventPriority::Control,
-        );
+        )
     }
 
     /// Returns `true` when the reverse event channel is open and the iAP2 queue has ample
@@ -535,6 +544,7 @@ impl ReverseEventSender {
             .unwrap_or(false)
     }
 
+    #[must_use]
     pub fn send_iap2_message(&self, data: &[u8]) -> bool {
         self.send_command_inner(
             "iAPSendMessage",
@@ -1007,10 +1017,10 @@ mod tests {
         let stop = SessionStopSignal::new();
 
         // Down (tip=1), drag1 (tip=1), drag2 (tip=1), lift (tip=0)
-        tx.send_touch_hid_report("u", &[1, 10, 0, 20, 0], true);
-        tx.send_touch_hid_report("u", &[1, 30, 0, 20, 0], true);
-        tx.send_touch_hid_report("u", &[1, 50, 0, 20, 0], true);
-        tx.send_touch_hid_report("u", &[0, 50, 0, 20, 0], true);
+        assert!(tx.send_touch_hid_report("u", &[1, 10, 0, 20, 0], true));
+        assert!(tx.send_touch_hid_report("u", &[1, 30, 0, 20, 0], true));
+        assert!(tx.send_touch_hid_report("u", &[1, 50, 0, 20, 0], true));
+        assert!(tx.send_touch_hid_report("u", &[0, 50, 0, 20, 0], true));
 
         let first = tx.pop_next(&stop).unwrap();
         let second = tx.pop_next(&stop).unwrap();
@@ -1053,7 +1063,7 @@ mod tests {
         // Drop peer TCP socket, then send a command -> must record StopReason::EventEof
         // (or EventWriteError depending on kernel RST timing) instead of silent "eof"!
         drop(peer);
-        tx.send_night_mode(true);
+        assert!(tx.send_night_mode(true));
         for _ in 0..50 {
             if stop.is_stopped() {
                 break;

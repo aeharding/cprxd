@@ -220,27 +220,67 @@ pub(super) fn dispatch_continuity_hid(
                                     soft_home_xy.0,
                                     soft_home_xy.1,
                                 );
-                                tx.send_hid_report(HID_TOUCH_UUID, &down);
+                                if !tx.send_hid_report(HID_TOUCH_UUID, &down) {
+                                    cprx_err!(
+                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=soft_home edge=down"
+                                    );
+                                    return;
+                                }
                                 thread::sleep(Duration::from_millis(105));
-                                tx.send_hid_report(HID_TOUCH_UUID, &up);
+                                if !tx.send_hid_report(HID_TOUCH_UUID, &up) {
+                                    cprx_err!(
+                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=soft_home edge=up"
+                                    );
+                                }
                             }
                             AcHomeMode::Consumer => {
-                                tx.send_hid_report(HID_AC_HOME_UUID, &[0x01]);
+                                if !tx.send_hid_report(HID_AC_HOME_UUID, &[0x01]) {
+                                    cprx_err!(
+                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=consumer edge=down"
+                                    );
+                                    return;
+                                }
                                 thread::sleep(Duration::from_millis(110));
-                                tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]);
+                                if !tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]) {
+                                    cprx_err!(
+                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=consumer edge=up"
+                                    );
+                                }
                             }
                             AcHomeMode::Menu => {
-                                tx.send_hid_report(HID_AC_HOME_UUID, &[0x02]);
+                                if !tx.send_hid_report(HID_AC_HOME_UUID, &[0x02]) {
+                                    cprx_err!(
+                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=menu edge=down"
+                                    );
+                                    return;
+                                }
                                 thread::sleep(Duration::from_millis(110));
-                                tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]);
+                                if !tx.send_hid_report(HID_AC_HOME_UUID, &[0x00]) {
+                                    cprx_err!(
+                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=menu edge=up"
+                                    );
+                                }
                             }
                             AcHomeMode::RequestUi => {
-                                tx.send_request_ui("");
+                                if !tx.send_request_ui("") {
+                                    cprx_err!(
+                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=request_ui"
+                                    );
+                                }
                             }
                             AcHomeMode::Knob => {
-                                tx.send_hid_report(HID_KNOB_UUID, &[0x02, 0, 0, 0]);
+                                if !tx.send_hid_report(HID_KNOB_UUID, &[0x02, 0, 0, 0]) {
+                                    cprx_err!(
+                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=knob edge=down"
+                                    );
+                                    return;
+                                }
                                 thread::sleep(Duration::from_millis(110));
-                                tx.send_hid_report(HID_KNOB_UUID, &[0x00, 0, 0, 0]);
+                                if !tx.send_hid_report(HID_KNOB_UUID, &[0x00, 0, 0, 0]) {
+                                    cprx_err!(
+                                        "SEND_HID_PULSE_DROP: action=acHomePulse mode=knob edge=up"
+                                    );
+                                }
                             }
                         }
                     }) {
@@ -259,9 +299,14 @@ pub(super) fn dispatch_continuity_hid(
                 match thread::Builder::new()
                     .name("cprx-siri-pulse".into())
                     .spawn(move || {
-                        tx.send_request_siri(2); // ButtonDown
+                        if !tx.send_request_siri(2) {
+                            cprx_err!("SEND_HID_PULSE_DROP: action=siriVoicePulse edge=down");
+                            return;
+                        } // ButtonDown
                         thread::sleep(Duration::from_millis(110));
-                        tx.send_request_siri(3); // ButtonUp
+                        if !tx.send_request_siri(3) {
+                            cprx_err!("SEND_HID_PULSE_DROP: action=siriVoicePulse edge=up");
+                        } // ButtonUp
                     }) {
                     Ok(_) => true,
                     Err(e) => {
@@ -285,9 +330,14 @@ fn pulse_1b_hid(tx: ReverseEventSender, uuid: &'static str, code: u8) -> bool {
     match thread::Builder::new()
         .name("cprx-hid-1b".into())
         .spawn(move || {
-            tx.send_hid_report(uuid, &[code]);
+            if !tx.send_hid_report(uuid, &[code]) {
+                cprx_err!("SEND_HID_PULSE_DROP: uuid={uuid} code=0x{code:02x} edge=down");
+                return;
+            }
             thread::sleep(Duration::from_millis(75));
-            tx.send_hid_report(uuid, &[0x00]);
+            if !tx.send_hid_report(uuid, &[0x00]) {
+                cprx_err!("SEND_HID_PULSE_DROP: uuid={uuid} code=0x{code:02x} edge=up");
+            }
         }) {
         Ok(_) => true,
         Err(e) => {

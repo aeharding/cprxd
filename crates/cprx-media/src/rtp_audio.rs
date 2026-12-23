@@ -798,13 +798,23 @@ where
             (None, None, false, None)
         };
 
+    let log_cb = Arc::new(on_log);
+
     // Clone the exact SETUP `dataPort` UDP socket for duplex uplink Mic TX so source port matches
     // the advertised AirPlay `dataPort` (strict iOS 18/26 source-port check + 1 fewer FD).
     let mic_tx_sock = if cfg.input
         && cfg.peer_data_port.is_some_and(|p| p > 0)
         && (sock_is_v6 || cfg.peer_ip.is_ipv4())
     {
-        sock.try_clone().ok()
+        match sock.try_clone() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                log_cb(&format!(
+                    "CARPLAY_MIC_TX_WARN: UDP data socket clone failed ({e}); binding separate uplink socket"
+                ));
+                None
+            }
+        }
     } else {
         None
     };
@@ -814,7 +824,6 @@ where
     let stop = Arc::new(AtomicBool::new(false));
     let closed_notified = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(RtpAudioStats::default());
-    let log_cb = Arc::new(on_log);
     let alt_underruns_start = mixer.alt_underrun_count();
 
     let media_profile =
@@ -1020,7 +1029,7 @@ where
         let aec_ref = should_enable_telephony_aec(cfg.telephony_aec, &cfg.audio_type)
             .then(|| mixer.aec_ref_ring());
 
-        let _ = thread::Builder::new()
+        if let Err(e) = thread::Builder::new()
             .name("cprx-mic-tx".into())
             .spawn(move || {
                 run_uplink_mic_tx(
@@ -1035,7 +1044,12 @@ where
                     stop_tx,
                     &*log_tx,
                 );
-            });
+            })
+        {
+            log_cb(&format!(
+                "CARPLAY_MIC_TX_ERR: failed to spawn cprx-mic-tx thread: {e}"
+            ));
+        }
     }
 
     Ok((
@@ -1176,6 +1190,9 @@ fn run_uplink_mic_tx(
     let mut nonce_ctr: u64 = 0;
     let mut first_pkt = true;
     let mut acc_started_ms: Option<u64> = None;
+    #[cfg(target_os = "linux")]
+    let mut cap_err_lim = AudioRxErrLimiter::new(AUDIO_RX_ERR_LOG_INTERVAL);
+    let mut tx_err_lim = AudioRxErrLimiter::new(AUDIO_RX_ERR_LOG_INTERVAL);
 
     while !stop.load(Ordering::Relaxed) {
         let now_ms = mono_ms();
@@ -1186,7 +1203,12 @@ fn run_uplink_mic_tx(
             if raw_cap.len() != need {
                 raw_cap.resize(need, 0);
             }
-            if p.read_interleaved(&mut raw_cap).is_err() {
+            if let Err(e) = p.read_interleaved(&mut raw_cap) {
+                if let Some(suppressed) = cap_err_lim.record(Instant::now()) {
+                    on_log(&format!(
+                        "CARPLAY_MIC_CAP_ERR: err={e} suppressed={suppressed}"
+                    ));
+                }
                 raw_cap.fill(0);
                 thread::sleep(Duration::from_millis(10));
             }
@@ -1264,7 +1286,17 @@ fn run_uplink_mic_tx(
                     &encoded,
                     &mut rtp_wire,
                 );
-                let _ = sock.send_to(&rtp_wire, peer_addr);
+                if let Err(e) = sock.send_to(&rtp_wire, peer_addr)
+                    && !matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                    )
+                    && let Some(suppressed) = tx_err_lim.record(Instant::now())
+                {
+                    on_log(&format!(
+                        "CARPLAY_MIC_TX_ERR: send_to peer={peer_addr} err={e} suppressed={suppressed}"
+                    ));
+                }
                 if first_pkt {
                     on_log(&format!(
                         "CARPLAY_MIC_TX_ACTIVE: codec={:?} rate={} spf={} aec={} peer={} wire_bytes={}",

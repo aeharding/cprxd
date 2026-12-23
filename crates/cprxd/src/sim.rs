@@ -79,6 +79,10 @@ pub(crate) enum SimAction {
         raw_code: Option<u16>,
         distance_m: Option<u32>,
         road_name: Option<String>,
+        current_road_name: Option<String>,
+        destination_name: Option<String>,
+        speed_limit_kph: Option<u16>,
+        eta_seconds: Option<u32>,
     },
     OemExit,
     RadioPriority {
@@ -193,6 +197,116 @@ fn parse_maneuver_arg(tok: &str) -> Result<(CarPlayManeuverType, Option<u16>), &
     Ok((mv, None))
 }
 
+fn is_route_guidance_flag(tok: &str) -> bool {
+    matches!(tok, "--current-road" | "--dest" | "--speed-limit" | "--eta")
+}
+
+fn validate_sim_text(val: &str, err: &'static str) -> Result<String, &'static str> {
+    if val.is_empty() || val.chars().any(char::is_control) {
+        return Err(err);
+    }
+    Ok(val.to_string())
+}
+
+fn parse_route_guidance_args(args: &[String]) -> Result<SimAction, &'static str> {
+    let first = args
+        .first()
+        .ok_or("route-guidance requires <state>")?
+        .as_str();
+    let state = match first {
+        "active" => CarPlayRouteState::Active,
+        "inactive" | "not_set" => CarPlayRouteState::NotSet,
+        "rerouting" => CarPlayRouteState::Rerouting,
+        "arrived" => CarPlayRouteState::Arrived,
+        "paused" => CarPlayRouteState::Paused,
+        "cancelled" => CarPlayRouteState::Cancelled,
+        _ => return Err("unknown route-guidance state"),
+    };
+
+    let mut i = 1usize;
+    let mut pos: Vec<&str> = Vec::with_capacity(3);
+    while i < args.len() && pos.len() < 3 && !args[i].starts_with("--") {
+        pos.push(args[i].as_str());
+        i += 1;
+    }
+
+    let (maneuver, raw_code) = match pos.first() {
+        Some(tok) => parse_maneuver_arg(tok)?,
+        None if state == CarPlayRouteState::Active => (CarPlayManeuverType::Straight, None),
+        None => (CarPlayManeuverType::NoTurn, None),
+    };
+    let distance_m = match pos.get(1) {
+        Some(tok) => Some(tok.parse().map_err(|_| "invalid distance_m")?),
+        None => None,
+    };
+    let road_name = match pos.get(2) {
+        Some(tok) => Some(validate_sim_text(tok, "invalid road_name")?),
+        None => None,
+    };
+
+    let mut current_road_name: Option<String> = None;
+    let mut destination_name: Option<String> = None;
+    let mut speed_limit_kph: Option<u16> = None;
+    let mut eta_seconds: Option<u32> = None;
+
+    while i < args.len() {
+        let flag = args[i].as_str();
+        match flag {
+            "--current-road" => {
+                if current_road_name.is_some() {
+                    return Err("duplicate --current-road");
+                }
+                let val = args
+                    .get(i + 1)
+                    .filter(|v| !is_route_guidance_flag(v))
+                    .ok_or("missing value for --current-road")?;
+                current_road_name = Some(validate_sim_text(val, "invalid --current-road")?);
+                i += 2;
+            }
+            "--dest" => {
+                if destination_name.is_some() {
+                    return Err("duplicate --dest");
+                }
+                let val = args
+                    .get(i + 1)
+                    .filter(|v| !is_route_guidance_flag(v))
+                    .ok_or("missing value for --dest")?;
+                destination_name = Some(validate_sim_text(val, "invalid --dest")?);
+                i += 2;
+            }
+            "--speed-limit" => {
+                if speed_limit_kph.is_some() {
+                    return Err("duplicate --speed-limit");
+                }
+                let val = args.get(i + 1).ok_or("missing value for --speed-limit")?;
+                speed_limit_kph = Some(val.parse().map_err(|_| "invalid --speed-limit")?);
+                i += 2;
+            }
+            "--eta" => {
+                if eta_seconds.is_some() {
+                    return Err("duplicate --eta");
+                }
+                let val = args.get(i + 1).ok_or("missing value for --eta")?;
+                eta_seconds = Some(val.parse().map_err(|_| "invalid --eta")?);
+                i += 2;
+            }
+            _ => return Err("unknown route-guidance option"),
+        }
+    }
+
+    Ok(SimAction::RouteGuidance {
+        state,
+        maneuver,
+        raw_code,
+        distance_m,
+        road_name,
+        current_road_name,
+        destination_name,
+        speed_limit_kph,
+        eta_seconds,
+    })
+}
+
 /// Parses one simulator DSL line (`Ok(None)` for blank or comment lines; fail-closed on errors).
 pub(crate) fn parse_sim_line(line: &str) -> Result<Option<SimAction>, &'static str> {
     let toks = split_dsl_tokens(line)?;
@@ -254,33 +368,7 @@ pub(crate) fn parse_sim_line(line: &str) -> Result<Option<SimAction>, &'static s
         "alt-audio" if args.len() == 1 => SimAction::AltAudio {
             active: parse_on_off(&args[0])?,
         },
-        "route-guidance" if (1..=4).contains(&args.len()) => {
-            let state = match args[0].as_str() {
-                "active" => CarPlayRouteState::Active,
-                "inactive" | "not_set" => CarPlayRouteState::NotSet,
-                "rerouting" => CarPlayRouteState::Rerouting,
-                "arrived" => CarPlayRouteState::Arrived,
-                "paused" => CarPlayRouteState::Paused,
-                "cancelled" => CarPlayRouteState::Cancelled,
-                _ => return Err("unknown route-guidance state"),
-            };
-            let (maneuver, raw_code) = match args.get(1) {
-                Some(tok) => parse_maneuver_arg(tok)?,
-                None if state == CarPlayRouteState::Active => (CarPlayManeuverType::Straight, None),
-                None => (CarPlayManeuverType::NoTurn, None),
-            };
-            let distance_m = match args.get(2) {
-                Some(tok) => Some(tok.parse().map_err(|_| "invalid distance_m")?),
-                None => None,
-            };
-            SimAction::RouteGuidance {
-                state,
-                maneuver,
-                raw_code,
-                distance_m,
-                road_name: args.get(3).cloned(),
-            }
-        }
+        "route-guidance" if !args.is_empty() => parse_route_guidance_args(args)?,
         "oem-exit" if args.is_empty() => SimAction::OemExit,
         "radio-priority" if args.len() == 1 => SimAction::RadioPriority {
             wifi_priority: match args[0].as_str() {
@@ -935,12 +1023,20 @@ impl SimState {
                 raw_code,
                 distance_m,
                 road_name,
+                current_road_name,
+                destination_name,
+                speed_limit_kph,
+                eta_seconds,
             } => {
                 let mut g = Self::empty_guidance(state, maneuver);
                 g.distance_to_maneuver_m = distance_m;
                 g.distance_units = distance_m.map(|_| DistanceUnits::Meters);
                 g.distance_display = distance_m.map(|d| format!("{d} m"));
                 g.road_name = road_name;
+                g.current_road_name = current_road_name;
+                g.destination_name = destination_name;
+                g.speed_limit_kph = speed_limit_kph;
+                g.eta_seconds = eta_seconds;
                 g.maneuver_raw_code = raw_code;
                 let tbt_active = matches!(
                     state,
@@ -1179,7 +1275,16 @@ pub(crate) fn run_sim_loop(
         .map_err(|e| format_sim_bind_error("control.sock", &cfg.control_sock, &e))?;
     let hid = SimHidDgram::bind(&cfg.hid_sock)
         .map_err(|e| format_sim_bind_error("hid.sock", &cfg.hid_sock, &e))?;
-    let gps = GpsDgramServer::bind(&cfg.gps_sock).ok();
+    let gps = match GpsDgramServer::bind(&cfg.gps_sock) {
+        Ok(g) => Some(g),
+        Err(e) => {
+            cprx_err!(
+                "SIM_GPS_BIND_WARN: {}",
+                format_sim_bind_error("gps.sock", &cfg.gps_sock, &e)
+            );
+            None
+        }
+    };
 
     cprx_life!(
         "SIM_START",
@@ -1500,8 +1605,9 @@ mod tests {
             call ringing "Alex Driver"
             call held 'Jane Doe'
             alt-audio on
-            route-guidance active roundabout_exit:2 250 "Main St"
+            route-guidance active roundabout_exit:2 250 "Main St" --current-road "Oak Ave" --dest "City Airport" --speed-limit 80 --eta 420
             route-guidance active 1 120 "Oak Ave"
+            route-guidance active --dest 'Harbor Pier' --eta 95
             route-guidance inactive
             oem-exit
             radio-priority wifi
@@ -1516,7 +1622,7 @@ mod tests {
             quit
         "#;
         let acts = parse_sim_script(script).expect("valid script must parse");
-        assert_eq!(acts.len(), 19);
+        assert_eq!(acts.len(), 20);
         assert_eq!(acts[0], SimAction::WaitClient { timeout_ms: 2500 });
         assert_eq!(
             acts[1],
@@ -1540,6 +1646,10 @@ mod tests {
                 raw_code: None,
                 distance_m: Some(250),
                 road_name: Some("Main St".into()),
+                current_road_name: Some("Oak Ave".into()),
+                destination_name: Some("City Airport".into()),
+                speed_limit_kph: Some(80),
+                eta_seconds: Some(420),
             }
         );
         assert_eq!(
@@ -1550,9 +1660,27 @@ mod tests {
                 raw_code: Some(1),
                 distance_m: Some(120),
                 road_name: Some("Oak Ave".into()),
+                current_road_name: None,
+                destination_name: None,
+                speed_limit_kph: None,
+                eta_seconds: None,
             }
         );
-        assert_eq!(acts[18], SimAction::Quit);
+        assert_eq!(
+            acts[7],
+            SimAction::RouteGuidance {
+                state: CarPlayRouteState::Active,
+                maneuver: CarPlayManeuverType::Straight,
+                raw_code: None,
+                distance_m: None,
+                road_name: None,
+                current_road_name: None,
+                destination_name: Some("Harbor Pier".into()),
+                speed_limit_kph: None,
+                eta_seconds: Some(95),
+            }
+        );
+        assert_eq!(acts[19], SimAction::Quit);
 
         // Fail-closed error cases
         assert!(parse_sim_line("bogus-cmd").is_err());
@@ -1560,8 +1688,20 @@ mod tests {
         assert!(parse_sim_line("sleep nope").is_err());
         assert!(parse_sim_line("pairing maybe").is_err());
         assert!(parse_sim_line("call exploding").is_err());
+        assert!(parse_sim_line("route-guidance").is_err());
         assert!(parse_sim_line("route-guidance active 99").is_err());
         assert!(parse_sim_line("route-guidance active roundabout_exit:0").is_err());
+        assert!(parse_sim_line("route-guidance active --bogus foo").is_err());
+        assert!(parse_sim_line("route-guidance active --dest").is_err());
+        assert!(parse_sim_line("route-guidance active --dest --eta 10").is_err());
+        assert!(parse_sim_line("route-guidance active --current-road \"\"").is_err());
+        assert!(parse_sim_line("route-guidance active --dest A --dest B").is_err());
+        assert!(parse_sim_line("route-guidance active --speed-limit -5").is_err());
+        assert!(parse_sim_line("route-guidance active --speed-limit 70000").is_err());
+        assert!(parse_sim_line("route-guidance active --eta nope").is_err());
+        assert!(parse_sim_line("route-guidance active --eta 10 --eta 20").is_err());
+        assert!(parse_sim_line("route-guidance active --dest \"Airport\" left").is_err());
+        assert!(parse_sim_line("route-guidance active left 10 \"Main\" extra").is_err());
         assert!(parse_sim_line("radio-priority ultra").is_err());
         assert!(parse_sim_line("disconnect extra").is_err());
         assert!(parse_sim_line("time off 123").is_err());
@@ -1602,7 +1742,7 @@ mod tests {
             call active "Alex Driver"
             call idle
             alt-audio on
-            route-guidance active roundabout_exit:2 250 "Main St"
+            route-guidance active roundabout_exit:2 250 "Main St" --current-road "Oak Ave" --dest "City Airport" --speed-limit 80 --eta 420
             alt-audio off
             route-guidance inactive
             oem-exit
@@ -1677,14 +1817,27 @@ mod tests {
                 e["event"]["type"] == "alt_audio_state" && e["event"]["active"] == true
             })
         );
-        assert!(seen.iter().any(|e| {
-            e["event"]["type"] == "route_guidance"
-                && e["event"]["guidance"]["route_state"] == "active"
-                && e["event"]["guidance"]["maneuver"]["kind"] == "roundabout_exit"
-                && e["event"]["guidance"]["maneuver"]["exit_number"] == 2
-                && e["event"]["guidance"]["distance_to_maneuver_m"] == 250
-                && e["event"]["guidance"]["road_name"] == "Main St"
-        }));
+        let rg_evt = seen
+            .iter()
+            .find(|e| {
+                e["event"]["type"] == "route_guidance"
+                    && e["event"]["guidance"]["route_state"] == "active"
+            })
+            .expect("expected active route_guidance event");
+        let parsed_rg: CarPlayRouteGuidance =
+            serde_json::from_value(rg_evt["event"]["guidance"].clone())
+                .expect("sim route_guidance must deserialize as production CarPlayRouteGuidance");
+        assert_eq!(parsed_rg.route_state, CarPlayRouteState::Active);
+        assert_eq!(
+            parsed_rg.maneuver,
+            CarPlayManeuverType::RoundaboutExit { exit_number: 2 }
+        );
+        assert_eq!(parsed_rg.distance_to_maneuver_m, Some(250));
+        assert_eq!(parsed_rg.road_name.as_deref(), Some("Main St"));
+        assert_eq!(parsed_rg.current_road_name.as_deref(), Some("Oak Ave"));
+        assert_eq!(parsed_rg.destination_name.as_deref(), Some("City Airport"));
+        assert_eq!(parsed_rg.speed_limit_kph, Some(80));
+        assert_eq!(parsed_rg.eta_seconds, Some(420));
         assert!(seen.iter().any(|e| {
             e["event"]["type"] == "modes_changed"
                 && e["event"]["snapshot"]["carplay_connected"] == true

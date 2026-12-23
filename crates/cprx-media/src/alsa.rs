@@ -731,7 +731,10 @@ pub mod linux {
         fn drop_and_prepare(&mut self) {
             if let Some(ref p) = self.pcm {
                 p.drop_stream();
-                let _ = p.prepare();
+                if p.prepare().is_err() {
+                    // Force clean reopen on next write_frames instead of keeping a wedged PCM fd.
+                    self.pcm = None;
+                }
             }
         }
 

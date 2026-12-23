@@ -394,7 +394,7 @@ fn full_airplay_carplay_rtsp_pair_verify_setup_events_and_teardown_e2e() {
 
     // 6. Send HID touch report from receiver -> verify encrypted POST /command on Reverse Event TCP!
     let ev_tx = cb.event_tx.lock().unwrap().clone().unwrap();
-    ev_tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0x90, 0x01, 0xF0, 0x00], true);
+    assert!(ev_tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0x90, 0x01, 0xF0, 0x00], true));
     let hid_req = ev_conn.read_request().unwrap().unwrap();
     assert_eq!(hid_req.method, "POST");
     assert_eq!(hid_req.uri, "/command");

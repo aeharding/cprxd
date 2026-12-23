@@ -89,8 +89,10 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
     match cmd {
         ContinuityCommand::SetNightMode { enabled } => {
             state.night_mode.store(enabled, Ordering::SeqCst);
-            if let Some(tx) = state.session_ctl.event_sender() {
-                tx.send_night_mode(enabled);
+            if let Some(tx) = state.session_ctl.event_sender()
+                && !tx.send_night_mode(enabled)
+            {
+                cprx_err!("SET_NIGHT_MODE_DROP: reverse event channel closed enabled={enabled}");
             }
             state
                 .continuity_out
@@ -98,6 +100,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
         }
         ContinuityCommand::ChangeModes { request } => {
             let Some(tx) = state.session_ctl.event_sender() else {
+                cprx_life!("CHANGE_MODES_IGNORED", "reason=no_active_session");
                 return;
             };
             let map_tr = |tr: crate::ipc::ResourceTransfer| -> (u8, u16, u16) {
@@ -141,13 +144,27 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
             });
             let pl = build_change_modes_plist(screen, audio, tbt, call, speech);
             cprx_life!("CHANGE_MODES_TX", "dir=host {summary}");
-            tx.send_command("changeModes", pl, EventPriority::Control);
-        }
-        ContinuityCommand::RequestUi { url } => {
-            if let Some(tx) = state.session_ctl.event_sender() {
-                tx.send_request_ui(&url);
+            if !tx.send_command("changeModes", pl, EventPriority::Control) {
+                cprx_err!("CHANGE_MODES_DROP: reverse event channel closed {summary}");
             }
         }
+        ContinuityCommand::RequestUi { url } => match state.session_ctl.event_sender() {
+            Some(tx) => {
+                if !tx.send_request_ui(&url) {
+                    cprx_err!(
+                        "REQUEST_UI_DROP: reverse event channel closed url_len={}",
+                        url.len()
+                    );
+                }
+            }
+            None => {
+                cprx_life!(
+                    "REQUEST_UI_IGNORED",
+                    "reason=no_active_session url_len={}",
+                    url.len()
+                );
+            }
+        },
         ContinuityCommand::RequestKeyframe => {
             state.request_keyframe();
         }

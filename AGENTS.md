@@ -23,9 +23,13 @@ All contributors and automated tools working in `aeharding/cprxd` **must** obey 
 
 **`fail loud compile time >>>> fail loud runtime >>>> swallowing`**
 
-1. **Fail loud at compile time first:** Use `compile_error!`, strong types, exhaustive `match`, and build/ABI gate assertions whenever an invalid build configuration or contract violation can be caught statically (for example, refusing to build ARMv7 Linux `cprxd` without `--features bluez-dbus` and verifying ELF markers in `scripts/verify-armhf-abi.sh`).
-2. **Fail loud at runtime second:** When a failure can only be detected at runtime (I/O, D-Bus, audio decrypt/decode, malformed HID packets, missing OEM icons, unexpected RTSP/audio `SETUP` rejection), emit explicit, structured, rate-limited/bounded diagnostics (`LIFE` / `ERR` + flight-recorder counters) with actionable fields.
-3. **Never silently swallow errors:** Do **not** hide failures behind silent `let _ = ...`, bare `continue;`, or empty fallbacks without loud observability unless the ignore is genuinely benign (e.g. best-effort shutdown cleanup) and explicitly documented.
+1. **Fail loud at compile time first:** Use `compile_error!`, `#[must_use]`, strong types, exhaustive `match`, and build/ABI gate assertions whenever an invalid build configuration or contract violation can be caught statically (for example, refusing to compile or build ARMv7 Linux `cprxd` without **both** `--features bluez-dbus,arm-neon` and verifying ELF/BlueZ/NEON invariants in `scripts/build-armhf-repro.sh` and `scripts/verify-armhf-abi.sh`).
+2. **Fail loud at runtime second:** When a failure can only be detected at runtime (I/O, D-Bus, audio decrypt/decode/uplink TX, thread spawn, malformed IPC/HID packets, missing OEM icons, unexpected RTSP/audio `SETUP` or Wi-Fi iAP2 rejection), emit explicit, structured, rate-limited/bounded diagnostics (`LIFE` / `ERR` + flight-recorder counters) with actionable fields or propagate `Result`.
+3. **Never silently swallow errors (P1 Blocking Review Items):** The following are automatic **P1 blocking defects** in code review:
+   - Silent command, IPC, HID, audio, Bluetooth, or hardware error swallows (`let _ = ...`, `.ok()`, or bare `return`/`continue` dropping meaningful errors without logging or propagation).
+   - Unlogged error/drop discards on outbound command/HID/IPC/event dispatch paths (high-leverage send/dispatch APIs MUST carry `#[must_use]` so ignoring `false` or `Err` fails compilation).
+   - Silent-degrade ARMv7 feature matrices where `bluez-dbus` or `arm-neon` can be compiled out without an immediate compile-time or build-script failure.
+   - Only genuinely benign ignores (expected non-blocking `WouldBlock`/`Interrupted`, peer disconnect `BrokenPipe`, best-effort shutdown unlink/close, or infallible `fmt::Write` into `String`) are permitted, and should stay narrowly scoped.
 
 ## 4. Greenfield Dependencies & Protocols Only — Delete Legacy With Prejudice
 

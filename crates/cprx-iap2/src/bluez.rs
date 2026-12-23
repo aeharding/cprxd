@@ -2764,7 +2764,11 @@ pub mod dbus_impl {
                             "RequestPasskey" => msg.method_return().append1(0u32),
                             _ => msg.method_return(),
                         };
-                        let _ = conn.send(reply);
+                        if conn.send(reply).is_err() {
+                            on_status_c(BtStatusEvent::Error(format!(
+                                "D-Bus Agent1.{member} reply send failed"
+                            )));
+                        }
                         return true;
                     }
 
@@ -2783,10 +2787,17 @@ pub mod dbus_impl {
                             // already live (prevents iOS BT ACL flaps from triggering a duplicate
                             // 0x5703 Wi-Fi re-association mid-session).
                             if wifi_nc.load(Ordering::Relaxed) {
-                                let _ = conn.send(msg.error(
-                                    &dbus::strings::ErrorName::from("org.bluez.Error.Rejected"),
-                                    c"wifi_carplay_active: ignoring redundant BT iAP2 bootstrap",
-                                ));
+                                if conn
+                                    .send(msg.error(
+                                        &dbus::strings::ErrorName::from("org.bluez.Error.Rejected"),
+                                        c"wifi_carplay_active: ignoring redundant BT iAP2 bootstrap",
+                                    ))
+                                    .is_err()
+                                {
+                                    on_status_c(BtStatusEvent::Error(format!(
+                                        "D-Bus Profile1.NewConnection reject send failed for {peer_mac}"
+                                    )));
+                                }
                                 return true;
                             }
 
@@ -2822,14 +2833,25 @@ pub mod dbus_impl {
                                         .unwrap_or(true)
                             };
                             if !allowed {
-                                let _ = conn.send(msg.error(
-                                    &dbus::strings::ErrorName::from("org.bluez.Error.Rejected"),
-                                    c"reconnect_suppressed: suppressing held peer reconnect",
-                                ));
+                                if conn
+                                    .send(msg.error(
+                                        &dbus::strings::ErrorName::from("org.bluez.Error.Rejected"),
+                                        c"reconnect_suppressed: suppressing held peer reconnect",
+                                    ))
+                                    .is_err()
+                                {
+                                    on_status_c(BtStatusEvent::Error(format!(
+                                        "D-Bus Profile1.NewConnection suppress-reply send failed for {peer_mac}"
+                                    )));
+                                }
                                 return true;
                             }
 
-                            let _ = conn.send(msg.method_return());
+                            if conn.send(msg.method_return()).is_err() {
+                                on_status_c(BtStatusEvent::Error(format!(
+                                    "D-Bus Profile1.NewConnection ack send failed for {peer_mac}"
+                                )));
+                            }
 
                             if let Some(ofd) = owned_fd {
                                 let is_client_profile =
@@ -2892,10 +2914,21 @@ pub mod dbus_impl {
                                         &pager_c,
                                         &on_status_c,
                                     );
+                                } else {
+                                    on_status_c(BtStatusEvent::Error(format!(
+                                        "Profile1.NewConnection F_DUPFD_CLOEXEC failed for {peer_mac}: {}",
+                                        std::io::Error::last_os_error()
+                                    )));
                                 }
+                            } else {
+                                on_status_c(BtStatusEvent::Error(format!(
+                                    "Profile1.NewConnection missing RFCOMM fd for {peer_mac}"
+                                )));
                             }
-                        } else {
-                            let _ = conn.send(msg.method_return());
+                        } else if conn.send(msg.method_return()).is_err() {
+                            on_status_c(BtStatusEvent::Error(format!(
+                                "D-Bus Profile1.{member} reply send failed"
+                            )));
                         }
                         return true;
                     }

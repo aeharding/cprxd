@@ -2217,8 +2217,10 @@ impl SharedRuntimeState {
         {
             h.request_sps_pps_prepend();
         }
-        if let Some(tx) = self.session_ctl.event_sender() {
-            tx.send_force_keyframe(DISPLAY_MAIN_UUID);
+        if let Some(tx) = self.session_ctl.event_sender()
+            && !tx.send_force_keyframe(DISPLAY_MAIN_UUID)
+        {
+            cprx_err!("REQUEST_KEYFRAME_DROP: reverse event channel closed");
         }
     }
 

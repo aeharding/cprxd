@@ -62,11 +62,17 @@ jobs:
       - name: Clippy Workspace (Default Features, Strict)
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
+      - name: Clippy cprxd (No Default Features, Strict)
+        run: cargo clippy --locked -p cprxd --no-default-features --all-targets -- -D warnings
+
       - name: Clippy BlueZ D-Bus Feature (Strict)
         run: cargo clippy --locked -p cprx-iap2 -p cprxd --all-targets --features bluez-dbus -- -D warnings
 
       - name: Test Workspace (Default Features)
         run: cargo test --workspace --locked
+
+      - name: Test cprxd (No Default Features)
+        run: cargo test --locked -p cprxd --no-default-features
 
       - name: Test BlueZ D-Bus Feature
         run: cargo test --locked -p cprx-iap2 -p cprxd --features bluez-dbus
@@ -99,6 +105,8 @@ jobs:
               cd /work
               cargo clippy --locked --target armv7-unknown-linux-gnueabihf \
                 -p cprxd --all-targets --features bluez-dbus,arm-neon -- -D warnings
+              cargo clippy --locked --target armv7-unknown-linux-gnueabihf \
+                -p cprxd --no-default-features --all-targets --features bluez-dbus,arm-neon -- -D warnings
               /work/scripts/build-armhf-repro.sh /out/cprxd-armhf
               /work/scripts/package-layer.sh \
                 --bin /out/cprxd-armhf \

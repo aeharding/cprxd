@@ -1,4 +1,4 @@
-{"v":1,"ts_ms":100,"event":{"type":"hello","rx_version":"cprxd-0.1.0","capabilities":["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]}}
+{"v":1,"ts_ms":100,"event":{"type":"hello","rx_version":"cprxd-0.4.1","capabilities":["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]}}
 {"v":1,"ts_ms":200,"event":{"type":"session_state","connected":true,"device_name":"Test Phone","wireless":true}}
 {"v":1,"ts_ms":201,"event":{"type":"session_state","connected":false,"wireless":true}}
 {"v":1,"ts_ms":300,"event":{"type":"modes_changed","snapshot":{"carplay_connected":true,"screen_owner":"controller","screen_permanent_owner":"controller","screen_borrowed":false,"main_audio_owner":"controller","main_audio_permanent_owner":"controller","main_audio_borrowed":false,"turn_by_turn":null,"phone_call":null,"speech":null,"reverse_active":false}}}

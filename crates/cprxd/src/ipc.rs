@@ -5,6 +5,7 @@
 //! parent run directory `0750`) and serves up to 4 concurrent clients (e.g. primary head-unit UI
 //! + one-shot diagnostic/management CLI tools).
 
+use crate::cprx_err;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Read, Write};
@@ -12,7 +13,7 @@ use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub const CONTINUITY_API_VERSION: u16 = 1;
 pub const MAX_IPC_LINE_BYTES: usize = 16 * 1024;
@@ -1007,7 +1008,7 @@ struct ControlPeer {
 
 enum PeerReadOutcome {
     Command(ContinuityCommand),
-    InvalidLine,
+    InvalidLine(String),
     WouldBlock,
     Disconnect,
 }
@@ -1059,7 +1060,7 @@ impl ControlPeer {
                         }
                         continue;
                     }
-                    Err(_) => return PeerReadOutcome::InvalidLine,
+                    Err(e) => return PeerReadOutcome::InvalidLine(e.to_string()),
                 }
             }
             if self.read_buf.len() >= MAX_IPC_LINE_BYTES {
@@ -1091,6 +1092,8 @@ pub struct ControlServer {
     path: PathBuf,
     listener: UnixListener,
     clients: Vec<ControlPeer>,
+    last_invalid_cmd_log: Option<Instant>,
+    suppressed_invalid_cmds: u32,
 }
 
 impl ControlServer {
@@ -1100,6 +1103,8 @@ impl ControlServer {
             path: path.to_path_buf(),
             listener,
             clients: Vec::with_capacity(MAX_CONTROL_CLIENTS),
+            last_invalid_cmd_log: None,
+            suppressed_invalid_cmds: 0,
         })
     }
 
@@ -1136,11 +1141,18 @@ impl ControlServer {
             match self.listener.accept() {
                 Ok((stream, _)) => {
                     if self.clients.len() >= MAX_CONTROL_CLIENTS {
+                        cprx_err!(
+                            "CONTROL_IPC_REJECT: max_clients={MAX_CONTROL_CLIENTS} reached; dropping incoming client"
+                        );
                         drop(stream);
                         continue;
                     }
-                    let Ok(mut peer) = ControlPeer::new(stream) else {
-                        continue;
+                    let mut peer = match ControlPeer::new(stream) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            cprx_err!("CONTROL_IPC_ERR: peer socket setup failed: {e}");
+                            continue;
+                        }
                     };
                     let mut ok = ContinuityEnvelope::event(ts_ms, hello_event())
                         .to_ndjson_line()
@@ -1165,7 +1177,10 @@ impl ControlServer {
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(e) => {
+                    cprx_err!("CONTROL_IPC_ERR: listener accept failed: {e}");
+                    break;
+                }
             }
         }
         accepted
@@ -1176,8 +1191,12 @@ impl ControlServer {
         if self.clients.is_empty() {
             return;
         }
-        let Ok(line) = ContinuityEnvelope::event(ts_ms, evt.clone()).to_ndjson_line() else {
-            return;
+        let line = match ContinuityEnvelope::event(ts_ms, evt.clone()).to_ndjson_line() {
+            Ok(l) => l,
+            Err(e) => {
+                cprx_err!("CONTROL_IPC_ERR: outbound event serialization failed: {e}");
+                return;
+            }
         };
         self.clients
             .retain_mut(|peer| peer.write_line(&line).is_ok());
@@ -1187,11 +1206,29 @@ impl ControlServer {
     /// and removing disconnected or misbehaving (>16 KiB) peers.
     pub fn poll_commands(&mut self) -> Vec<ContinuityCommand> {
         let mut out = Vec::new();
-        self.clients.retain_mut(|peer| {
+        let Self {
+            clients,
+            last_invalid_cmd_log,
+            suppressed_invalid_cmds,
+            ..
+        } = self;
+        clients.retain_mut(|peer| {
             loop {
                 match peer.poll_next() {
                     PeerReadOutcome::Command(cmd) => out.push(cmd),
-                    PeerReadOutcome::InvalidLine => continue,
+                    PeerReadOutcome::InvalidLine(err) => {
+                        let now = Instant::now();
+                        if last_invalid_cmd_log.is_some_and(|t| {
+                            now.saturating_duration_since(t) < Duration::from_secs(1)
+                        }) {
+                            *suppressed_invalid_cmds = suppressed_invalid_cmds.saturating_add(1);
+                        } else {
+                            let suppressed = std::mem::take(suppressed_invalid_cmds);
+                            *last_invalid_cmd_log = Some(now);
+                            cprx_err!("CONTROL_IPC_INVALID_CMD: {err} suppressed={suppressed}");
+                        }
+                        continue;
+                    }
                     PeerReadOutcome::WouldBlock => return true,
                     PeerReadOutcome::Disconnect => return false,
                 }
@@ -1242,7 +1279,10 @@ impl GpsDgramServer {
                 Ok(n) => out.push(buf[..n].to_vec()),
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(e) => {
+                    cprx_err!("GPS_DGRAM_ERR: recv failed: {e}");
+                    break;
+                }
             }
         }
         out

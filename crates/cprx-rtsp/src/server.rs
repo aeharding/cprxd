@@ -408,8 +408,9 @@ impl ActiveSessionControl {
         {
             let mut link = Iap2Link::new(0x01);
             let det = link.start_detect();
-            *link_g = Some(link);
-            tx.send_iap2_message(&det);
+            if tx.send_iap2_message(&det) {
+                *link_g = Some(link);
+            }
         }
     }
 
@@ -1536,7 +1537,9 @@ fn handle_command(
                         ("borrowConstraint", Plist::UInt(100)),
                     ])]),
                 )]);
-                tx.send_command("changeModes", take_screen, EventPriority::Control);
+                if !tx.send_command("changeModes", take_screen, EventPriority::Control) {
+                    cb.on_log_warn("OEM_RETURN_TAKE_SCREEN_DROP: reverse event channel closed");
+                }
             }
             cb.on_oem_return_icon(modes);
             Plist::dict(vec![("status", Plist::Int(0))])
@@ -1612,17 +1615,30 @@ fn handle_command(
                 while let Some(item) = wifi_iap2_parser.next_item() {
                     let (link_tx, csm_opt) = link.on_item(item);
                     for raw in link_tx {
-                        tx.send_iap2_message(&raw);
-                    }
-                    if let Some(csm_bytes) = csm_opt
-                        && let Ok((replies, events)) = ctrl.handle_message(&csm_bytes, mfi_prov)
-                    {
-                        for r in replies {
-                            let framed = link.send_control_payload(&r);
-                            tx.send_iap2_message(&framed);
+                        if !tx.send_iap2_message(&raw) {
+                            cb.on_log_warn(
+                                "WIFI_IAP2_TX_DROP: reverse event channel closed (link)",
+                            );
                         }
-                        for ev in events {
-                            cb.on_wifi_iap2_event(ev);
+                    }
+                    if let Some(csm_bytes) = csm_opt {
+                        match ctrl.handle_message(&csm_bytes, mfi_prov) {
+                            Ok((replies, events)) => {
+                                for r in replies {
+                                    let framed = link.send_control_payload(&r);
+                                    if !tx.send_iap2_message(&framed) {
+                                        cb.on_log_warn(
+                                            "WIFI_IAP2_TX_DROP: reverse event channel closed (csm)",
+                                        );
+                                    }
+                                }
+                                for ev in events {
+                                    cb.on_wifi_iap2_event(ev);
+                                }
+                            }
+                            Err(e) => {
+                                cb.on_log_warn(&format!("WIFI_IAP2_CSM_ERR: {e}"));
+                            }
                         }
                     }
                 }

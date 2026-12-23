@@ -117,9 +117,11 @@ pub fn parse_hid_datagram(raw: &str) -> Option<HidDatagram> {
 pub trait HidOutputSink: Send + 'static {
     /// Queues a touch HID report onto an active session channel.
     /// Returns `true` iff queued onto an open session channel (`false` if dropped).
+    #[must_use]
     fn send_touch_report(&self, report: &[u8]) -> bool;
     /// Queues a 4-byte rotary knob HID report onto an active session channel.
     /// Returns `true` iff queued onto an open session channel (`false` if dropped).
+    #[must_use]
     fn send_knob_report(&self, report: &[u8; 4]) -> bool;
     /// Returns monotonic count of acknowledged outbound rotary **knob** HID commands
     /// (strictly isolated from touch ACKs for stop-and-wait fallback mode).
@@ -330,10 +332,14 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
                     };
                     match msg {
                         HidDatagram::Touch(contacts) => {
+                            let mut send_failed = false;
                             for rep in resampler.feed(&contacts, rx_us) {
-                                let _ = sink.send_touch_report(&rep);
+                                if !sink.send_touch_report(&rep) {
+                                    send_failed = true;
+                                    break;
+                                }
                             }
-                            if resampler.any_streaming(rx_us) {
+                            if !send_failed && resampler.any_streaming(rx_us) {
                                 if next_tick.is_none() {
                                     next_tick = Some(pll.next_tick_us(rx_us, 2_000, phase_us));
                                 }
@@ -368,10 +374,13 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
                 if let Some(t) = next_tick
                     && tick_now >= t
                 {
-                    if let Some(rep) = resampler.tick(tick_now) {
-                        let _ = sink.send_touch_report(&rep);
+                    let mut keep_ticking = true;
+                    if let Some(rep) = resampler.tick(tick_now)
+                        && !sink.send_touch_report(&rep)
+                    {
+                        keep_ticking = false;
                     }
-                    if resampler.any_streaming(tick_now) {
+                    if keep_ticking && resampler.any_streaming(tick_now) {
                         next_tick = Some(pll.next_tick_us(tick_now, 2_000, phase_us));
                     } else {
                         next_tick = None;

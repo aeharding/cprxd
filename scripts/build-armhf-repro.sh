@@ -10,13 +10,15 @@ FEATURES="${CPRXD_FEATURES:-bluez-dbus,arm-neon}"
 TARGET_TRIPLE="armv7-unknown-linux-gnueabihf"
 
 FEATURES_NORM=",$(printf '%s' "$FEATURES" | tr ' \t,' ',,,'),"
-case "$FEATURES_NORM" in
-    *,bluez-dbus,*) ;;
-    *)
-        echo "ERROR: CPRXD_FEATURES ('$FEATURES') MUST include 'bluez-dbus' for ARMv7 Linux cprxd builds!" >&2
-        exit 1
-        ;;
-esac
+for req_feat in bluez-dbus arm-neon; do
+    case "$FEATURES_NORM" in
+        *,"${req_feat}",*) ;;
+        *)
+            echo "ERROR: CPRXD_FEATURES ('$FEATURES') MUST include '${req_feat}' for ARMv7 Linux cprxd builds!" >&2
+            exit 1
+            ;;
+    esac
+done
 
 export TZ=UTC
 export LC_ALL=C

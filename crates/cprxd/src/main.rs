@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! `cprxd` — Clean-room Wireless CarPlay Receiver Daemon (GPL-3.0-or-later).
 
-#[cfg(all(target_arch = "arm", target_os = "linux", not(feature = "bluez-dbus")))]
+#[cfg(all(
+    target_arch = "arm",
+    target_os = "linux",
+    not(all(feature = "bluez-dbus", feature = "arm-neon"))
+))]
 compile_error!(
     "ARMv7 Linux cprxd MUST be built with `--features bluez-dbus,arm-neon` \
      (use scripts/build-armhf-repro.sh) so Wireless CarPlay iAP2/EIR profiles \
-     cannot be silently compiled out"
+     and NEON ChaCha20/L16 SIMD cannot be silently compiled out"
 );
 
 mod config;

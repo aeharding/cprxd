@@ -58,12 +58,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libdbus-1-dev pkg-config
 
-      - name: Verify Format, Clippy & Tests (Default + bluez-dbus)
+      - name: Verify Format, Clippy & Tests (Default + No-Default + bluez-dbus)
         run: |
           cargo fmt --all -- --check
           cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo clippy --locked -p cprxd --no-default-features --all-targets -- -D warnings
           cargo clippy --locked -p cprx-iap2 -p cprxd --all-targets --features bluez-dbus -- -D warnings
           cargo test --workspace --locked
+          cargo test --locked -p cprxd --no-default-features
           cargo test --locked -p cprx-iap2 -p cprxd --features bluez-dbus
 
   build-reproducible:
@@ -75,6 +77,11 @@ jobs:
       release_tag: ${{ steps.meta.outputs.release_tag }}
       release_version: ${{ steps.meta.outputs.release_version }}
     steps:
+      - name: Checkout cprxd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Validate Release Tag / Version
         id: meta
         env:
@@ -89,6 +96,11 @@ jobs:
             fi
             REL_TAG="$REF_NAME"
             REL_VER="${REF_NAME#v}"
+            PKG_VER="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml)"
+            if [ -z "$PKG_VER" ] || [ "${REL_VER%%-*}" != "$PKG_VER" ]; then
+              echo "ERROR: release tag version '$REL_VER' does not match Cargo.toml workspace version '$PKG_VER'" >&2
+              exit 1
+            fi
           else
             if ! printf '%s' "$INPUT_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
               echo "ERROR: dry-run version '$INPUT_VERSION' does not match X.Y.Z[-prerelease] format" >&2
@@ -100,11 +112,6 @@ jobs:
           printf 'release_tag=%s\n' "$REL_TAG" >> "$GITHUB_OUTPUT"
           printf 'release_version=%s\n' "$REL_VER" >> "$GITHUB_OUTPUT"
           echo "Resolved release_tag=$REL_TAG release_version=$REL_VER"
-
-      - name: Checkout cprxd
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
 
       - name: Sparse-Checkout Pinned mzd-pack Service Hook from aeharding/mzd-kit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -200,20 +207,20 @@ jobs:
 
               (
                 cd /out
-                LC_ALL=C sha256sum cprxd-armhf "cprxd-layer-${RELEASE_VERSION}.tar.zst" > SHA256SUMS
-                sha256sum -c SHA256SUMS
+                LC_ALL=C sha256sum cprxd-armhf "cprxd-layer-${RELEASE_VERSION}.tar.zst" > SHA256SUMS.armhf
+                sha256sum -c SHA256SUMS.armhf
               )
-              chmod 0644 /out/SHA256SUMS
+              chmod 0644 /out/SHA256SUMS.armhf
               chown "${HOST_UID}:${HOST_GID}" \
                 /out/cprxd-armhf \
                 "/out/cprxd-layer-${RELEASE_VERSION}.tar.zst" \
-                /out/SHA256SUMS
+                /out/SHA256SUMS.armhf
             '
 
           ls -lh release-assets/
-          cat release-assets/SHA256SUMS
+          cat release-assets/SHA256SUMS.armhf
 
-      - name: Upload Verified Release Assets
+      - name: Upload Verified ARMv7 Release Assets
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: cprxd-release-assets
@@ -221,19 +228,163 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
+  build-sim-linux:
+    name: Build Host Simulator (Linux x86_64)
+    runs-on: ubuntu-latest
+    needs: [verify-workspace]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout cprxd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build, Smoke-Test & Checksum cprxd-sim-linux-x86_64
+        run: |
+          if [ "$(uname -m)" != "x86_64" ]; then
+            echo "ERROR: expected x86_64 Linux runner, got $(uname -m)" >&2
+            exit 1
+          fi
+          cargo build --locked --release -p cprxd --features sim
+          mkdir -p sim-assets
+          cp target/release/cprxd sim-assets/cprxd-sim-linux-x86_64
+          chmod 0755 sim-assets/cprxd-sim-linux-x86_64
+          file sim-assets/cprxd-sim-linux-x86_64 | grep -q 'ELF 64-bit LSB.*x86-64'
+          if ldd sim-assets/cprxd-sim-linux-x86_64 | grep -qE 'libdbus|libssl|libcrypto|libX11|libxcb'; then
+            echo "ERROR: unexpected dynamic library linked into host simulator binary" >&2
+            ldd sim-assets/cprxd-sim-linux-x86_64 >&2
+            exit 1
+          fi
+          PKG_VER="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml)"
+          test -n "$PKG_VER"
+          VER_OUT="$(sim-assets/cprxd-sim-linux-x86_64 --version)"
+          echo "$VER_OUT"
+          printf '%s\n' "$VER_OUT" | grep -Fq "cprxd ${PKG_VER}"
+          SMOKE_DIR="$(mktemp -d /tmp/cprxd-sim-linux.XXXXXX)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          cat > "$SMOKE_DIR/smoke.sim" <<'EOF'
+          attach "CI Smoke Phone" 02:00:00:00:00:01
+          route-guidance active left 250 "Main St" --current-road "Oak Ave" --dest "City Airport" --speed-limit 60 --eta 300
+          disconnect
+          quit
+          EOF
+          sim-assets/cprxd-sim-linux-x86_64 --sim --run-dir "$SMOKE_DIR/run" --sim-script "$SMOKE_DIR/smoke.sim"
+          (
+            cd sim-assets
+            LC_ALL=C sha256sum cprxd-sim-linux-x86_64 > SHA256SUMS.sim-linux
+            sha256sum -c SHA256SUMS.sim-linux
+          )
+          ls -lh sim-assets/
+          cat sim-assets/SHA256SUMS.sim-linux
+
+      - name: Upload Linux Host Simulator Asset
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cprxd-sim-linux-assets
+          path: sim-assets/
+          if-no-files-found: error
+          retention-days: 14
+
+  build-sim-macos:
+    name: Build Host Simulator (macOS ARM64)
+    runs-on: macos-latest
+    needs: [verify-workspace]
+    timeout-minutes: 15
+    steps:
+      - name: Checkout cprxd
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Pinned Rust Toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN_VERSION }}
+
+      - name: Cache Cargo Build Artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Build, Smoke-Test & Checksum cprxd-sim-macos-arm64
+        run: |
+          if [ "$(uname -m)" != "arm64" ]; then
+            echo "ERROR: expected arm64 macOS runner, got $(uname -m)" >&2
+            exit 1
+          fi
+          cargo build --locked --release -p cprxd --features sim
+          mkdir -p sim-assets
+          cp target/release/cprxd sim-assets/cprxd-sim-macos-arm64
+          chmod 0755 sim-assets/cprxd-sim-macos-arm64
+          file sim-assets/cprxd-sim-macos-arm64 | grep -q 'Mach-O 64-bit executable arm64'
+          if otool -L sim-assets/cprxd-sim-macos-arm64 | grep -qE 'libdbus|libssl|libcrypto|homebrew|/opt/local'; then
+            echo "ERROR: unexpected non-system dynamic library linked into macOS host simulator binary" >&2
+            otool -L sim-assets/cprxd-sim-macos-arm64 >&2
+            exit 1
+          fi
+          PKG_VER="$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' Cargo.toml)"
+          test -n "$PKG_VER"
+          VER_OUT="$(sim-assets/cprxd-sim-macos-arm64 --version)"
+          echo "$VER_OUT"
+          printf '%s\n' "$VER_OUT" | grep -Fq "cprxd ${PKG_VER}"
+          SMOKE_DIR="$(mktemp -d /tmp/cprxd-sim-mac.XXXXXX)"
+          trap 'rm -rf "$SMOKE_DIR"' EXIT
+          cat > "$SMOKE_DIR/smoke.sim" <<'EOF'
+          attach "CI Smoke Phone" 02:00:00:00:00:01
+          route-guidance active left 250 "Main St" --current-road "Oak Ave" --dest "City Airport" --speed-limit 60 --eta 300
+          disconnect
+          quit
+          EOF
+          sim-assets/cprxd-sim-macos-arm64 --sim --run-dir "$SMOKE_DIR/run" --sim-script "$SMOKE_DIR/smoke.sim"
+          (
+            cd sim-assets
+            LC_ALL=C shasum -a 256 cprxd-sim-macos-arm64 > SHA256SUMS.sim-macos
+            shasum -a 256 -c SHA256SUMS.sim-macos
+          )
+          ls -lh sim-assets/
+          cat sim-assets/SHA256SUMS.sim-macos
+
+      - name: Upload macOS Host Simulator Asset
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cprxd-sim-macos-assets
+          path: sim-assets/
+          if-no-files-found: error
+          retention-days: 14
+
   publish-release:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [build-reproducible]
+    needs: [build-reproducible, build-sim-linux, build-sim-macos]
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     permissions:
       contents: write
     timeout-minutes: 10
     steps:
-      - name: Download Verified Release Assets
+      - name: Download Verified ARMv7 Release Assets
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: cprxd-release-assets
+          path: release-assets
+          digest-mismatch: error
+
+      - name: Download Linux Host Simulator Asset
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cprxd-sim-linux-assets
+          path: release-assets
+          digest-mismatch: error
+
+      - name: Download macOS Host Simulator Asset
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cprxd-sim-macos-assets
           path: release-assets
           digest-mismatch: error
 
@@ -247,6 +398,16 @@ jobs:
           MZD_KIT_HOOK_SHA256: ${{ env.MZD_KIT_HOOK_SHA256 }}
         run: |
           cd release-assets
+          sha256sum -c SHA256SUMS.armhf
+          sha256sum -c SHA256SUMS.sim-linux
+          sha256sum -c SHA256SUMS.sim-macos
+
+          LAYER_NAME="cprxd-layer-${RELEASE_VERSION}.tar.zst"
+          LC_ALL=C sha256sum \
+            cprxd-armhf \
+            "$LAYER_NAME" \
+            cprxd-sim-linux-x86_64 \
+            cprxd-sim-macos-arm64 > SHA256SUMS
           sha256sum -c SHA256SUMS
 
           if gh release view "$RELEASE_TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
@@ -255,19 +416,22 @@ jobs:
           fi
 
           BIN_BYTES="$(wc -c < cprxd-armhf | tr -d '[:space:]')"
-          LAYER_NAME="cprxd-layer-${RELEASE_VERSION}.tar.zst"
           LAYER_BYTES="$(wc -c < "$LAYER_NAME" | tr -d '[:space:]')"
+          SIM_LINUX_BYTES="$(wc -c < cprxd-sim-linux-x86_64 | tr -d '[:space:]')"
+          SIM_MACOS_BYTES="$(wc -c < cprxd-sim-macos-arm64 | tr -d '[:space:]')"
 
           cat > ../release-notes.md <<EOF
-          Clean-room, GPL-3.0-or-later **cprxd ${RELEASE_TAG}** reproducible ARMv7-A release.
+          Clean-room, GPL-3.0-or-later **cprxd ${RELEASE_TAG}** reproducible ARMv7-A + host simulator release.
 
           ### Verified Release Assets
           - \`cprxd-armhf\` (${BIN_BYTES} bytes, \`< 2.0 MiB\`, ARMv7-A hard-float Cortex-A9 + NEON, \`GLIBC <= 2.34\`, \`0 libatomic\`, zero OpenSSL/X11)
           - \`${LAYER_NAME}\` (${LAYER_BYTES} bytes, deterministic USTAR + \`zstd -19 -T1\` \`mzd-pack\` \`[[layers]]\` sidecar archive with \`usr/bin/cprxd\` and pinned \`etc/mzd/services.d/cprxd.sh\`)
+          - \`cprxd-sim-linux-x86_64\` (${SIM_LINUX_BYTES} bytes, stripped Linux x86_64 host binary with \`--sim\` standalone simulator)
+          - \`cprxd-sim-macos-arm64\` (${SIM_MACOS_BYTES} bytes, stripped Apple Silicon macOS host binary with \`--sim\` standalone simulator)
           - \`SHA256SUMS\`
 
           ### Reproducibility Attestation
-          - Built twice from independent clean directory paths inside the pinned Debian 12 bookworm cross-build container (\`scripts/Dockerfile.armhf\`, Rust \`${RUST_TOOLCHAIN_VERSION}\`, \`--locked --offline\`, \`--remap-path-prefix\`, \`--format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner\`, \`zstd -19 -T1\`) and verified byte-for-byte identical.
+          - \`cprxd-armhf\` and \`${LAYER_NAME}\` were built twice from independent clean directory paths inside the pinned Debian 12 bookworm cross-build container (\`scripts/Dockerfile.armhf\`, Rust \`${RUST_TOOLCHAIN_VERSION}\`, \`--locked --offline\`, \`--remap-path-prefix\`, \`--format=ustar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner\`, \`zstd -19 -T1\`) and verified byte-for-byte identical.
           - Service hook pinned to \`aeharding/mzd-kit@${MZD_KIT_REF}\` (SHA-256: \`${MZD_KIT_HOOK_SHA256}\`).
 
           \`\`\`text
@@ -290,4 +454,6 @@ jobs:
             "${GH_REL_ARGS[@]}" \
             cprxd-armhf \
             "$LAYER_NAME" \
+            cprxd-sim-linux-x86_64 \
+            cprxd-sim-macos-arm64 \
             SHA256SUMS

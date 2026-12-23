@@ -795,9 +795,17 @@ impl CarPlayCtrlInviter {
         let pause_t = Arc::clone(&pause_until);
         let stale_cb_t = Arc::clone(&on_stale_port);
 
-        let _ = thread::Builder::new()
+        let on_log = Arc::new(Mutex::new(on_log));
+        let on_log_t = Arc::clone(&on_log);
+
+        if let Err(e) = thread::Builder::new()
             .name("cprx-cp-ctrl".into())
             .spawn(move || {
+                let on_log = move |msg: &str| {
+                    if let Ok(f) = on_log_t.lock() {
+                        f(msg);
+                    }
+                };
                 let is_paused = |p: &Mutex<Option<Instant>>| {
                     p.lock()
                         .ok()
@@ -995,7 +1003,13 @@ impl CarPlayCtrlInviter {
                         }
                     }
                 }
-            });
+            })
+            && let Ok(f) = on_log.lock()
+        {
+            f(&format!(
+                "CARPLAY_CTRL_INVITE_ERR: failed to spawn cprx-cp-ctrl thread: {e}"
+            ));
+        }
 
         Self {
             peers,
