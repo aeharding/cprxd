@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "cprx-hap"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "aes",
  "cprx-mfi",
@@ -87,14 +87,14 @@ dependencies = [
 
 [[package]]
 name = "cprx-hid"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "cprx-iap2"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "cprx-mfi",
  "dbus",
@@ -103,7 +103,7 @@ dependencies = [
 
 [[package]]
 name = "cprx-media"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "cprx-hap",
  "cprx-hid",
@@ -115,14 +115,14 @@ dependencies = [
 
 [[package]]
 name = "cprx-mfi"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "libc",
 ]
 
 [[package]]
 name = "cprx-rtsp"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "cprx-hap",
  "cprx-hid",
@@ -135,7 +135,7 @@ dependencies = [
 
 [[package]]
 name = "cprxd"
-version = "0.4.1"
+version = "0.4.2"
 dependencies = [
  "cprx-hap",
  "cprx-hid",

@@ -16,7 +16,7 @@ pub const LOCATION_MIN_TX_INTERVAL: Duration = Duration::from_millis(500);
 pub const LOCATION_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
-pub(super) struct LocationForwarder {
+pub(crate) struct LocationForwarder {
     last_sent: [Option<Instant>; 3],
     first_tx_logged: bool,
     last_tx_err_log: Option<Instant>,
@@ -89,7 +89,7 @@ impl LocationForwarder {
     }
 }
 
-pub(super) fn format_nmea_kinds(items: &[NormalizedNmea]) -> String {
+pub(crate) fn format_nmea_kinds(items: &[NormalizedNmea]) -> String {
     let mut parts = Vec::with_capacity(items.len());
     for item in items {
         let name = match item.kind {

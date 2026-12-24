@@ -23,7 +23,7 @@ pub(crate) use rtsp_callbacks::map_iap2_maneuver;
 use self::bt_map::{BtControllerMap, map_path_for_homekit};
 use self::coex::BtCoexController;
 use self::hid_sink::{HID_WARN_LOG_INTERVAL, HidLogLimits};
-use self::location::{LocationForwarder, format_nmea_kinds};
+pub(crate) use self::location::{LocationForwarder, format_nmea_kinds};
 use self::phone_time::PhoneTimeTracker;
 use crate::config::EnvConfig;
 use crate::ipc::{

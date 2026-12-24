@@ -15,13 +15,15 @@ use crate::ipc::{
     TimeObservationSource, ensure_run_dir,
 };
 use crate::log;
-use crate::session::{format_send_hid_detail, map_iap2_maneuver};
+use crate::session::{
+    LocationForwarder, format_nmea_kinds, format_send_hid_detail, map_iap2_maneuver,
+};
 use crate::{cprx_err, cprx_life};
 use cprx_hid::hid_bridge::{
     HidDatagram, MAX_HID_DATAGRAM_BYTES, bind_unix_dgram_safe, parse_hid_datagram_bounds,
 };
 use cprx_iap2::control::LocationMask;
-use cprx_iap2::nmea::{parse_and_filter_nmea_batch, parse_nmea_datagram};
+use cprx_iap2::nmea::{NmeaBatchResult, parse_and_filter_nmea_batch, parse_nmea_datagram};
 use std::collections::VecDeque;
 use std::fs;
 use std::io::{self, Write};
@@ -90,6 +92,7 @@ pub(crate) enum SimAction {
     },
     Location {
         active: bool,
+        mask: LocationMask,
     },
     Speech {
         mode: Option<SpeechMode>,
@@ -307,6 +310,40 @@ fn parse_route_guidance_args(args: &[String]) -> Result<SimAction, &'static str>
     })
 }
 
+fn parse_location_args(args: &[String]) -> Result<SimAction, &'static str> {
+    let first = args.first().ok_or("location requires on|off")?;
+    let active = parse_on_off(first)?;
+    if !active {
+        if args.len() != 1 {
+            return Err("location off takes no extra arguments");
+        }
+        return Ok(SimAction::Location {
+            active: false,
+            mask: LocationMask::default(),
+        });
+    }
+    if args.len() == 1 {
+        return Ok(SimAction::Location {
+            active: true,
+            mask: LocationMask {
+                gpgga: true,
+                gprmc: true,
+                gphdt: true,
+            },
+        });
+    }
+    let mut mask = LocationMask::default();
+    for tok in &args[1..] {
+        match tok.to_ascii_lowercase().as_str() {
+            "gga" | "gpgga" => mask.gpgga = true,
+            "rmc" | "gprmc" => mask.gprmc = true,
+            "hdt" | "gphdt" => mask.gphdt = true,
+            _ => return Err("unknown location mask token (expected gga|rmc|hdt)"),
+        }
+    }
+    Ok(SimAction::Location { active: true, mask })
+}
+
 /// Parses one simulator DSL line (`Ok(None)` for blank or comment lines; fail-closed on errors).
 pub(crate) fn parse_sim_line(line: &str) -> Result<Option<SimAction>, &'static str> {
     let toks = split_dsl_tokens(line)?;
@@ -377,9 +414,7 @@ pub(crate) fn parse_sim_line(line: &str) -> Result<Option<SimAction>, &'static s
                 _ => return Err("expected wifi|bt|balanced"),
             },
         },
-        "location" if args.len() == 1 => SimAction::Location {
-            active: parse_on_off(&args[0])?,
-        },
+        "location" if !args.is_empty() => parse_location_args(args)?,
         "speech" if args.len() == 1 => SimAction::Speech {
             mode: match args[0].as_str() {
                 "off" => None,
@@ -468,6 +503,8 @@ struct SimState {
     wifi_priority: bool,
     alt_audio_active: bool,
     location_active: bool,
+    location_mask: LocationMask,
+    location_fwd: LocationForwarder,
     audio_output_ready: bool,
     modes: ModeStateSnapshot,
     call: CarPlayCallState,
@@ -476,6 +513,9 @@ struct SimState {
     hid_touch_count: u32,
     hid_knob_count: u32,
     hid_parse_err_count: u32,
+    location_tx_batches: u32,
+    location_tx_sentences: u32,
+    location_rejected: u32,
     vpu_stream: Option<UnixStream>,
 }
 
@@ -496,6 +536,8 @@ impl SimState {
             wifi_priority: false,
             alt_audio_active: false,
             location_active: false,
+            location_mask: LocationMask::default(),
+            location_fwd: LocationForwarder::default(),
             audio_output_ready: !cfg.start_audio_output_unready,
             modes: Self::base_modes(false),
             call: Self::idle_call(),
@@ -504,6 +546,9 @@ impl SimState {
             hid_touch_count: 0,
             hid_knob_count: 0,
             hid_parse_err_count: 0,
+            location_tx_batches: 0,
+            location_tx_sentences: 0,
+            location_rejected: 0,
             vpu_stream: None,
         }
     }
@@ -585,14 +630,19 @@ impl SimState {
         }
     }
 
-    fn location_event(active: bool) -> ContinuityEvent {
+    fn location_event(active: bool, mask: LocationMask) -> ContinuityEvent {
+        let mask = if active {
+            mask
+        } else {
+            LocationMask::default()
+        };
         ContinuityEvent::LocationControl {
             active,
             mask: NmeaSentenceMask {
-                gpgga: active,
-                gprmc: active,
+                gpgga: mask.gpgga,
+                gprmc: mask.gprmc,
                 gpvtg: false,
-                gphdt: active,
+                gphdt: mask.gphdt,
             },
         }
     }
@@ -622,7 +672,7 @@ impl SimState {
                 });
             }
             if self.location_active {
-                evs.push(Self::location_event(true));
+                evs.push(Self::location_event(true, self.location_mask));
             }
         }
         evs
@@ -707,9 +757,12 @@ impl SimState {
                 },
             );
         }
-        if self.location_active {
-            self.location_active = false;
-            self.emit(server, Self::location_event(false));
+        let was_loc_active = self.location_active;
+        self.location_active = false;
+        self.location_mask = LocationMask::default();
+        self.location_fwd.reset_session();
+        if was_loc_active {
+            self.emit(server, Self::location_event(false, LocationMask::default()));
         }
     }
 
@@ -914,13 +967,7 @@ impl SimState {
                 cprx_life!("AUDIO_OUTPUT_READY", "sim=true ready={ready}");
             }
             ContinuityCommand::SendLocation { nmea_sentences, .. } => {
-                let mask = LocationMask {
-                    gpgga: true,
-                    gprmc: true,
-                    gphdt: true,
-                };
-                let _ =
-                    parse_and_filter_nmea_batch(nmea_sentences.iter().map(String::as_str), mask);
+                self.handle_ipc_location(&nmea_sentences, Instant::now());
             }
             ContinuityCommand::DisconnectSession { .. } => {
                 self.disconnect(server, "ipc_command");
@@ -1069,9 +1116,25 @@ impl SimState {
                 self.emit(server, ContinuityEvent::RadioPriority { wifi_priority });
                 false
             }
-            SimAction::Location { active } => {
+            SimAction::Location { active, mask } => {
+                let eff_mask = if active {
+                    mask
+                } else {
+                    LocationMask::default()
+                };
                 self.location_active = active;
-                self.emit(server, Self::location_event(active));
+                self.location_mask = eff_mask;
+                if !active {
+                    self.location_fwd.reset_session();
+                }
+                cprx_life!(
+                    "LOCATION_CONTROL",
+                    "sim=true active={active} gpgga={} gprmc={} gphdt={}",
+                    eff_mask.gpgga,
+                    eff_mask.gprmc,
+                    eff_mask.gphdt
+                );
+                self.emit(server, Self::location_event(active, eff_mask));
                 false
             }
             SimAction::Speech { mode } => {
@@ -1104,6 +1167,68 @@ impl SimState {
             }
             SimAction::Quit => true,
         }
+    }
+
+    fn handle_location_batch(&mut self, source: &str, batch: NmeaBatchResult, now: Instant) {
+        if batch.rejected > 0 {
+            self.location_rejected = self
+                .location_rejected
+                .saturating_add(batch.rejected.min(u32::MAX as usize) as u32);
+            if let Some(suppressed) = self.location_fwd.take_parse_err_log(now) {
+                cprx_err!(
+                    "LOCATION_TX_ERR: sim=true source={source} reason=invalid_nmea rejected={} suppressed={suppressed}",
+                    batch.rejected
+                );
+            }
+        }
+        if batch.forward.is_empty() {
+            return;
+        }
+        let due = self.location_fwd.select_due(now, batch.forward);
+        if due.is_empty() {
+            return;
+        }
+        let first = self.location_fwd.mark_sent(now, &due);
+        let kinds = format_nmea_kinds(&due);
+        self.location_tx_batches = self.location_tx_batches.saturating_add(1);
+        self.location_tx_sentences = self
+            .location_tx_sentences
+            .saturating_add(due.len().min(u32::MAX as usize) as u32);
+        if first {
+            cprx_life!(
+                "LOCATION_TX_ACTIVE",
+                "sim=true source={source} sentences={} kinds={kinds}",
+                due.len()
+            );
+        }
+        cprx_life!(
+            "SIM_LOCATION_TX",
+            "source={source} sentences={} kinds={kinds} total_batches={} total_sentences={}",
+            due.len(),
+            self.location_tx_batches,
+            self.location_tx_sentences
+        );
+    }
+
+    fn handle_ipc_location(&mut self, sentences: &[String], now: Instant) {
+        if !self.location_active {
+            return;
+        }
+        let batch =
+            parse_and_filter_nmea_batch(sentences.iter().map(String::as_str), self.location_mask);
+        self.handle_location_batch("ipc", batch, now);
+    }
+
+    fn handle_gps_datagram(&mut self, raw: &[u8], now: Instant) {
+        if !self.location_active {
+            return;
+        }
+        let batch = parse_nmea_datagram(raw, self.location_mask).unwrap_or(NmeaBatchResult {
+            forward: Vec::new(),
+            ignored_valid: 0,
+            rejected: 1,
+        });
+        self.handle_location_batch("gps_sock", batch, now);
     }
 
     fn drain_hid_datagrams(&mut self, hid: &UnixDatagram) {
@@ -1247,6 +1372,9 @@ pub(crate) struct SimRunStats {
     pub(crate) hid_touch_count: u32,
     pub(crate) hid_knob_count: u32,
     pub(crate) hid_parse_err_count: u32,
+    pub(crate) location_tx_batches: u32,
+    pub(crate) location_tx_sentences: u32,
+    pub(crate) location_rejected: u32,
 }
 
 enum PendingStep {
@@ -1308,13 +1436,8 @@ pub(crate) fn run_sim_loop(
 
         state.drain_hid_datagrams(&hid.sock);
         if let Some(ref mut gps_srv) = gps {
-            let mask = LocationMask {
-                gpgga: true,
-                gprmc: true,
-                gphdt: true,
-            };
             for raw in gps_srv.drain_datagrams(32) {
-                let _ = parse_nmea_datagram(&raw, mask);
+                state.handle_gps_datagram(&raw, Instant::now());
             }
         }
 
@@ -1471,11 +1594,14 @@ pub(crate) fn run_sim_loop(
     state.clear_carplay_incoming();
     cprx_life!(
         "SIM_SHUTDOWN",
-        "keyframes={} hid_touch={} hid_knob={} hid_err={}",
+        "keyframes={} hid_touch={} hid_knob={} hid_err={} loc_batches={} loc_sentences={} loc_rejected={}",
         state.keyframe_requests,
         state.hid_touch_count,
         state.hid_knob_count,
-        state.hid_parse_err_count
+        state.hid_parse_err_count,
+        state.location_tx_batches,
+        state.location_tx_sentences,
+        state.location_rejected
     );
 
     Ok(SimRunStats {
@@ -1483,6 +1609,9 @@ pub(crate) fn run_sim_loop(
         hid_touch_count: state.hid_touch_count,
         hid_knob_count: state.hid_knob_count,
         hid_parse_err_count: state.hid_parse_err_count,
+        location_tx_batches: state.location_tx_batches,
+        location_tx_sentences: state.location_tx_sentences,
+        location_rejected: state.location_rejected,
     })
 }
 
@@ -1613,6 +1742,9 @@ mod tests {
             radio-priority wifi
             radio-priority balanced
             location on
+            location on gga rmc
+            location on GPGGA GpHdT
+            location off
             speech recognizing
             time 1765315200000 -360 0
             time off
@@ -1622,7 +1754,7 @@ mod tests {
             quit
         "#;
         let acts = parse_sim_script(script).expect("valid script must parse");
-        assert_eq!(acts.len(), 20);
+        assert_eq!(acts.len(), 23);
         assert_eq!(acts[0], SimAction::WaitClient { timeout_ms: 2500 });
         assert_eq!(
             acts[1],
@@ -1680,7 +1812,47 @@ mod tests {
                 eta_seconds: Some(95),
             }
         );
-        assert_eq!(acts[19], SimAction::Quit);
+        assert_eq!(
+            acts[12],
+            SimAction::Location {
+                active: true,
+                mask: LocationMask {
+                    gpgga: true,
+                    gprmc: true,
+                    gphdt: true,
+                },
+            }
+        );
+        assert_eq!(
+            acts[13],
+            SimAction::Location {
+                active: true,
+                mask: LocationMask {
+                    gpgga: true,
+                    gprmc: true,
+                    gphdt: false,
+                },
+            }
+        );
+        assert_eq!(
+            acts[14],
+            SimAction::Location {
+                active: true,
+                mask: LocationMask {
+                    gpgga: true,
+                    gprmc: false,
+                    gphdt: true,
+                },
+            }
+        );
+        assert_eq!(
+            acts[15],
+            SimAction::Location {
+                active: false,
+                mask: LocationMask::default(),
+            }
+        );
+        assert_eq!(acts[22], SimAction::Quit);
 
         // Fail-closed error cases
         assert!(parse_sim_line("bogus-cmd").is_err());
@@ -1688,6 +1860,12 @@ mod tests {
         assert!(parse_sim_line("sleep nope").is_err());
         assert!(parse_sim_line("pairing maybe").is_err());
         assert!(parse_sim_line("call exploding").is_err());
+        assert!(parse_sim_line("location").is_err());
+        assert!(parse_sim_line("location maybe").is_err());
+        assert!(parse_sim_line("location off gga").is_err());
+        assert!(parse_sim_line("location on vtg").is_err());
+        assert!(parse_sim_line("location on bogus").is_err());
+        assert!(parse_sim_line("location on \"\"").is_err());
         assert!(parse_sim_line("route-guidance").is_err());
         assert!(parse_sim_line("route-guidance active 99").is_err());
         assert!(parse_sim_line("route-guidance active roundabout_exit:0").is_err());
@@ -2330,5 +2508,379 @@ mod tests {
         assert!(long_msg.contains("path must be shorter"));
         assert!(long_msg.contains("UNIX_PATH_MAX"));
         assert!(long_msg.contains("--run-dir /tmp/cprxd-sim"));
+    }
+
+    fn mk_nmea(body: &str) -> String {
+        format!("${body}*{:02X}", cprx_iap2::nmea::nmea_xor_checksum(body))
+    }
+
+    #[test]
+    fn sim_location_forwarder_rate_limit_mask_rejection_and_reset_unit() {
+        let dir = temp_sim_dir("loc-unit");
+        let cfg = sim_cfg(&dir);
+        let mut state = SimState::new(&cfg);
+        let mut srv = ControlServer::bind(&cfg.control_sock).unwrap();
+
+        let gngga = mk_nmea("GNGGA,083527.00,3723.2475,N,12158.3416,W,1,09,0.9,25.4,M,-30.1,M,,");
+        let gnrmc = mk_nmea("GNRMC,083527.00,A,3723.2475,N,12158.3416,W,0.0,0.0,161226,,,A");
+        let gphdt = mk_nmea("GPHDT,180.5,T");
+        let t0 = Instant::now();
+
+        // 1. Inactive: both valid and invalid NMEA fail closed silently (0 batches, 0 rejected)
+        state.handle_ipc_location(&[gngga.clone(), "$GPGGA,BAD*00".into()], t0);
+        state.handle_gps_datagram(b"NOT_NMEA\r\n", t0);
+        assert_eq!(state.location_tx_batches, 0);
+        assert_eq!(state.location_tx_sentences, 0);
+        assert_eq!(state.location_rejected, 0);
+
+        // 2. Selective `location on gga rmc`: GGA+RMC forward, HDT filtered out silently
+        state.execute_action(
+            &mut srv,
+            SimAction::Location {
+                active: true,
+                mask: LocationMask {
+                    gpgga: true,
+                    gprmc: true,
+                    gphdt: false,
+                },
+            },
+        );
+        state.handle_ipc_location(&[gngga.clone(), gnrmc.clone(), gphdt.clone()], t0);
+        assert_eq!(state.location_tx_batches, 1);
+        assert_eq!(state.location_tx_sentences, 2);
+        assert_eq!(state.location_rejected, 0);
+
+        // 3. <= 2 Hz per-kind rate limit: repeat GGA at +200 ms dropped; GGA at +500 ms forwards
+        state.handle_ipc_location(
+            std::slice::from_ref(&gngga),
+            t0 + Duration::from_millis(200),
+        );
+        assert_eq!(state.location_tx_batches, 1);
+        assert_eq!(state.location_tx_sentences, 2);
+
+        state.handle_ipc_location(
+            std::slice::from_ref(&gngga),
+            t0 + Duration::from_millis(500),
+        );
+        assert_eq!(state.location_tx_batches, 2);
+        assert_eq!(state.location_tx_sentences, 3);
+
+        // 4. Enable GPHDT without resetting GGA/RMC timers -> GPHDT delivers immediately at +550 ms
+        //    while GGA stays throttled (< 500 ms since +500 ms)!
+        state.execute_action(
+            &mut srv,
+            SimAction::Location {
+                active: true,
+                mask: LocationMask {
+                    gpgga: true,
+                    gprmc: true,
+                    gphdt: true,
+                },
+            },
+        );
+        state.handle_ipc_location(
+            &[gngga.clone(), gphdt.clone()],
+            t0 + Duration::from_millis(550),
+        );
+        assert_eq!(state.location_tx_batches, 3);
+        assert_eq!(state.location_tx_sentences, 4);
+
+        // 5. Bad checksum + malformed gps.sock datagram increment location_rejected
+        state.handle_ipc_location(&["$GPGGA,BAD*00".into()], t0 + Duration::from_millis(600));
+        assert_eq!(state.location_rejected, 1);
+        state.handle_gps_datagram(&[0xFF, 0xFE], t0 + Duration::from_millis(610));
+        assert_eq!(state.location_rejected, 2);
+
+        // 6. `location off` resets forwarder -> re-arming `location on` lets GGA forward immediately
+        //    even inside the old 500 ms window (at +650 ms, only 150 ms after last GGA at +500 ms).
+        state.execute_action(
+            &mut srv,
+            SimAction::Location {
+                active: false,
+                mask: LocationMask::default(),
+            },
+        );
+        state.handle_ipc_location(
+            std::slice::from_ref(&gngga),
+            t0 + Duration::from_millis(640),
+        );
+        assert_eq!(state.location_tx_batches, 3);
+
+        state.execute_action(
+            &mut srv,
+            SimAction::Location {
+                active: true,
+                mask: LocationMask {
+                    gpgga: true,
+                    gprmc: true,
+                    gphdt: true,
+                },
+            },
+        );
+        state.handle_ipc_location(
+            std::slice::from_ref(&gngga),
+            t0 + Duration::from_millis(650),
+        );
+        assert_eq!(state.location_tx_batches, 4);
+        assert_eq!(state.location_tx_sentences, 5);
+
+        // 7. Attach resets any pre-existing location state cleanly (matching production on_session_live)
+        state.attach(&mut srv, "Phone".into(), DEFAULT_BT_MAC.into());
+        assert!(!state.location_active);
+        assert_eq!(state.location_mask, LocationMask::default());
+        state.handle_ipc_location(&[gngga], t0 + Duration::from_millis(700));
+        assert_eq!(state.location_tx_batches, 4);
+
+        drop(srv);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sim_location_real_sockets_ipc_gps_sock_replay_and_disconnect_reset() {
+        let dir = temp_sim_dir("loc-sockets");
+        let cfg = sim_cfg(&dir);
+
+        let mut pipe_fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(pipe_fds.as_mut_ptr()) }, 0);
+        let (read_fd, write_fd) = (pipe_fds[0], pipe_fds[1]);
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let dump = Arc::new(AtomicBool::new(false));
+        let cfg_bg = cfg.clone();
+        let stop_bg = Arc::clone(&stop);
+        let dump_bg = Arc::clone(&dump);
+
+        let sim_handle = thread::spawn(move || {
+            let res = run_sim_loop(
+                &cfg_bg,
+                SimDriver::interactive_fd(read_fd),
+                &stop_bg,
+                &dump_bg,
+            );
+            unsafe { libc::close(read_fd) };
+            res.unwrap()
+        });
+
+        wait_for_path(&cfg.gps_sock);
+        let client = connect_control_with_retry(&cfg.control_sock);
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut writer = client.try_clone().unwrap();
+        let mut reader = BufReader::new(client);
+        for _ in 0..4 {
+            let _ = read_event(&mut reader);
+        }
+
+        let write_pipe = |s: &str| {
+            let bytes = s.as_bytes();
+            let rc = unsafe {
+                libc::write(write_fd, bytes.as_ptr() as *const libc::c_void, bytes.len())
+            };
+            assert_eq!(rc as usize, bytes.len());
+        };
+        let barrier = |w: &mut UnixStream, r: &mut BufReader<UnixStream>, enabled: bool| {
+            send_cmd(
+                w,
+                &format!(r#"{{"type":"set_night_mode","enabled":{enabled}}}"#),
+            );
+            loop {
+                let ev = read_event(r);
+                if ev["event"]["type"] == "night_mode_ack" && ev["event"]["enabled"] == enabled {
+                    break;
+                }
+            }
+        };
+
+        let gngga = mk_nmea("GNGGA,083527.00,3723.2475,N,12158.3416,W,1,09,0.9,25.4,M,-30.1,M,,");
+        let gnrmc = mk_nmea("GNRMC,083527.00,A,3723.2475,N,12158.3416,W,0.0,0.0,161226,,,A");
+        let gphdt = mk_nmea("GPHDT,180.5,T");
+        let gps_tx = UnixDatagram::unbound().unwrap();
+
+        // 1. Attach session; while location is inactive, SendLocation & gps.sock drop silently
+        write_pipe("attach \"Nav Phone\" 02:AA:BB:CC:DD:22\n");
+        for _ in 0..3 {
+            let _ = read_event(&mut reader);
+        }
+        gps_tx
+            .send_to(format!("{gngga}\r\nBAD_LINE\r\n").as_bytes(), &cfg.gps_sock)
+            .unwrap();
+        send_cmd(
+            &mut writer,
+            &format!(r#"{{"type":"send_location","nmea_sentences":["{gngga}","$GPGGA,BAD*00"]}}"#),
+        );
+        barrier(&mut writer, &mut reader, true);
+
+        // 2. Selective `location on gga rmc`: emits exact mask, replays exact mask to client #2,
+        //    forwards $GNGGA+$GNRMC as GPGGA,GPRMC, filters out $GPHDT, and rate-limits repeat GGA.
+        write_pipe("location on gga rmc\n");
+        let loc_ev = read_event(&mut reader);
+        assert_eq!(loc_ev["event"]["type"], "location_control");
+        assert_eq!(loc_ev["event"]["active"], true);
+        assert_eq!(loc_ev["event"]["mask"]["gpgga"], true);
+        assert_eq!(loc_ev["event"]["mask"]["gprmc"], true);
+        assert_eq!(loc_ev["event"]["mask"]["gpvtg"], false);
+        assert_eq!(loc_ev["event"]["mask"]["gphdt"], false);
+
+        // Verify reconnect replay of exact active mask (gphdt == false!)
+        let client2 = UnixStream::connect(&cfg.control_sock).unwrap();
+        client2
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut reader2 = BufReader::new(client2);
+        let mut replayed_loc = None;
+        for _ in 0..5 {
+            let ev = read_event(&mut reader2);
+            if ev["event"]["type"] == "location_control" {
+                replayed_loc = Some(ev);
+            }
+        }
+        let replayed =
+            replayed_loc.expect("reconnecting client must receive active location_control");
+        assert_eq!(replayed["event"]["active"], true);
+        assert_eq!(replayed["event"]["mask"]["gpgga"], true);
+        assert_eq!(replayed["event"]["mask"]["gprmc"], true);
+        assert_eq!(replayed["event"]["mask"]["gphdt"], false);
+        drop(reader2);
+
+        // Send $GNGGA + $GNRMC + $GPHDT over SendLocation -> only GPGGA,GPRMC forwarded (1 batch, 2 sentences)
+        send_cmd(
+            &mut writer,
+            &format!(
+                r#"{{"type":"send_location","nmea_sentences":["{gngga}","{gnrmc}","{gphdt}"]}}"#
+            ),
+        );
+        // Immediate repeat of $GNGGA inside 500 ms window must be rate-limited (0 extra batches)
+        send_cmd(
+            &mut writer,
+            &format!(r#"{{"type":"send_location","nmea_sentences":["{gngga}"]}}"#),
+        );
+        // Bad checksum over SendLocation -> increments location_rejected (+1) & logs LOCATION_TX_ERR
+        send_cmd(
+            &mut writer,
+            r#"{"type":"send_location","nmea_sentences":["$GPGGA,BAD*00"]}"#,
+        );
+        barrier(&mut writer, &mut reader, false);
+
+        // 3. `location off` -> emits active=false mask=all-false, resets forwarder, drops NMEA silently
+        write_pipe("location off\n");
+        let loc_off = read_event(&mut reader);
+        assert_eq!(loc_off["event"]["type"], "location_control");
+        assert_eq!(loc_off["event"]["active"], false);
+        assert_eq!(loc_off["event"]["mask"]["gpgga"], false);
+        assert_eq!(loc_off["event"]["mask"]["gprmc"], false);
+        assert_eq!(loc_off["event"]["mask"]["gphdt"], false);
+        gps_tx
+            .send_to(format!("{gphdt}\r\n").as_bytes(), &cfg.gps_sock)
+            .unwrap();
+        barrier(&mut writer, &mut reader, true);
+
+        // 4. Re-arm `location on` (default all-3 incl. gphdt) -> real gps.sock forwards $GNGGA+$GPHDT
+        //    immediately (proving location off reset the 500 ms GGA window!) + bad checksum rejected (+1)
+        write_pipe("location on\n");
+        let loc_on = read_event(&mut reader);
+        assert_eq!(loc_on["event"]["type"], "location_control");
+        assert_eq!(loc_on["event"]["active"], true);
+        assert_eq!(loc_on["event"]["mask"]["gpgga"], true);
+        assert_eq!(loc_on["event"]["mask"]["gprmc"], true);
+        assert_eq!(loc_on["event"]["mask"]["gphdt"], true);
+
+        gps_tx
+            .send_to(
+                format!("{gngga}\r\n{gphdt}\r\n$GPRMC,CORRUPT*FF\r\n").as_bytes(),
+                &cfg.gps_sock,
+            )
+            .unwrap();
+        barrier(&mut writer, &mut reader, false);
+
+        // 5. Inspect flight recorder via DumpDiag to verify exact LIFE/ERR observability lines
+        send_cmd(&mut writer, r#"{"type":"dump_diag"}"#);
+        let diag_ev = loop {
+            let ev = read_event(&mut reader);
+            if ev["event"]["type"] == "diag_dump" {
+                break ev;
+            }
+        };
+        let diag_lines: Vec<&str> = diag_ev["event"]["lines"]
+            .as_array()
+            .expect("diag lines array")
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(
+            diag_lines.iter().any(|l| l
+                .contains("LOCATION_TX_ACTIVE: sim=true source=ipc sentences=2 kinds=GPGGA,GPRMC")),
+            "expected IPC LOCATION_TX_ACTIVE in diag lines: {diag_lines:?}"
+        );
+        assert!(
+            diag_lines.iter().any(|l| l.contains(
+                "SIM_LOCATION_TX: source=ipc sentences=2 kinds=GPGGA,GPRMC total_batches=1 total_sentences=2"
+            )),
+            "expected IPC SIM_LOCATION_TX in diag lines: {diag_lines:?}"
+        );
+        assert!(
+            diag_lines.iter().any(|l| l.contains(
+                "LOCATION_TX_ERR: sim=true source=ipc reason=invalid_nmea rejected=1 suppressed=0"
+            )),
+            "expected IPC LOCATION_TX_ERR in diag lines: {diag_lines:?}"
+        );
+        assert!(
+            diag_lines.iter().any(|l| l.contains(
+                "LOCATION_TX_ACTIVE: sim=true source=gps_sock sentences=2 kinds=GPGGA,GPHDT"
+            )),
+            "expected re-armed gps_sock LOCATION_TX_ACTIVE in diag lines: {diag_lines:?}"
+        );
+        assert!(
+            diag_lines.iter().any(|l| l.contains(
+                "SIM_LOCATION_TX: source=gps_sock sentences=2 kinds=GPGGA,GPHDT total_batches=2 total_sentences=4"
+            )),
+            "expected gps_sock SIM_LOCATION_TX in diag lines: {diag_lines:?}"
+        );
+        assert!(
+            diag_lines.iter().any(|l| l.contains(
+                "LOCATION_TX_ERR: sim=true source=gps_sock reason=invalid_nmea rejected=1 suppressed=0"
+            )),
+            "expected gps_sock LOCATION_TX_ERR in diag lines: {diag_lines:?}"
+        );
+
+        // 6. Disconnect resets location_active + mask + forwarder and emits LocationControl(false);
+        //    subsequent NMEA over gps.sock & IPC drops silently.
+        write_pipe("disconnect\n");
+        let mut saw_loc_disc = false;
+        let mut saw_sess_disc = false;
+        for _ in 0..4 {
+            let ev = read_event(&mut reader);
+            if ev["event"]["type"] == "location_control" && ev["event"]["active"] == false {
+                assert_eq!(ev["event"]["mask"]["gpgga"], false);
+                assert_eq!(ev["event"]["mask"]["gprmc"], false);
+                assert_eq!(ev["event"]["mask"]["gphdt"], false);
+                saw_loc_disc = true;
+            }
+            if ev["event"]["type"] == "session_state" && ev["event"]["connected"] == false {
+                saw_sess_disc = true;
+            }
+        }
+        assert!(saw_loc_disc, "disconnect must emit location_control(false)");
+        assert!(saw_sess_disc, "disconnect must emit session_state(false)");
+
+        gps_tx
+            .send_to(format!("{gngga}\r\n$BAD*00\r\n").as_bytes(), &cfg.gps_sock)
+            .unwrap();
+        send_cmd(
+            &mut writer,
+            &format!(r#"{{"type":"send_location","nmea_sentences":["{gngga}","$BAD*00"]}}"#),
+        );
+        barrier(&mut writer, &mut reader, true);
+
+        write_pipe("quit\n");
+        unsafe { libc::close(write_fd) };
+        let stats = sim_handle.join().unwrap();
+        assert_eq!(stats.location_tx_batches, 2);
+        assert_eq!(stats.location_tx_sentences, 4);
+        assert_eq!(stats.location_rejected, 2);
+        assert!(!cfg.control_sock.exists());
+        assert!(!cfg.hid_sock.exists());
+        assert!(!cfg.gps_sock.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

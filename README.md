@@ -67,8 +67,8 @@ chmod +x cprxd-sim-macos-arm64
 ./cprxd-sim-macos-arm64 --sim --run-dir /tmp/cprxd-sim --sim-auto-attach
 
 # Or build from a GitHub release tarball on any host architecture:
-curl -fsSL https://github.com/aeharding/cprxd/archive/refs/tags/v0.4.1.tar.gz | tar -xz
-cargo install --locked --path cprxd-0.4.1/crates/cprxd
+curl -fsSL https://github.com/aeharding/cprxd/archive/refs/tags/v0.4.2.tar.gz | tar -xz
+cargo install --locked --path cprxd-0.4.2/crates/cprxd
 ```
 
 > **Note on `cargo install --git`:** Because `aeharding/cprxd` uses Git's SHA-256 object format, `cargo install --git https://github.com/aeharding/cprxd.git cprxd` is not yet supported by Cargo's `libgit2` backend. Use the prebuilt `cprxd-sim-*` release binary or the GitHub `.tar.gz` archive above instead.

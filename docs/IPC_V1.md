@@ -255,7 +255,7 @@ Internally tagged by `"kind"` in **`camelCase`** inside `send_hid.action`:
 ### 3.4 Events (`cprxd → client`) — Complete 14-Variant Schema
 
 1. **`hello`** — Emitted immediately on every accepted client connection.  
-   `{"v":1,"ts_ms":100,"event":{"type":"hello","rx_version":"cprxd-0.4.1","capabilities":["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]}}`
+   `{"v":1,"ts_ms":100,"event":{"type":"hello","rx_version":"cprxd-0.4.2","capabilities":["modes","night_mode","hid","hud","call_state","location","alt_audio","oem_icons","radio_priority","pairing_control","diag"]}}`
    - `rx_version` (`string`), `capabilities` (`string[]`).
 2. **`session_state`** — `{ "connected": bool, "device_name"?: string, "wireless": bool, "peer_ip"?: string, "bt_mac"?: string }` (`device_name`, `peer_ip`, and `bt_mac` are omitted when `None` / disconnected).  
    - Connected: `{"v":1,"ts_ms":200,"event":{"type":"session_state","connected":true,"device_name":"Test Phone","wireless":true}}`
@@ -504,7 +504,7 @@ Production ARMv7-A release builds (`./scripts/build-armhf.sh`) enforce:
 
 `cprxd --sim` runs a self-contained mock CarPlay daemon on macOS and Linux for local UI integration and headless CI testing with **zero** iPhone, BlueZ, SoftAP, ALSA, or MFi hardware dependencies:
 
-- **100% production wire parity:** Binds `<run-dir>/control.sock` (using `ControlServer` + all 16 `v1` `ContinuityCommand` and 14 `ContinuityEvent` types), `<run-dir>/hid.sock` (using `parse_hid_datagram_bounds` — accepting `T`/`MT`/`K` and rejecting invalid datagrams such as `M take` fail-closed via `HID_PARSE_ERR`), and `<run-dir>/gps.sock`.
+- **100% production wire parity:** Binds `<run-dir>/control.sock` (using `ControlServer` + all 16 `v1` `ContinuityCommand` and 14 `ContinuityEvent` types), `<run-dir>/hid.sock` (using `parse_hid_datagram_bounds` — accepting `T`/`MT`/`K` and rejecting invalid datagrams such as `M take` fail-closed via `HID_PARSE_ERR`), and `<run-dir>/gps.sock` (sharing the production `LocationForwarder` `$GN -> $GP` normalization, active `LocationMask` filtering, `<= 2 Hz` per-kind rate limiting, `LOCATION_TX_ACTIVE` / `SIM_LOCATION_TX`, and rate-limited `LOCATION_TX_ERR` diagnostics for both `SendLocation` and `gps.sock`).
 - **Optional `--vpu-sock` video framing:** If a video sink is listening on `--vpu-sock`, `attach` and `request_keyframe` deliver a valid `[u32_le len][H.264 Annex-B SPS+PPS+IDR]` test frame and `disconnect` closes the socket (sending EOF); otherwise `--sim` silently operates as a null sink.
 - **Unprivileged temp directories:** Pass `--run-dir /tmp/cprxd-sim` (or `CPRX_RUN_DIR`) to run without root privileges.
 - **Interactive vs. scripted triggers:**
@@ -513,7 +513,7 @@ Production ARMv7-A release builds (`./scripts/build-armhf.sh`) enforce:
   - With `--sim-auto-attach`, a simulated session attaches automatically `100 ms` after the first `control.sock` client connects.
 - **Cargo feature & installation:** Enabled by default on host builds (`default = ["sim"]`). Minimal embedded ARMv7 release builds (`./scripts/build-armhf-repro.sh`) omit `sim` via `--no-default-features` to keep the embedded binary lean under the `< 3.0 MiB` soft bloat guardrail (opt in via `CPRXD_FEATURES=bluez-dbus,arm-neon,sim` if desired).
   - **Prebuilt host binaries (recommended):** Download `cprxd-sim-macos-arm64` (Apple Silicon macOS) or `cprxd-sim-linux-x86_64` (Linux x86_64) plus `SHA256SUMS` from [GitHub Releases](https://github.com/aeharding/cprxd/releases/latest), verify the checksum, `chmod +x`, and run `--sim --run-dir /tmp/cprxd-sim --sim-auto-attach`.
-  - **Build from release tarball (any host arch):** Because `aeharding/cprxd` uses Git's SHA-256 object format, `cargo install --git https://github.com/aeharding/cprxd.git cprxd` is not yet supported by Cargo's `libgit2` backend. Instead, download a GitHub `.tar.gz` release archive (`curl -fsSL https://github.com/aeharding/cprxd/archive/refs/tags/v0.4.1.tar.gz | tar -xz && cargo install --locked --path cprxd-0.4.1/crates/cprxd`).
+  - **Build from release tarball (any host arch):** Because `aeharding/cprxd` uses Git's SHA-256 object format, `cargo install --git https://github.com/aeharding/cprxd.git cprxd` is not yet supported by Cargo's `libgit2` backend. Instead, download a GitHub `.tar.gz` release archive (`curl -fsSL https://github.com/aeharding/cprxd/archive/refs/tags/v0.4.2.tar.gz | tar -xz && cargo install --locked --path cprxd-0.4.2/crates/cprxd`).
 
 ### 10.1 Scenario Script & Interactive `stdin` Trigger DSL
 
@@ -531,7 +531,7 @@ Arguments support single quotes (`'...'`) and double quotes (`"..."` with `\"` /
 | `route-guidance` | `<active\|inactive\|rerouting\|arrived\|paused\|cancelled> [maneuver] [distance_m] [road_name] [--current-road <STR>] [--dest <STR>] [--speed-limit <KPH>] [--eta <SECS>]` | Accepts any `snake_case` `CarPlayManeuverType` (`roundabout_exit:N`) or raw iAP2 code `0..=53`, plus optional quote-aware `--current-road`, `--dest`, `--speed-limit` (`u16` km/h), and `--eta` (`u32` s) flags matching production `CarPlayRouteGuidance`; emits `route_guidance` + `modes_changed` (`turn_by_turn`) |
 | `oem-exit` | *(none)* | Simulates tapping the OEM return icon; emits `modes_changed` returning `screen_owner` to `"accessory"` |
 | `radio-priority` | `<wifi\|bt\|balanced>` | Emits `radio_priority` (`wifi` → `true`, `bt`/`balanced` → `false`) |
-| `location` | `<on\|off>` | Emits `location_control` |
+| `location` | `<on [gga\|rmc\|hdt...] \| off>` | Updates active `LocationMask` (default `gpgga+gprmc+gphdt` on bare `location on`; case-insensitive `gga`/`gpgga`, `rmc`/`gprmc`, `hdt`/`gphdt` selective tokens; unknown tokens fail closed; `location off` clears mask and resets `LocationForwarder`), emits `location_control` and `LOCATION_CONTROL` |
 | `speech` | `<off\|speaking\|recognizing>` | Emits `modes_changed` updating `speech` |
 | `time` | `<off \| <utc_ms> [utc_offset_min] [dst_offset_min]>` | Emits valid or invalid `time_observation` (`iap2_device_time`) |
 | `quit` | *(none)* | Cleanly shuts down and unlinks `control.sock`, `hid.sock`, and `gps.sock` |
