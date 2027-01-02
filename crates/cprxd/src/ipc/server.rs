@@ -6,81 +6,43 @@ use super::wire::{
     MAX_IPC_LINE_BYTES, hello_event,
 };
 use crate::cprx_err;
+use cprx_os::socket::{SocketPathGuard, setsockopt_val};
+pub use cprx_os::socket::{
+    bind_unix_dgram_safe, bind_unix_stream_safe, ensure_dir_safe as ensure_run_dir,
+};
 use std::fs;
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 pub(super) const IPC_ERR_LOG_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Creates or validates the runtime directory (`0750`), failing closed if it is a symlink or file.
-pub fn ensure_run_dir(dir: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("run_dir is not a real directory: {}", dir.display()),
-                ));
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
-        }
-        Err(e) => return Err(e),
+/// Touches `<run_dir>/carplay-incoming` (best-effort, symlink-safe) so external video decoders
+/// can prewarm ~1.5 s ahead of `SCREEN_SETUP` without impacting idle no-phone boot latency.
+pub fn touch_carplay_incoming(run_dir: &Path) {
+    let p = run_dir.join("carplay-incoming");
+    if fs::symlink_metadata(&p).is_ok() {
+        return;
     }
-    if !matches!(dir.to_str(), Some("/" | "/tmp" | "/var/tmp" | "/run")) {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o750));
-    }
-    Ok(())
-}
-
-fn prepare_socket_path(path: &Path, kind_label: &str) -> io::Result<()> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
     {
-        ensure_run_dir(parent)?;
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o644);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.file_type().is_socket() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!(
-                        "refusing to unlink non-socket {kind_label} path: {}",
-                        path.display()
-                    ),
-                ));
-            }
-            fs::remove_file(path)?;
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    Ok(())
+    let _ = opts.open(&p);
 }
 
-/// Binds a Unix `SOCK_STREAM` listener at `path` (`0660`), refusing to unlink symlinks or
-/// non-socket files (symlink-safe unlink).
-pub fn bind_unix_stream_safe(path: &Path) -> io::Result<UnixListener> {
-    prepare_socket_path(path, "control")?;
-    let listener = UnixListener::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
-    listener.set_nonblocking(true)?;
-    Ok(listener)
-}
-
-/// Binds a Unix `SOCK_DGRAM` socket at `path` (`0660`), refusing to unlink symlinks or
-/// non-socket files (symlink-safe unlink, mirroring `bind_unix_stream_safe`).
-pub fn bind_unix_dgram_safe(path: &Path) -> io::Result<UnixDatagram> {
-    prepare_socket_path(path, "datagram")?;
-    let sock = UnixDatagram::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
-    sock.set_nonblocking(true)?;
-    Ok(sock)
+/// Removes `<run_dir>/carplay-incoming` iff it is a regular file (symlink-safe).
+pub fn clear_carplay_incoming(run_dir: &Path) {
+    let p = run_dir.join("carplay-incoming");
+    if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
+        let _ = fs::remove_file(&p);
+    }
 }
 
 struct ControlPeer {
@@ -97,22 +59,15 @@ enum PeerReadOutcome {
 
 impl ControlPeer {
     fn new(stream: UnixStream) -> io::Result<Self> {
-        stream.set_read_timeout(Some(Duration::from_millis(50)))?;
-        stream.set_write_timeout(Some(Duration::from_millis(250)))?;
         // Ensure the Unix stream send buffer comfortably exceeds `MAX_IPC_LINE_BYTES` (16 KiB)
         // on platforms like macOS where default AF_UNIX SO_SNDBUF is only 8 KiB.
         let sndbuf: libc::c_int = 65_536;
-        // SAFETY: `stream.as_raw_fd()` is a live AF_UNIX socket owned by `stream`, and
-        // `&sndbuf` points to an initialized `libc::c_int` of exact length `size_of::<c_int>()`.
-        unsafe {
-            libc::setsockopt(
-                stream.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                (&sndbuf as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+        setsockopt_val(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_SNDBUF,
+            &sndbuf,
+        )?;
         stream.set_nonblocking(true)?;
         Ok(Self {
             stream,
@@ -194,7 +149,7 @@ impl LogRateLimiter {
 
 /// Bounded streaming Unix NDJSON Control server bound by `cprxd` at `/run/cprxd/control.sock`.
 pub struct ControlServer {
-    path: PathBuf,
+    _sock_guard: SocketPathGuard,
     listener: UnixListener,
     clients: Vec<ControlPeer>,
     invalid_cmd_log: LogRateLimiter,
@@ -205,7 +160,7 @@ impl ControlServer {
     pub fn bind(path: &Path) -> io::Result<Self> {
         let listener = bind_unix_stream_safe(path)?;
         Ok(Self {
-            path: path.to_path_buf(),
+            _sock_guard: SocketPathGuard::new(path.to_path_buf()),
             listener,
             clients: Vec::with_capacity(MAX_CONTROL_CLIENTS),
             invalid_cmd_log: LogRateLimiter::default(),
@@ -367,19 +322,11 @@ impl ControlServer {
     }
 }
 
-impl Drop for ControlServer {
-    fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_socket()) {
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
-
 /// Head-unit-agnostic Unix `SOCK_DGRAM` ingress socket bound by `cprxd` at `/run/cprxd/gps.sock`
 /// (`0660`, symlink-safe unlink) for raw NMEA-0183 datagrams. Polled directly inside `cprx-control`
 /// with zero extra threads and zero idle CPU wakeups.
 pub struct GpsDgramServer {
-    path: PathBuf,
+    _sock_guard: SocketPathGuard,
     sock: UnixDatagram,
     recv_err_log: LogRateLimiter,
 }
@@ -388,7 +335,7 @@ impl GpsDgramServer {
     pub fn bind(path: &Path) -> io::Result<Self> {
         let sock = bind_unix_dgram_safe(path)?;
         Ok(Self {
-            path: path.to_path_buf(),
+            _sock_guard: SocketPathGuard::new(path.to_path_buf()),
             sock,
             recv_err_log: LogRateLimiter::default(),
         })
@@ -422,13 +369,5 @@ impl GpsDgramServer {
             }
         }
         out
-    }
-}
-
-impl Drop for GpsDgramServer {
-    fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_socket()) {
-            let _ = fs::remove_file(&self.path);
-        }
     }
 }

@@ -1,19 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Bounded per-window Reverse Event TCP telemetry (`HID_EVENT_CADENCE` and `HID_SLOW_ACK`).
 
-use super::reply::ReverseCmdTag;
 use super::{
     EVENT_CADENCE_WINDOW, EVENT_SLOW_ACK_MIN_INTERVAL, EVENT_SLOW_ACK_THRESHOLD_US,
     EVENT_TELEMETRY_MAX_SAMPLES, EventCommandKind, PacingClass,
 };
 use crate::rtsp_wire::EventTcpInfo;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub(super) struct InflightEntry {
     pub(super) cseq: u32,
-    pub(super) cmd: ReverseCmdTag,
+    pub(super) cmd: Cow<'static, str>,
     pub(super) kind: EventCommandKind,
     pub(super) pacing: PacingClass,
     pub(super) enqueued_at: Instant,
@@ -95,8 +95,14 @@ impl EventTelemetry {
     }
 
     pub(super) fn should_flush(&self, now: Instant) -> bool {
-        self.total_acked() > 0
-            && now.saturating_duration_since(self.win_start) >= EVENT_CADENCE_WINDOW
+        self.next_flush_delay(now).is_some_and(|d| d.is_zero())
+    }
+
+    pub(super) fn next_flush_delay(&self, now: Instant) -> Option<Duration> {
+        if self.total_acked() == 0 {
+            return None;
+        }
+        Some(EVENT_CADENCE_WINDOW.saturating_sub(now.saturating_duration_since(self.win_start)))
     }
 
     /// Records one ACKed outbound command and returns a formatted `HID_SLOW_ACK` payload if a

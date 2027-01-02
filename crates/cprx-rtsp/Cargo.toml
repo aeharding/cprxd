@@ -9,6 +9,7 @@ cprx-hap.workspace = true
 cprx-hid.workspace = true
 cprx-iap2.workspace = true
 cprx-mfi.workspace = true
+cprx-os.workspace = true
 libc.workspace = true
 thiserror.workspace = true
 

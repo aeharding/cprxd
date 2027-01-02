@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Head-unit-agnostic `v=1` IPC schema data types (`docs/IPC_V1.md` §3.3–3.4).
 
-use crate::ipc::wire::ContinuityEvent;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -346,35 +345,4 @@ pub enum HidInputMode {
 pub enum TimeObservationSource {
     Iap2DeviceTime,
     AirplayTimesync,
-}
-
-/// Valid normalized phone-time sample cached per source until updated or invalidated on teardown.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub struct PhoneTimeSample {
-    pub source: TimeObservationSource,
-    /// `CLOCK_MONOTONIC` milliseconds at wire RX (immune to `CLOCK_REALTIME` steps).
-    pub observed_mono_ms: u64,
-    /// Signed Unix epoch milliseconds (`1970-01-01T00:00:00Z`; no opinionated date bounds).
-    pub utc_ms: i64,
-    /// Total effective local-minus-UTC offset in minutes (including DST when active).
-    pub utc_offset_min: Option<i16>,
-    /// Optional DST component in minutes (e.g. `0` or `60`).
-    pub dst_offset_min: Option<i16>,
-    /// Optional estimated half-width uncertainty in milliseconds.
-    pub uncertainty_ms: Option<u32>,
-}
-
-impl PhoneTimeSample {
-    pub fn to_event(self) -> ContinuityEvent {
-        ContinuityEvent::TimeObservation {
-            source: self.source,
-            valid: true,
-            observed_mono_ms: self.observed_mono_ms,
-            utc_ms: Some(self.utc_ms),
-            utc_offset_min: self.utc_offset_min,
-            dst_offset_min: self.dst_offset_min,
-            uncertainty_ms: self.uncertainty_ms,
-        }
-    }
 }

@@ -52,8 +52,6 @@ impl AudioReadyWireAction {
 /// Result of synchronizing `audio_output_ready` into [`ActiveSessionControl`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AudioOutputReadyTransition {
-    pub changed: bool,
-    pub ready: bool,
     pub wire_action: AudioReadyWireAction,
     /// Updated `WireModesState` snapshot when `ready = false` clamped Controller `MainAudio`
     /// back to Accessory (`entity = 2`) on a live session.
@@ -119,8 +117,6 @@ impl ActiveSessionControl {
     pub fn sync_audio_output_ready(&self, ready: bool) -> AudioOutputReadyTransition {
         let Ok(mut st) = self.inner.lock() else {
             return AudioOutputReadyTransition {
-                changed: false,
-                ready,
                 wire_action: AudioReadyWireAction::None,
                 updated_modes: None,
             };
@@ -138,7 +134,7 @@ impl ActiveSessionControl {
                     if !active.main_audio_hold.is_borrowed_hold_active() {
                         wire_action = send_borrow_never(active.event_tx.as_ref());
                         if wire_action == AudioReadyWireAction::BorrowNeverSent {
-                            active.main_audio_hold.arm_borrowed();
+                            active.main_audio_hold.arm_borrow();
                             updated_modes = clamp_modes_main_audio_borrowed(&active.modes);
                         }
                     }
@@ -151,8 +147,6 @@ impl ActiveSessionControl {
         }
 
         AudioOutputReadyTransition {
-            changed,
-            ready,
             wire_action,
             updated_modes,
         }
@@ -242,7 +236,7 @@ impl ActiveSessionControl {
         );
         if accepted {
             if sending_new_borrow {
-                active.main_audio_hold.arm_borrowed();
+                active.main_audio_hold.arm_borrow();
             }
             if let Some(restore_update) = clamped_take_restore {
                 active
@@ -292,41 +286,29 @@ impl ActiveSessionControl {
                         // `GET /info` already established iOS's `MainAudio` `Borrow(Never)`
                         // (refcount += 1, `entity = 2, permanentEntity = 1`). Arm additively
                         // without sending a duplicate wire `Borrow`.
-                        active.main_audio_hold.arm_from_info();
+                        active.main_audio_hold.arm_borrow();
                         let snap = {
-                            let mut m = active.modes.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut m = lock_modes(&active.modes);
                             m.main_audio_entity = 2;
                             m.main_audio_permanent = 1;
                             m.clone()
                         };
                         return (Some(AudioReadyWireAction::HeldFromInfo), snap);
                     }
-                    if active.main_audio_hold.is_borrowed_hold_active() {
-                        let snap = {
-                            let mut m = active.modes.lock().unwrap_or_else(|e| e.into_inner());
-                            m.main_audio_entity = 2;
-                            m.clone()
-                        };
-                        return (Some(AudioReadyWireAction::HeldFromInfo), snap);
-                    }
                     let action = send_borrow_never(active.event_tx.as_ref());
                     let snap = if action == AudioReadyWireAction::BorrowNeverSent {
-                        active.main_audio_hold.arm_borrowed();
-                        let mut m = active.modes.lock().unwrap_or_else(|e| e.into_inner());
+                        active.main_audio_hold.arm_borrow();
+                        let mut m = lock_modes(&active.modes);
                         m.main_audio_entity = 2;
                         m.main_audio_permanent = 1;
                         m.clone()
                     } else {
-                        active
-                            .modes
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .clone()
+                        lock_modes(&active.modes).clone()
                     };
                     return (Some(action), snap);
                 }
                 if info_advertised_audio_unready {
-                    active.main_audio_hold.arm_from_info();
+                    active.main_audio_hold.arm_borrow();
                 }
                 let action = if active.main_audio_hold.has_pending_release() {
                     Some(release_main_audio_hold_on_ready(active, false))
@@ -334,16 +316,10 @@ impl ActiveSessionControl {
                     active.main_audio_hold.reset();
                     None
                 };
-                let snap = active
-                    .modes
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
-                return (action, snap);
+                return (action, lock_modes(&active.modes).clone());
             }
         }
-        let snap = modes_arc.lock().unwrap_or_else(|e| e.into_inner()).clone();
-        (None, snap)
+        (None, lock_modes(modes_arc).clone())
     }
 
     /// Atomically applies an inbound `POST /command` `modesChanged` or `changeModes` update under
@@ -358,7 +334,7 @@ impl ActiveSessionControl {
         now: Instant,
     ) -> InboundModesOutcome {
         let Ok(mut st) = self.inner.lock() else {
-            let mut m = modes_arc.lock().unwrap_or_else(|e| e.into_inner());
+            let mut m = lock_modes(modes_arc);
             let prev_speech = m.speech_entity != 0;
             m.update_from_plist(params);
             return InboundModesOutcome {
@@ -369,7 +345,7 @@ impl ActiveSessionControl {
         };
         let audio_ready = st.audio_output_ready;
         let touches_audio = params_updates_main_audio_resource(params);
-        let mut m = modes_arc.lock().unwrap_or_else(|e| e.into_inner());
+        let mut m = lock_modes(modes_arc);
         let prev_speech = m.speech_entity != 0;
         let prev_perm = m.main_audio_permanent;
         m.update_from_plist(params);
@@ -399,8 +375,12 @@ impl ActiveSessionControl {
     }
 }
 
+fn lock_modes(modes: &Mutex<WireModesState>) -> std::sync::MutexGuard<'_, WireModesState> {
+    modes.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn clamp_modes_main_audio_borrowed(modes: &Arc<Mutex<WireModesState>>) -> Option<WireModesState> {
-    let mut m = modes.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = lock_modes(modes);
     let changed = m.main_audio_entity != 2;
     m.main_audio_entity = 2;
     changed.then(|| m.clone())
@@ -409,7 +389,7 @@ fn clamp_modes_main_audio_borrowed(modes: &Arc<Mutex<WireModesState>>) -> Option
 fn clamp_modes_main_audio_permanent_accessory(
     modes: &Arc<Mutex<WireModesState>>,
 ) -> Option<WireModesState> {
-    let mut m = modes.lock().unwrap_or_else(|e| e.into_inner());
+    let mut m = lock_modes(modes);
     let changed = m.main_audio_entity != 2 || m.main_audio_permanent != 2;
     m.main_audio_entity = 2;
     m.main_audio_permanent = 2;

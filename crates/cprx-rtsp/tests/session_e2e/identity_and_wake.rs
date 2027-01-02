@@ -188,7 +188,7 @@ fn disconnect_active_wakes_idle_rtsp_via_stop_pipe_and_increments_session_ids() 
     let elapsed = t0.elapsed();
     assert!(
         elapsed < Duration::from_millis(150),
-        "StopWakePipe must wake RtspConnection far faster than 250 ms poll timeout (took {elapsed:?})"
+        "WakeNotifier must wake RtspConnection far faster than 250 ms poll timeout (took {elapsed:?})"
     );
 
     // 2) Second session allocates strictly greater monotonic session_id.

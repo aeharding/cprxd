@@ -10,10 +10,7 @@ pub const DEFAULT_FALLBACK_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
 
 /// Formats a 6-byte MAC address as uppercase colon-separated hex (`AA:BB:CC:DD:EE:FF`).
 pub fn format_mac_upper_colon(mac: [u8; 6]) -> String {
-    format!(
-        "{:02X}:{:02X}:{:02X}:{:02X}:{:02X}:{:02X}",
-        mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]
-    )
+    cprx_iap2::bt_cache::format_mac(&mac)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,18 +69,7 @@ pub fn parse_proc_if_inet6(content: &str, iface: &str) -> Option<(Ipv6Addr, u32)
 }
 
 pub fn parse_mac_str(s: &str) -> Option<[u8; 6]> {
-    let parts: Vec<&str> = s.trim().split(':').collect();
-    if parts.len() != 6 {
-        return None;
-    }
-    let mut out = [0u8; 6];
-    for (i, p) in parts.iter().enumerate() {
-        if p.len() != 2 {
-            return None;
-        }
-        out[i] = u8::from_str_radix(p, 16).ok()?;
-    }
-    Some(out)
+    cprx_iap2::bt_cache::parse_mac(s)
 }
 
 fn is_safe_iface_name(iface: &str) -> bool {

@@ -332,34 +332,71 @@ pub fn build_info_plist(cfg: &AccessoryInfoConfig) -> Plist {
     Plist::dict(top)
 }
 
+/// Formats the 64-bit AirPlay features mask as `0x<LOW>,0x<HIGH>` for `_airplay._tcp` TXT records.
+pub(crate) fn format_airplay_features(features: u64) -> String {
+    let low = (features & 0xFFFF_FFFF) as u32;
+    let high = (features >> 32) as u32;
+    format!("0x{low:X},0x{high:X}")
+}
+
+/// Shared fields for the canonical 8-key Wireless CarPlay `_airplay._tcp` DNS-SD TXT record
+/// (omitting AppleTV `vv`/`pw` keys).
+pub(crate) struct AirPlayTxtFields<'a> {
+    pub(crate) device_id_mac: &'a str,
+    pub(crate) features: u64,
+    pub(crate) status_flags: u32,
+    pub(crate) model: &'a str,
+    pub(crate) pi_uuid: &'a str,
+    pub(crate) pk_hex: &'a str,
+    pub(crate) protocol_version: &'a str,
+    pub(crate) source_version: &'a str,
+}
+
+impl AirPlayTxtFields<'_> {
+    pub(crate) fn entries(&self) -> [String; 8] {
+        [
+            format!("deviceid={}", self.device_id_mac),
+            format!("features={}", format_airplay_features(self.features)),
+            format!("flags=0x{:02x}", self.status_flags),
+            format!("model={}", self.model),
+            format!("pi={}", self.pi_uuid),
+            format!("pk={}", self.pk_hex),
+            format!("protovers={}", self.protocol_version),
+            format!("srcvers={}", self.source_version),
+        ]
+    }
+
+    pub(crate) fn encode_wire(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(256);
+        for e in self.entries() {
+            let b = e.as_bytes();
+            let len = b.len().min(255);
+            out.push(len as u8);
+            out.extend_from_slice(&b[..len]);
+        }
+        out
+    }
+}
+
 /// Encodes the DNS-SD `_airplay._tcp` TXT record wire bytes (`[len][key=val]...`) returned for
 /// iOS 17–26 `GET|POST /info` requests containing `qualifier: ["txtAirPlay"]`.
 pub fn encode_airplay_txt_record(cfg: &AccessoryInfoConfig) -> Vec<u8> {
-    let low = (cfg.features & 0xFFFF_FFFF) as u32;
-    let high = (cfg.features >> 32) as u32;
     let mut pk_hex = String::with_capacity(64);
     for b in cfg.pk_bytes {
         use std::fmt::Write as _;
         let _ = write!(pk_hex, "{b:02x}");
     }
-    let entries = [
-        format!("deviceid={}", cfg.device_id_mac),
-        format!("features=0x{low:X},0x{high:X}"),
-        format!("flags=0x{:02x}", cfg.status_flags),
-        format!("model={}", cfg.model),
-        format!("pi={}", cfg.pi_uuid),
-        format!("pk={pk_hex}"),
-        format!("protovers={}", cfg.protocol_version),
-        format!("srcvers={}", cfg.source_version),
-    ];
-    let mut out = Vec::with_capacity(256);
-    for e in &entries {
-        let b = e.as_bytes();
-        let len = b.len().min(255);
-        out.push(len as u8);
-        out.extend_from_slice(&b[..len]);
+    AirPlayTxtFields {
+        device_id_mac: &cfg.device_id_mac,
+        features: cfg.features,
+        status_flags: cfg.status_flags,
+        model: &cfg.model,
+        pi_uuid: &cfg.pi_uuid,
+        pk_hex: &pk_hex,
+        protocol_version: &cfg.protocol_version,
+        source_version: &cfg.source_version,
     }
-    out
+    .encode_wire()
 }
 
 fn latency_entry(

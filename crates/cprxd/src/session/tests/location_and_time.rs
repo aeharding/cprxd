@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Phone-time multi-source tracking/replay/invalidation and `gps.sock`/`SendLocation` E2E tests.
+//! `gps.sock`/`SendLocation` E2E tests.
 
 use super::make_test_state;
-use crate::ipc::{ContinuityEvent, PhoneTimeSample, TimeObservationSource};
+use crate::ipc::ContinuityEvent;
 use crate::session::{DaemonRtspCallbacks, spawn_continuity_loop};
 use cprx_iap2::control::{CsmMessage, Iap2Event, LocationMask, MSG_LOCATION_INFO};
 use cprx_iap2::nmea::nmea_xor_checksum;
@@ -53,143 +53,6 @@ fn make_live_session(
     rtsp_cb.on_verified_session_peer(session_id, cid, peer_ip);
     rtsp_cb.on_pair_verify_ok(session_id, cid, peer_ip);
     rtsp_cb.on_session_live(session_id, Some(name.into()), ReverseEventSender::new());
-}
-
-#[test]
-fn phone_time_tracks_sources_independently_replays_when_live_and_invalidates_on_teardown() {
-    let (dir, st, _stop) = make_test_state("phone-time");
-    let rtsp_cb = DaemonRtspCallbacks {
-        state: Arc::clone(&st),
-    };
-
-    // 1) Teardown with no prior time observations emits NO spurious valid=false TimeObservation
-    rtsp_cb.on_session_ended(1, "idle_test");
-    let idle_evs = st.continuity_out.drain_all();
-    assert!(
-        !idle_evs
-            .iter()
-            .any(|e| matches!(e, ContinuityEvent::TimeObservation { .. })),
-        "must not emit spurious time_observation on teardown when none was ever observed"
-    );
-
-    // 2) Establish a real live session (session_id=1) and record two independent phone-time sources
-    make_live_session(
-        &rtsp_cb,
-        1,
-        "11111111-1111-4111-8111-111111111111",
-        Ipv4Addr::new(198, 51, 100, 50),
-        "Time Phone",
-    );
-    let _ = st.continuity_out.drain_all();
-
-    let ts_sample = PhoneTimeSample {
-        source: TimeObservationSource::AirplayTimesync,
-        observed_mono_ms: 2000,
-        utc_ms: 1_765_315_200_123,
-        utc_offset_min: None,
-        dst_offset_min: None,
-        uncertainty_ms: Some(4),
-    };
-    let iap2_sample = PhoneTimeSample {
-        source: TimeObservationSource::Iap2DeviceTime,
-        observed_mono_ms: 2010,
-        utc_ms: 1_765_315_200_000,
-        utc_offset_min: Some(-300),
-        dst_offset_min: Some(60),
-        uncertainty_ms: Some(1000),
-    };
-    st.record_phone_time(ts_sample);
-    st.record_phone_time(iap2_sample);
-    assert_eq!(
-        st.continuity_out.drain_all(),
-        vec![ts_sample.to_event(), iap2_sample.to_event()]
-    );
-
-    // 3) Late-joining control.sock client receives deterministic replay ONLY when session is live
-    let init_idle = st.initial_control_events_inner(None);
-    assert_eq!(init_idle.len(), 1);
-    assert!(matches!(
-        init_idle[0],
-        ContinuityEvent::RadioPriority { .. }
-    ));
-
-    let init = st.initial_control_events_inner(Some(1));
-    assert_eq!(init.len(), 4);
-    assert!(matches!(init[0], ContinuityEvent::RadioPriority { .. }));
-    assert!(matches!(
-        init[1],
-        ContinuityEvent::SessionState {
-            connected: true,
-            session_id: 1,
-            ..
-        }
-    ));
-    assert_eq!(init[2], iap2_sample.to_event());
-    assert_eq!(init[3], ts_sample.to_event());
-
-    // 4) Single-source invalidation clears only that source and is idempotent on repeat
-    st.invalidate_phone_time_source(TimeObservationSource::AirplayTimesync);
-    st.invalidate_phone_time_source(TimeObservationSource::AirplayTimesync);
-    let inv1 = st.continuity_out.drain_all();
-    assert_eq!(inv1.len(), 1);
-    assert!(matches!(
-        inv1[0],
-        ContinuityEvent::TimeObservation {
-            source: TimeObservationSource::AirplayTimesync,
-            valid: false,
-            utc_ms: None,
-            utc_offset_min: None,
-            dst_offset_min: None,
-            uncertainty_ms: None,
-            ..
-        }
-    ));
-
-    let init2 = st.initial_control_events_inner(Some(1));
-    assert_eq!(init2.len(), 3);
-    assert_eq!(init2[2], iap2_sample.to_event());
-
-    // 5) Session teardown emits valid=false BEFORE SessionState(false, session_id=1) and clears cache
-    rtsp_cb.on_session_ended(1, "teardown");
-    let end_evs = st.continuity_out.drain_all();
-    let inv_pos = end_evs
-        .iter()
-        .position(|e| {
-            matches!(
-                e,
-                ContinuityEvent::TimeObservation {
-                    source: TimeObservationSource::Iap2DeviceTime,
-                    valid: false,
-                    utc_ms: None,
-                    ..
-                }
-            )
-        })
-        .expect("expected valid=false TimeObservation for iap2_device_time on teardown");
-    let disc_pos = end_evs
-        .iter()
-        .position(|e| {
-            matches!(
-                e,
-                ContinuityEvent::SessionState {
-                    connected: false,
-                    session_id: 1,
-                    ..
-                }
-            )
-        })
-        .expect("expected SessionState(false) on teardown");
-    assert!(inv_pos < disc_pos);
-
-    let after_end = st.initial_control_events_inner(Some(1));
-    assert!(
-        !after_end
-            .iter()
-            .any(|e| matches!(e, ContinuityEvent::TimeObservation { .. })),
-        "cache must be empty after teardown"
-    );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 fn decode_nmea_csm_strings(raw_csm: &[u8]) -> Vec<String> {

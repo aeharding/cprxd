@@ -5,6 +5,10 @@ mod plist_builder;
 #[cfg(test)]
 mod tests;
 
+#[cfg(any(target_os = "linux", test))]
+pub(crate) use plist_builder::AirPlayTxtFields;
+#[cfg(test)]
+pub(crate) use plist_builder::format_airplay_features;
 pub use plist_builder::{build_info_plist, encode_airplay_txt_record};
 
 // AudioFormat bit indices (docs/WIRE_SPEC.md §8.2)

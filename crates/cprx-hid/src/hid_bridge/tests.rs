@@ -4,7 +4,10 @@ use super::*;
 use crate::descriptors::HID_MEDIA_UUID;
 use crate::pulse::{HidPulseQueue, HidPulseSpec, HidPulseStep};
 use crate::touch::TouchConfig;
-use std::os::unix::fs::PermissionsExt;
+use cprx_os::wake::WakeNotifier;
+use std::fs;
+use std::os::unix::net::UnixDatagram;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -76,44 +79,6 @@ fn parses_valid_t_mt_k_and_rejects_malformed_and_legacy() {
     assert!(parse_hid_datagram_bounds("T 1 1281 720", 1280, 720).is_none());
 }
 
-#[test]
-fn unix_dgram_bind_refuses_symlinks_and_regular_files() {
-    let dir = std::env::temp_dir().join(format!("cprx-hid-safe-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-
-    let reg = dir.join("regular.txt");
-    fs::write(&reg, b"keep-me").unwrap();
-    assert!(bind_unix_dgram_safe(&reg).is_err());
-    assert_eq!(fs::read(&reg).unwrap(), b"keep-me");
-
-    let link = dir.join("symlink.sock");
-    std::os::unix::fs::symlink(&reg, &link).unwrap();
-    assert!(bind_unix_dgram_safe(&link).is_err());
-    assert_eq!(fs::read(&reg).unwrap(), b"keep-me");
-
-    let real_target = dir.join("real_target");
-    fs::create_dir_all(&real_target).unwrap();
-    let sym_dir = dir.join("symlink_dir");
-    std::os::unix::fs::symlink(&real_target, &sym_dir).unwrap();
-    let through_symlink = sym_dir.join("hid.sock");
-    assert!(bind_unix_dgram_safe(&through_symlink).is_err());
-    assert!(!real_target.join("hid.sock").exists());
-
-    let sock_path = dir.join("hid.sock");
-    let s1 = bind_unix_dgram_safe(&sock_path).unwrap();
-    let mode = fs::symlink_metadata(&sock_path)
-        .unwrap()
-        .permissions()
-        .mode()
-        & 0o777;
-    assert_eq!(mode, 0o660);
-    drop(s1);
-    let _s2 = bind_unix_dgram_safe(&sock_path).unwrap();
-
-    let _ = fs::remove_dir_all(&dir);
-}
-
 struct MockHidState {
     accept_sends: AtomicBool,
     reset: AtomicBool,
@@ -125,11 +90,10 @@ struct MockHidState {
 
 struct MockHidSink {
     state: Arc<MockHidState>,
-    wake: Option<Arc<WakeNotifier>>,
 }
 
 impl MockHidSink {
-    fn new(accept: bool, wake: Option<Arc<WakeNotifier>>) -> (Self, Arc<MockHidState>) {
+    fn new(accept: bool) -> (Self, Arc<MockHidState>) {
         let state = Arc::new(MockHidState {
             accept_sends: AtomicBool::new(accept),
             reset: AtomicBool::new(false),
@@ -141,7 +105,6 @@ impl MockHidSink {
         (
             Self {
                 state: Arc::clone(&state),
-                wake,
             },
             state,
         )
@@ -149,13 +112,13 @@ impl MockHidSink {
 }
 
 impl HidOutputSink for MockHidSink {
-    fn send_touch_report(&self, report: &[u8]) -> bool {
+    fn send_touch_report(&self, report: &TouchReport) -> bool {
         let ok = self.state.accept_sends.load(Ordering::Acquire);
         self.state
             .touch_reports
             .lock()
             .unwrap()
-            .push(report.to_vec());
+            .push(report.as_bytes().to_vec());
         ok
     }
 
@@ -187,10 +150,6 @@ impl HidOutputSink for MockHidSink {
     fn on_parse_error(&self, raw: &[u8]) {
         self.state.parse_errors.lock().unwrap().push(raw.to_vec());
     }
-
-    fn wake_notifier(&self) -> Option<Arc<WakeNotifier>> {
-        self.wake.clone()
-    }
 }
 
 fn wait_for_len<T>(m: &std::sync::Mutex<Vec<T>>, target: usize) {
@@ -207,13 +166,13 @@ fn failed_knob_send_resets_state_and_next_report_dispatches_immediately() {
     let dir = std::env::temp_dir().join(format!(
         "cprx-hid-unwedge-{}-{}",
         std::process::id(),
-        mono_us()
+        next_test_id()
     ));
     let sock_path = dir.join("hid.sock");
     let stop = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(WakeNotifier::new().unwrap());
-    let pulses = Arc::new(HidPulseQueue::new(Some(Arc::clone(&wake))));
-    let (sink, st) = MockHidSink::new(false, Some(Arc::clone(&wake)));
+    let pulses = Arc::new(HidPulseQueue::new(Arc::clone(&wake)));
+    let (sink, st) = MockHidSink::new(false);
 
     let handle = spawn_hid_bridge(
         &sock_path,
@@ -249,13 +208,16 @@ fn failed_knob_send_resets_state_and_next_report_dispatches_immediately() {
 
 #[test]
 fn malformed_hid_datagrams_invoke_parse_error_hook() {
-    let dir =
-        std::env::temp_dir().join(format!("cprx-hid-bad-{}-{}", std::process::id(), mono_us()));
+    let dir = std::env::temp_dir().join(format!(
+        "cprx-hid-bad-{}-{}",
+        std::process::id(),
+        next_test_id()
+    ));
     let sock_path = dir.join("hid.sock");
     let stop = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(WakeNotifier::new().unwrap());
-    let pulses = Arc::new(HidPulseQueue::new(Some(Arc::clone(&wake))));
-    let (sink, st) = MockHidSink::new(true, Some(Arc::clone(&wake)));
+    let pulses = Arc::new(HidPulseQueue::new(Arc::clone(&wake)));
+    let (sink, st) = MockHidSink::new(true);
 
     let handle = spawn_hid_bridge(
         &sock_path,
@@ -297,13 +259,13 @@ fn hid_bridge_flushes_pre_up_move_before_up_on_touch_flick() {
     let dir = std::env::temp_dir().join(format!(
         "cprx-hid-flick-{}-{}",
         std::process::id(),
-        mono_us()
+        next_test_id()
     ));
     let sock_path = dir.join("hid.sock");
     let stop = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(WakeNotifier::new().unwrap());
-    let pulses = Arc::new(HidPulseQueue::new(Some(Arc::clone(&wake))));
-    let (sink, st) = MockHidSink::new(true, Some(Arc::clone(&wake)));
+    let pulses = Arc::new(HidPulseQueue::new(Arc::clone(&wake)));
+    let (sink, st) = MockHidSink::new(true);
 
     let handle = spawn_hid_bridge(
         &sock_path,
@@ -350,13 +312,13 @@ fn knob_bridge_forwards_signed_wheel_delta_before_buttons_and_drops_noop() {
     let dir = std::env::temp_dir().join(format!(
         "cprx-hid-pipe-{}-{}",
         std::process::id(),
-        mono_us()
+        next_test_id()
     ));
     let sock_path = dir.join("hid.sock");
     let stop = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(WakeNotifier::new().unwrap());
-    let pulses = Arc::new(HidPulseQueue::new(Some(Arc::clone(&wake))));
-    let (sink, st) = MockHidSink::new(true, Some(Arc::clone(&wake)));
+    let pulses = Arc::new(HidPulseQueue::new(Arc::clone(&wake)));
+    let (sink, st) = MockHidSink::new(true);
 
     let handle = spawn_hid_bridge(
         &sock_path,
@@ -404,13 +366,13 @@ fn pulse_queue_serializes_double_tap_and_wakes_immediately_on_shutdown() {
     let dir = std::env::temp_dir().join(format!(
         "cprx-hid-pulse-{}-{}",
         std::process::id(),
-        mono_us()
+        next_test_id()
     ));
     let sock_path = dir.join("hid.sock");
     let stop = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(WakeNotifier::new().unwrap());
-    let pulses = Arc::new(HidPulseQueue::new(Some(Arc::clone(&wake))));
-    let (sink, st) = MockHidSink::new(true, Some(Arc::clone(&wake)));
+    let pulses = Arc::new(HidPulseQueue::new(Arc::clone(&wake)));
+    let (sink, st) = MockHidSink::new(true);
 
     let handle = spawn_hid_bridge(
         &sock_path,
@@ -504,13 +466,16 @@ fn pulse_queue_serializes_double_tap_and_wakes_immediately_on_shutdown() {
 
 #[test]
 fn session_reset_preserves_post_reset_pulse_and_resets_local_knob_state() {
-    let dir =
-        std::env::temp_dir().join(format!("cprx-hid-rst-{}-{}", std::process::id(), mono_us()));
+    let dir = std::env::temp_dir().join(format!(
+        "cprx-hid-rst-{}-{}",
+        std::process::id(),
+        next_test_id()
+    ));
     let sock_path = dir.join("hid.sock");
     let stop = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(WakeNotifier::new().unwrap());
-    let pulses = Arc::new(HidPulseQueue::new(Some(Arc::clone(&wake))));
-    let (sink, st) = MockHidSink::new(true, Some(Arc::clone(&wake)));
+    let pulses = Arc::new(HidPulseQueue::new(Arc::clone(&wake)));
+    let (sink, st) = MockHidSink::new(true);
 
     let handle = spawn_hid_bridge(
         &sock_path,
@@ -624,15 +589,10 @@ struct GatedTouchSink {
     reports: CapturedTouchReports,
     gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
     entered: Arc<(std::sync::Mutex<usize>, std::sync::Condvar)>,
-    wake: Arc<WakeNotifier>,
 }
 
 impl HidOutputSink for GatedTouchSink {
-    fn send_touch_report(&self, report: &[u8]) -> bool {
-        self.reports.lock().unwrap().push((report.to_vec(), false));
-        true
-    }
-    fn send_touch_report_ex(&self, report: &TouchReport) -> bool {
+    fn send_touch_report(&self, report: &TouchReport) -> bool {
         self.reports
             .lock()
             .unwrap()
@@ -653,9 +613,6 @@ impl HidOutputSink for GatedTouchSink {
     fn take_session_reset(&self) -> bool {
         false
     }
-    fn wake_notifier(&self) -> Option<Arc<WakeNotifier>> {
-        Some(Arc::clone(&self.wake))
-    }
 }
 
 #[test]
@@ -663,12 +620,12 @@ fn hid_bridge_coalesces_burst_mid_drags_and_preserves_edges_and_pre_up() {
     let dir = std::env::temp_dir().join(format!(
         "cprx-hid-coal-{}-{}",
         std::process::id(),
-        mono_us()
+        next_test_id()
     ));
     let sock_path = dir.join("hid.sock");
     let stop = Arc::new(AtomicBool::new(false));
     let wake = Arc::new(WakeNotifier::new().unwrap());
-    let pulses = Arc::new(HidPulseQueue::new(Some(Arc::clone(&wake))));
+    let pulses = Arc::new(HidPulseQueue::new(Arc::clone(&wake)));
     let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
     let gate = Arc::new((std::sync::Mutex::new(true), std::sync::Condvar::new()));
     let entered = Arc::new((std::sync::Mutex::new(0usize), std::sync::Condvar::new()));
@@ -676,7 +633,6 @@ fn hid_bridge_coalesces_burst_mid_drags_and_preserves_edges_and_pre_up() {
         reports: Arc::clone(&reports),
         gate: Arc::clone(&gate),
         entered: Arc::clone(&entered),
-        wake: Arc::clone(&wake),
     };
 
     let handle = spawn_hid_bridge(

@@ -327,13 +327,7 @@ impl MainAudioHoldGuard {
         self.last_retake_at = None;
     }
 
-    pub(super) fn arm_from_info(&mut self) {
-        self.retake_count = 0;
-        self.last_retake_at = None;
-        self.borrow_depth = self.borrow_depth.saturating_add(1);
-    }
-
-    pub(super) fn arm_borrowed(&mut self) {
+    pub(super) fn arm_borrow(&mut self) {
         self.retake_count = 0;
         self.last_retake_at = None;
         self.borrow_depth = self.borrow_depth.saturating_add(1);

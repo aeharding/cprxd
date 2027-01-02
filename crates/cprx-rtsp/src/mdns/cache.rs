@@ -5,6 +5,7 @@ use super::wire::read_dns_name;
 use super::{
     CARPLAY_CTRL_SERVICE, CarPlayCtrlPeer, TYPE_A, TYPE_AAAA, TYPE_PTR, TYPE_SRV, TYPE_TXT,
 };
+use cprx_os::socket::normalize_ip;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// Returns `true` if `ip` is reachable on the local CarPlay Wi-Fi AP link.
@@ -34,13 +35,6 @@ pub fn is_usable_ap_peer_ip(ip: IpAddr, local_ipv4: Option<(Ipv4Addr, Ipv4Addr)>
                 true
             }
         }
-    }
-}
-
-fn normalize_peer_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
-        other => other,
     }
 }
 
@@ -213,6 +207,7 @@ impl MdnsPeerCache {
     }
 
     /// Wipes all cached SRV and A/AAAA peer records (e.g. on disconnect, forget, or phone switch).
+    #[cfg(target_os = "linux")]
     pub fn clear(&mut self) {
         self.host_addrs.clear();
         self.srv_records.clear();
@@ -261,7 +256,7 @@ impl MdnsPeerCache {
 
     fn build_peer_addrs(&self, cached: &[IpAddr], sender_ip: Option<IpAddr>) -> Vec<IpAddr> {
         let mut out = Vec::with_capacity(cached.len() + 1);
-        if let Some(sip) = sender_ip.map(normalize_peer_ip)
+        if let Some(sip) = sender_ip.map(normalize_ip)
             && is_usable_ap_peer_ip(sip, self.local_ipv4)
         {
             out.push(sip);

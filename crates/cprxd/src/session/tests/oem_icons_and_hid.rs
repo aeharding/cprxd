@@ -4,7 +4,6 @@
 use super::{make_test_state, make_test_state_with};
 use crate::ipc::{CarPlayHidAction, ContinuityCommand, ContinuityEvent, OemIconDescriptor};
 use crate::log;
-use crate::oem_icons::png_crc32;
 use crate::session::continuity_cmd::apply_host_screen_timesync_update;
 use crate::session::hid_sink::{
     dispatch_continuity_hid, format_send_hid_detail, send_knob_with_boost, send_pulse_step_to_tx,
@@ -14,7 +13,9 @@ use crate::session::{DaemonRtspCallbacks, HidBridgeSink, PairingStoreBtPeerCache
 use cprx_hid::descriptors::{HID_KNOB_UUID, HID_MEDIA_UUID, HID_TOUCH_UUID};
 use cprx_hid::hid_bridge::HidOutputSink;
 use cprx_hid::pulse::{HidPulseQueue, HidPulseStep};
+use cprx_hid::touch::{TouchConfig, TouchContact, TouchTracker};
 use cprx_iap2::bluez::BtPeerCache;
+use cprx_os::wake::WakeNotifier;
 use cprx_rtsp::bplist;
 use cprx_rtsp::events::ReverseEventSender;
 use cprx_rtsp::server::RtspCallbacks;
@@ -32,16 +33,16 @@ fn make_valid_png_with_idat(px: u32, payload_byte: u8) -> Vec<u8> {
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
     out.extend_from_slice(&13u32.to_be_bytes());
     out.extend_from_slice(&ihdr);
-    out.extend_from_slice(&png_crc32(&ihdr).to_be_bytes());
+    out.extend_from_slice(&crc32fast::hash(&ihdr).to_be_bytes());
 
     let idat = [b'I', b'D', b'A', b'T', 0x78, 0x9c, payload_byte, 0x00, 0x01];
     out.extend_from_slice(&((idat.len() - 4) as u32).to_be_bytes());
     out.extend_from_slice(&idat);
-    out.extend_from_slice(&png_crc32(&idat).to_be_bytes());
+    out.extend_from_slice(&crc32fast::hash(&idat).to_be_bytes());
 
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(b"IEND");
-    out.extend_from_slice(&png_crc32(b"IEND").to_be_bytes());
+    out.extend_from_slice(&crc32fast::hash(b"IEND").to_be_bytes());
     out
 }
 
@@ -53,7 +54,7 @@ fn make_plte_png(width: u32, height: u32) -> Vec<u8> {
         let mut crc_buf = Vec::with_capacity(4 + payload.len());
         crc_buf.extend_from_slice(tag);
         crc_buf.extend_from_slice(payload);
-        out.extend_from_slice(&png_crc32(&crc_buf).to_be_bytes());
+        out.extend_from_slice(&crc32fast::hash(&crc_buf).to_be_bytes());
     }
     let mut png = Vec::new();
     png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
@@ -78,10 +79,19 @@ fn hid_bridge_sink_returns_false_when_idle_and_logs_drops_and_parse_errors_rate_
     let sink = HidBridgeSink {
         state: Arc::clone(&st),
     };
-    assert!(sink.wake_notifier().is_some());
+    let mut tracker = TouchTracker::new(TouchConfig::default());
+    let touch_rep = tracker
+        .feed(&[TouchContact {
+            slot: 0,
+            down: true,
+            x: 10,
+            y: 20,
+        }])
+        .report
+        .unwrap();
 
     assert!(!sink.send_knob_report(&[0, 0, 0, 1]));
-    assert!(!sink.send_touch_report(&[1, 0, 0, 0, 0]));
+    assert!(!sink.send_touch_report(&touch_rep));
     assert!(!sink.send_knob_report(&[0, 0, 0, 2]));
     sink.on_parse_error(b"M keyframe\x00bad");
     sink.on_parse_error(b"T 1 999 240");
@@ -127,8 +137,8 @@ fn hid_bridge_sink_returns_false_when_idle_and_logs_drops_and_parse_errors_rate_
         "knob HID send must arm TimeSync radio keep-awake boost"
     );
 
-    assert!(tx.send_hid_report(HID_KNOB_UUID, &[0, 0, 0, 1]));
-    assert!(tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0, 0, 0, 0], true));
+    assert!(tx.send_hid_report_static(HID_KNOB_UUID, &[0, 0, 0, 1]));
+    assert!(tx.send_touch_hid_report_classified(HID_TOUCH_UUID, &[1, 0, 0, 0, 0], true, false));
     tx.close();
     let boost_closed = TimeSyncBoostHandle::new();
     assert!(!send_touch_with_boost(
@@ -149,8 +159,8 @@ fn hid_bridge_sink_returns_false_when_idle_and_logs_drops_and_parse_errors_rate_
         !boost_closed.is_boosted(Instant::now()),
         "closed event channel must not arm TimeSync boost"
     );
-    assert!(!tx.send_hid_report(HID_KNOB_UUID, &[0, 0, 0, 1]));
-    assert!(!tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0, 0, 0, 0], true));
+    assert!(!tx.send_hid_report_static(HID_KNOB_UUID, &[0, 0, 0, 1]));
+    assert!(!tx.send_touch_hid_report_classified(HID_TOUCH_UUID, &[1, 0, 0, 0, 0], true, false));
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -416,7 +426,7 @@ fn send_hid_and_disconnect_session_emit_always_on_life_logs() {
     log::set_verbose(false);
     assert_all_send_hid_detail_formats();
 
-    let pulses = HidPulseQueue::new(None);
+    let pulses = HidPulseQueue::new(Arc::new(WakeNotifier::new().unwrap()));
     let tx = ReverseEventSender::new();
     assert!(dispatch_continuity_hid(
         Some(tx.clone()),

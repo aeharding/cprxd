@@ -99,42 +99,39 @@ impl RouteGuidanceLogState {
     }
 }
 
+/// Simple monotonic cooldown rate-limiter shared by lifecycle log and handoff throttles.
+#[derive(Default)]
+pub(super) struct Cooldown(Mutex<Option<Instant>>);
+
+impl Cooldown {
+    pub(super) fn allow(&self, interval: Duration, default_on_poison: bool) -> bool {
+        self.0
+            .lock()
+            .map(|mut g| {
+                let allow = g.is_none_or(|t| t.elapsed() >= interval);
+                if allow {
+                    *g = Some(Instant::now());
+                }
+                allow
+            })
+            .unwrap_or(default_on_poison)
+    }
+}
+
 /// Encapsulates mode transition dedup, route-guidance wire-log throttling, and reconnect/handoff
 /// log rate limiters.
 #[derive(Default)]
 pub(super) struct SessionTelemetryState {
     last_logged_modes: Mutex<Option<WireModesState>>,
     route_guidance_log: Mutex<RouteGuidanceLogState>,
-    last_suppress_log: Mutex<Option<Instant>>,
-    last_detach_defer_log: Mutex<Option<Instant>>,
-    last_ctrl_bt_disc: Mutex<Option<Instant>>,
+    last_suppress_log: Cooldown,
+    last_detach_defer_log: Cooldown,
 }
 
 impl SessionTelemetryState {
     pub(super) fn allow_detach_defer_log(&self) -> bool {
         self.last_detach_defer_log
-            .lock()
-            .map(|mut g| {
-                let allow = g.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-                if allow {
-                    *g = Some(Instant::now());
-                }
-                allow
-            })
-            .unwrap_or(true)
-    }
-
-    pub(super) fn allow_ctrl_bt_disconnect(&self) -> bool {
-        self.last_ctrl_bt_disc
-            .lock()
-            .map(|mut last| {
-                let allow = last.is_none_or(|t| t.elapsed() >= Duration::from_secs(5));
-                if allow {
-                    *last = Some(Instant::now());
-                }
-                allow
-            })
-            .unwrap_or(false)
+            .allow(Duration::from_secs(1), true)
     }
 }
 
@@ -267,19 +264,11 @@ impl SharedRuntimeState {
     /// Emits a rate-limited (`>= 1 s`) `LIFE` telemetry line whenever an incoming RTSP/mDNS
     /// CarPlay auto-reconnect is refused during pairing mode or explicit user disconnect.
     pub fn log_reconnect_suppressed(&self, source: &str, peer: &str) {
-        let should_log = self
+        if self
             .telemetry
             .last_suppress_log
-            .lock()
-            .map(|mut g| {
-                let allow = g.is_none_or(|t| t.elapsed() >= Duration::from_secs(1));
-                if allow {
-                    *g = Some(Instant::now());
-                }
-                allow
-            })
-            .unwrap_or(true);
-        if should_log {
+            .allow(Duration::from_secs(1), true)
+        {
             if self.policy.is_bt_pairing() {
                 cprx_life!(
                     "PAIRING_MODE_SUPPRESS",

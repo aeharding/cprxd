@@ -5,7 +5,7 @@
 //! without spawning per-keypress OS threads, preventing rapid double-taps from interleaving as
 //! `down, down, up, up` and enabling deterministic `< 1 ms` shutdown.
 
-use crate::wake::WakeNotifier;
+use cprx_os::wake::WakeNotifier;
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -104,11 +104,11 @@ enum NextAction {
 /// Thread-safe FIFO synthetic HID pulse scheduler driven by `HidWorker`'s `poll`/`ppoll` loop.
 pub struct HidPulseQueue {
     inner: Mutex<PulseQueueInner>,
-    wake: Option<Arc<WakeNotifier>>,
+    wake: Arc<WakeNotifier>,
 }
 
 impl HidPulseQueue {
-    pub fn new(wake: Option<Arc<WakeNotifier>>) -> Self {
+    pub fn new(wake: Arc<WakeNotifier>) -> Self {
         Self {
             inner: Mutex::new(PulseQueueInner {
                 pending: VecDeque::new(),
@@ -117,6 +117,10 @@ impl HidPulseQueue {
             }),
             wake,
         }
+    }
+
+    pub fn wake(&self) -> &Arc<WakeNotifier> {
+        &self.wake
     }
 
     /// Enqueues one synthetic press-hold-release pulse and immediately wakes the HID worker.
@@ -132,9 +136,7 @@ impl HidPulseQueue {
             }
             inner.pending.push_back(spec);
         }
-        if let Some(ref w) = self.wake {
-            w.signal();
-        }
+        self.wake.signal();
         true
     }
 
@@ -261,9 +263,13 @@ mod tests {
         )
     }
 
+    fn test_queue() -> HidPulseQueue {
+        HidPulseQueue::new(Arc::new(WakeNotifier::new().unwrap()))
+    }
+
     #[test]
     fn rapid_double_tap_serializes_down_up_gap_down_up_in_strict_order() {
-        let q = HidPulseQueue::new(None);
+        let q = test_queue();
         let t0 = Instant::now();
         assert!(q.enqueue(media_pulse(0x03)));
         assert!(q.enqueue(media_pulse(0x04)));
@@ -329,7 +335,7 @@ mod tests {
 
     #[test]
     fn failed_down_aborts_pulse_and_reset_cancels_pending_up() {
-        let q = HidPulseQueue::new(None);
+        let q = test_queue();
         let t0 = Instant::now();
         assert!(q.enqueue(HidPulseSpec::siri(
             "siriVoicePulse",
@@ -367,7 +373,7 @@ mod tests {
 
     #[test]
     fn concurrent_reset_during_down_callback_prevents_holding_resurrection() {
-        let q = HidPulseQueue::new(None);
+        let q = test_queue();
         let t0 = Instant::now();
         assert!(q.enqueue(media_pulse(0x03)));
         assert!(q.enqueue(media_pulse(0x04)));
@@ -394,7 +400,7 @@ mod tests {
 
     #[test]
     fn enqueue_enforces_bounded_capacity() {
-        let q = HidPulseQueue::new(None);
+        let q = test_queue();
         for _ in 0..MAX_PENDING_PULSES {
             assert!(q.enqueue(media_pulse(0x03)));
         }

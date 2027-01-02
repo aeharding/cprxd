@@ -46,10 +46,6 @@ impl ConnectionPolicy {
         }
     }
 
-    pub fn clear_bt_call_active(&self) {
-        self.lock().bt_call_active = false;
-    }
-
     pub fn set_adapter_pairing(&self, active: bool, stop: &AtomicBool) -> Option<bool> {
         let now = Instant::now();
         let mut st = self.lock();

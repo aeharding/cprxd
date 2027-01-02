@@ -23,20 +23,7 @@ pub fn ntp_to_ns(ntp: u64) -> u64 {
         .saturating_add(rem_ns as u64)
 }
 
-pub fn now_mono_ns() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `&mut ts` points to valid writable `libc::timespec` storage on the stack.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    if rc == 0 && ts.tv_sec >= 0 {
-        return (ts.tv_sec as u64)
-            .saturating_mul(1_000_000_000)
-            .saturating_add(ts.tv_nsec.max(0) as u64);
-    }
-    0
-}
+pub use cprx_os::time::mono_ns as now_mono_ns;
 
 pub fn encode_timesync_request(t1_ntp: u64) -> [u8; TIMESYNC_PKT_LEN] {
     let mut pkt = [0u8; TIMESYNC_PKT_LEN];

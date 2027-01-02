@@ -2,12 +2,10 @@
 //! Live Linux mDNS responder thread and Netlink/UDP event loop.
 
 use super::cache::MdnsPeerCache;
-use super::control::{MdnsControl, wait_for_initial_iface};
+use super::control::{MdnsControl, MdnsPendingAction, wait_for_initial_iface};
 use super::discovery::{
-    MDNS_BOOST_WINDOW, MdnsDiscoveryState, MdnsSocketAction, MdnsSocketFlags,
-    format_mdns_trace_neigh_active, format_mdns_trace_rx_ctrl_peer, format_mdns_trace_rx_query,
-    format_mdns_trace_trigger, format_mdns_trace_tx, mdns_addr_refresh_interval,
-    mdns_poll_timeout_ms, plan_mdns_iface_refresh,
+    MdnsDiscoveryState, MdnsSocketAction, mdns_addr_refresh_interval, mdns_next_poll_timeout_ms,
+    plan_mdns_iface_refresh,
 };
 use super::netlink::NetlinkRouteWake;
 use super::sockets::{
@@ -22,6 +20,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+
+const REANNOUNCE_INTERVAL: Duration = Duration::from_secs(30);
+const SEND_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
 
 type TraceCallback = Arc<Mutex<Box<dyn FnMut(&str) + Send>>>;
 
@@ -41,6 +42,7 @@ struct ResponderRuntime<FAnn, FPeer, FIdle> {
     peer_cache: MdnsPeerCache,
     last_reannounce: Instant,
     last_addr_refresh: Instant,
+    last_send_err_log: Option<Instant>,
     is_idle: FIdle,
     on_announced: FAnn,
     on_ctrl_peer: FPeer,
@@ -59,29 +61,58 @@ where
         }
     }
 
-    fn socket_flags(&self) -> MdnsSocketFlags {
-        MdnsSocketFlags {
-            v4: self.sock_v4.is_some(),
-            v6: self.sock_v6.is_some(),
+    fn trace_tx(&mut self, idle: bool, kind: &str, announce: bool, query: bool) {
+        if self.sched.allow_trace(idle) {
+            self.trace(&format!(
+                "ev=tx kind={kind} announce={announce} query={query} v4={} v6={}",
+                self.sock_v4.is_some(),
+                self.sock_v6.is_some(),
+            ));
         }
     }
 
-    fn send_announce(&self, goodbye: bool) {
+    fn send_udp_checked(&mut self, is_v6: bool, pkt: &[u8], dst: SocketAddr) {
+        let res = if is_v6 {
+            self.sock_v6.as_ref().map(|s| s.send_to(pkt, dst))
+        } else {
+            self.sock_v4.as_ref().map(|s| s.send_to(pkt, dst))
+        };
+        if let Some(Err(e)) = res {
+            self.log_send_err(if is_v6 { "v6" } else { "v4" }, dst, &e);
+        }
+    }
+
+    fn send_announce(&mut self, goodbye: bool) {
         let pkt = build_airplay_response(&self.cfg, self.cur_ipv4, self.cur_ipv6, goodbye);
-        if let Some(ref s) = self.sock_v6 {
-            let _ = s.send_to(&pkt, self.mcast_v6);
+        let dst6 = self.mcast_v6;
+        let dst4 = self.mcast_v4;
+        self.send_udp_checked(true, &pkt, dst6);
+        self.send_udp_checked(false, &pkt, dst4);
+    }
+
+    fn send_ctrl_query(&mut self) {
+        let dst6 = self.mcast_v6;
+        let dst4 = self.mcast_v4;
+        if let Some(ref s) = self.sock_v6
+            && let Err(e) = s.send_to(&self.query_pkt, dst6)
+        {
+            self.log_send_err("v6", dst6, &e);
         }
-        if let Some(ref s) = self.sock_v4 {
-            let _ = s.send_to(&pkt, self.mcast_v4);
+        if let Some(ref s) = self.sock_v4
+            && let Err(e) = s.send_to(&self.query_pkt, dst4)
+        {
+            self.log_send_err("v4", dst4, &e);
         }
     }
 
-    fn send_ctrl_query(&self) {
-        if let Some(ref s) = self.sock_v6 {
-            let _ = s.send_to(&self.query_pkt, self.mcast_v6);
-        }
-        if let Some(ref s) = self.sock_v4 {
-            let _ = s.send_to(&self.query_pkt, self.mcast_v4);
+    fn log_send_err(&mut self, ver: &str, dst: SocketAddr, err: &std::io::Error) {
+        let now = Instant::now();
+        if self
+            .last_send_err_log
+            .is_none_or(|t| now.saturating_duration_since(t) >= SEND_ERR_LOG_INTERVAL)
+        {
+            self.last_send_err_log = Some(now);
+            self.trace(&format!("ev=send_err ver={ver} dst={dst} err={err}"));
         }
     }
 
@@ -90,63 +121,60 @@ where
     }
 
     fn handle_control_flags(&mut self, now: Instant) {
-        if self.ctl.take_clear_cache() {
+        let (clear_cache, action) = self.ctl.take_actions(now);
+        if clear_cache {
             self.peer_cache.clear();
             self.sched.on_clear_cache();
         }
-        if self.ctl.take_goodbye() {
-            self.sched.on_goodbye();
-            self.send_announce(true);
-        }
-        if self.ctl.take_trigger() {
-            self.ctl.with_boost_until(|g| {
-                let min_until = now + MDNS_BOOST_WINDOW;
-                if g.is_none_or(|u| u < min_until) {
-                    *g = Some(min_until);
-                }
-            });
-            let idle = (self.is_idle)();
-            let fire = self.sched.on_trigger(now, idle);
-            if self.sched.allow_trace(idle) {
-                let sf = self.socket_flags();
-                self.trace(&format_mdns_trace_trigger(sf.v4, sf.v6));
+        match action {
+            MdnsPendingAction::None => {}
+            MdnsPendingAction::Goodbye => {
+                self.sched.on_goodbye();
+                self.send_announce(true);
             }
-            if fire {
-                self.send_announce(false);
-                self.send_ctrl_query();
+            MdnsPendingAction::Trigger => {
+                let idle = (self.is_idle)();
+                let fire = self.sched.on_trigger(now, idle);
                 if self.sched.allow_trace(idle) {
-                    self.trace(&format_mdns_trace_tx(
-                        "trigger",
-                        true,
-                        true,
-                        self.socket_flags(),
+                    self.trace(&format!(
+                        "ev=trigger v4={} v6={}",
+                        self.sock_v4.is_some(),
+                        self.sock_v6.is_some(),
                     ));
                 }
+                if fire {
+                    self.send_announce(false);
+                    self.send_ctrl_query();
+                    self.trace_tx(idle, "trigger", true, true);
+                }
             }
-        } else if self.ctl.take_refresh_query() {
-            let idle = (self.is_idle)();
-            if self.sched.on_stale_peer_refresh(now, idle) {
-                self.send_ctrl_query();
-                if self.sched.allow_trace(idle) {
-                    self.trace(&format_mdns_trace_tx(
-                        "stale_refresh",
-                        false,
-                        true,
-                        self.socket_flags(),
-                    ));
+            MdnsPendingAction::RefreshQuery => {
+                let idle = (self.is_idle)();
+                if self.sched.on_stale_peer_refresh(now, idle) {
+                    self.send_ctrl_query();
+                    self.trace_tx(idle, "stale_refresh", false, true);
                 }
             }
         }
     }
 
     fn poll_sockets(&self, now: Instant) -> libc::c_short {
+        let idle = (self.is_idle)();
         let boosted = self.is_boosted(now);
+        let periodic_delay = self.sched.next_periodic_delay(now, idle, boosted);
+        let refresh_iv = mdns_addr_refresh_interval(self.cur_ipv4.is_some());
+        let addr_refresh_delay =
+            refresh_iv.saturating_sub(now.saturating_duration_since(self.last_addr_refresh));
+        let reannounce_delay = idle.then(|| {
+            REANNOUNCE_INTERVAL.saturating_sub(now.saturating_duration_since(self.last_reannounce))
+        });
         let poll_ms =
-            mdns_poll_timeout_ms(self.cur_ipv4.is_some(), boosted, (self.is_idle)()) as libc::c_int;
+            mdns_next_poll_timeout_ms(periodic_delay, addr_refresh_delay, reannounce_delay);
         poll_mdns_and_netlink(
-            self.sock_v6.as_ref().map(|s| s.as_raw_fd()).unwrap_or(-1),
-            self.sock_v4.as_ref().map(|s| s.as_raw_fd()).unwrap_or(-1),
-            self.nl_sock.as_ref().map(|s| s.0).unwrap_or(-1),
+            self.sock_v6.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            self.sock_v4.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+            self.nl_sock.as_ref().map_or(-1, OwnedNlFd::as_raw_fd),
+            self.ctl.wake_fd(),
             poll_ms,
         )
     }
@@ -166,19 +194,16 @@ where
                 .ctl
                 .with_boost_until(|g| self.sched.on_neighbor_active_outcome(now_nl, idle, g));
             if self.sched.allow_trace(idle) {
-                self.trace(&format_mdns_trace_neigh_active(outcome));
+                self.trace(&format!(
+                    "ev=neigh_active fired={} reason={}",
+                    outcome.fired(),
+                    outcome.reason()
+                ));
             }
             if outcome.fired() {
                 self.send_announce(false);
                 self.send_ctrl_query();
-                if self.sched.allow_trace(idle) {
-                    self.trace(&format_mdns_trace_tx(
-                        "neigh",
-                        true,
-                        true,
-                        self.socket_flags(),
-                    ));
-                }
+                self.trace_tx(idle, "neigh", true, true);
             }
         }
         nl_wake
@@ -205,14 +230,7 @@ where
                     let resp =
                         build_airplay_response(&self.cfg, self.cur_ipv4, self.cur_ipv6, false);
                     let dst = if want_uc { peer } else { mcast_dst };
-                    let sock = if is_v6 {
-                        self.sock_v6.as_ref()
-                    } else {
-                        self.sock_v4.as_ref()
-                    };
-                    if let Some(s) = sock {
-                        let _ = s.send_to(&resp, dst);
-                    }
+                    self.send_udp_checked(is_v6, &resp, dst);
                     let arm_query_boost = self
                         .ctl
                         .with_boost_until(|g| self.sched.on_peer_query(Instant::now(), true, g));
@@ -220,15 +238,10 @@ where
                         self.send_ctrl_query();
                     }
                     if self.sched.allow_trace(true) {
-                        self.trace(&format_mdns_trace_rx_query(ver, want_uc));
+                        self.trace(&format!("ev=rx_query ver={ver} uc={want_uc}"));
                     }
-                    if arm_query_boost && self.sched.allow_trace(true) {
-                        self.trace(&format_mdns_trace_tx(
-                            "query_boost",
-                            false,
-                            true,
-                            self.socket_flags(),
-                        ));
+                    if arm_query_boost {
+                        self.trace_tx(true, "query_boost", false, true);
                     }
                 }
             } else if let Some(ctrl) = self.peer_cache.ingest(pkt, Some(peer.ip())) {
@@ -240,11 +253,10 @@ where
                     self.send_announce(false);
                 }
                 if self.sched.allow_trace(idle) {
-                    self.trace(&format_mdns_trace_rx_ctrl_peer(
-                        ver,
+                    self.trace(&format!(
+                        "ev=rx_ctrl_peer ver={ver} port={} addrs={} announced={do_announce}",
                         ctrl.port,
-                        ctrl.addrs.len(),
-                        do_announce,
+                        ctrl.addrs.len()
                     ));
                 }
                 (self.on_ctrl_peer)(ctrl);
@@ -259,10 +271,28 @@ where
         }
         self.last_addr_refresh = Instant::now();
         let fresh = query_iface(&self.cfg.iface);
+        let trace_v4 = Arc::clone(&self.on_trace);
+        let trace_v6 = Arc::clone(&self.on_trace);
         self.apply_iface_refresh(
             fresh,
-            |iface, idx, v4| bind_mdns_v4(iface, idx, v4).ok(),
-            |iface, idx| bind_mdns_v6(iface, idx).ok(),
+            |iface, idx, v4| match bind_mdns_v4(iface, idx, v4) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    if let Ok(mut cb) = trace_v4.lock() {
+                        cb(&format!("ev=bind_err ver=v4 iface={iface} err={e}"));
+                    }
+                    None
+                }
+            },
+            |iface, idx| match bind_mdns_v6(iface, idx) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    if let Ok(mut cb) = trace_v6.lock() {
+                        cb(&format!("ev=bind_err ver=v6 iface={iface} err={e}"));
+                    }
+                    None
+                }
+            },
         );
     }
 
@@ -326,14 +356,7 @@ where
         if (self.is_idle)() {
             self.send_announce(false);
             self.send_ctrl_query();
-            if self.sched.allow_trace(true) {
-                self.trace(&format_mdns_trace_tx(
-                    "init",
-                    true,
-                    true,
-                    self.socket_flags(),
-                ));
-            }
+            self.trace_tx(true, "init", true, true);
         }
         (self.on_announced)(&fresh);
     }
@@ -349,17 +372,15 @@ where
         if action.send_ctrl_query {
             self.send_ctrl_query();
         }
-        if let Some(kind) = action.kind.as_trace_kind()
-            && self.sched.allow_trace(idle_tick)
-        {
-            self.trace(&format_mdns_trace_tx(
+        if let Some(kind) = action.kind.as_trace_kind() {
+            self.trace_tx(
+                idle_tick,
                 kind,
                 action.send_announce,
                 action.send_ctrl_query,
-                self.socket_flags(),
-            ));
+            );
         }
-        if self.last_reannounce.elapsed() >= Duration::from_secs(30) {
+        if self.last_reannounce.elapsed() >= REANNOUNCE_INTERVAL {
             self.last_reannounce = Instant::now();
             if (self.is_idle)() {
                 self.send_announce(false);
@@ -399,8 +420,33 @@ where
             let cur_if_index = info.if_index;
             let cur_ipv4 = info.ipv4;
             let cur_ipv6 = info.ipv6_link_local;
-            let sock_v6 = cur_ipv6.and_then(|_| bind_mdns_v6(&cfg.iface, cur_if_index).ok());
-            let sock_v4 = cur_ipv4.and_then(|v4| bind_mdns_v4(&cfg.iface, cur_if_index, v4).ok());
+            let log_init_err = |msg: &str| {
+                if let Ok(mut cb) = trace_cb.lock() {
+                    cb(msg);
+                }
+            };
+            let sock_v6 = cur_ipv6.and_then(|_| match bind_mdns_v6(&cfg.iface, cur_if_index) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    log_init_err(&format!("ev=bind_err ver=v6 iface={} err={e}", cfg.iface));
+                    None
+                }
+            });
+            let sock_v4 =
+                cur_ipv4.and_then(|v4| match bind_mdns_v4(&cfg.iface, cur_if_index, v4) {
+                    Ok(s) => Some(s),
+                    Err(e) => {
+                        log_init_err(&format!("ev=bind_err ver=v4 iface={} err={e}", cfg.iface));
+                        None
+                    }
+                });
+            let nl_sock = match open_netlink_route_monitor() {
+                Ok(nl) => Some(nl),
+                Err(e) => {
+                    log_init_err(&format!("ev=netlink_err err={e}"));
+                    None
+                }
+            };
             let mut peer_cache = MdnsPeerCache::default();
             peer_cache.set_local_ipv4(info.ipv4_subnet());
 
@@ -421,11 +467,12 @@ where
                     cur_if_index,
                 )),
                 query_pkt: build_carplay_ctrl_query(),
-                nl_sock: open_netlink_route_monitor(),
+                nl_sock,
                 sched: MdnsDiscoveryState::new(now),
                 peer_cache,
                 last_reannounce: now,
                 last_addr_refresh: now,
+                last_send_err_log: None,
                 is_idle,
                 on_announced,
                 on_ctrl_peer,
@@ -435,17 +482,22 @@ where
             if (rt.is_idle)() {
                 rt.send_announce(false);
                 rt.send_ctrl_query();
-                if rt.sched.allow_trace(true) {
-                    rt.trace(&format_mdns_trace_tx("init", true, true, rt.socket_flags()));
-                }
+                rt.trace_tx(true, "init", true, true);
             }
             (rt.on_announced)(&info);
 
             let mut buf = [0u8; 2048];
             while !stop.load(Ordering::Relaxed) {
+                rt.ctl.drain_wake();
                 let tick_now = Instant::now();
                 rt.handle_control_flags(tick_now);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let nl_revents = rt.poll_sockets(tick_now);
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 let nl_wake = rt.drain_netlink_and_handle_neighbor(nl_revents);
                 rt.drain_udp_packets(true, &mut buf);
                 rt.drain_udp_packets(false, &mut buf);
@@ -525,6 +577,7 @@ mod tests {
             peer_cache: MdnsPeerCache::default(),
             last_reannounce: now,
             last_addr_refresh: now,
+            last_send_err_log: None,
             is_idle: || false,
             on_announced: move |_: &IfaceNetInfo| {
                 announced_cb.fetch_add(1, Ordering::Relaxed);

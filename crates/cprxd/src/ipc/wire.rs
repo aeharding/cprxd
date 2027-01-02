@@ -190,6 +190,7 @@ pub enum ContinuityEvent {
     /// Normalized phone-time observation (`docs/IPC_V1.md` §3.4).
     /// `valid: true` carries `utc_ms` and optional offsets/uncertainty; `valid: false` signals
     /// source loss/teardown with payload fields omitted.
+    #[cfg_attr(not(any(feature = "sim", test)), allow(dead_code))]
     TimeObservation {
         source: TimeObservationSource,
         valid: bool,
@@ -209,6 +210,7 @@ fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
 
+#[cfg(test)]
 impl ContinuityEvent {
     pub fn time_observation_invalid(source: TimeObservationSource, observed_mono_ms: u64) -> Self {
         Self::TimeObservation {

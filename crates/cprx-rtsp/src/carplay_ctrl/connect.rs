@@ -10,7 +10,7 @@ use super::{CTRL_HAPPY_EYEBALLS_DELAY, build_connect_invite_http};
 use crate::rtsp_wire::{set_socket_qos, set_tcp_quickack};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, OwnedFd};
 use std::time::{Duration, Instant};
 
 pub(super) enum RaceConnectOutcome {
@@ -58,7 +58,7 @@ impl<'a> RaceLoopState<'a> {
         should_abort: &FAbort,
     ) -> Option<RaceConnectOutcome>
     where
-        FStart: FnMut(SocketAddr) -> Result<(RawFd, bool), InviteErr>,
+        FStart: FnMut(SocketAddr) -> Result<(OwnedFd, bool), InviteErr>,
         FAbort: Fn() -> bool,
     {
         while self.next_idx < self.batch.len()
@@ -139,7 +139,7 @@ fn check_ready_sockets(
             idx += 1;
             continue;
         }
-        let fd = pending[idx].fd;
+        let fd = pending[idx].fd.as_raw_fd();
         let addr = pending[idx].addr;
         let mut so_err: libc::c_int = 0;
         let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
@@ -155,13 +155,10 @@ fn check_ready_sockets(
             )
         };
         if grc == 0 && so_err == 0 && (revents & (libc::POLLERR | libc::POLLNVAL)) == 0 {
-            let mut winner = pending.remove(idx);
-            let win_fd = winner.fd;
-            winner.fd = -1; // transfer ownership to TcpStream
-            drop(winner);
+            let winner = pending.remove(idx);
             // Close all losing pending sockets immediately.
             pending.clear();
-            return Some((addr, finalize_connected_stream(win_fd)));
+            return Some((addr, finalize_connected_stream(winner.fd)));
         }
         let err_code = if grc != 0 {
             std::io::Error::last_os_error()
@@ -217,7 +214,7 @@ pub(super) fn connect_parallel_race_with<FStart, FAbort>(
     should_abort: &FAbort,
 ) -> RaceConnectOutcome
 where
-    FStart: FnMut(SocketAddr) -> Result<(RawFd, bool), InviteErr>,
+    FStart: FnMut(SocketAddr) -> Result<(OwnedFd, bool), InviteErr>,
     FAbort: Fn() -> bool,
 {
     let mut state = RaceLoopState::new(batch, timeout, stagger);
@@ -246,7 +243,7 @@ where
             .pending
             .iter()
             .map(|p| libc::pollfd {
-                fd: p.fd,
+                fd: p.fd.as_raw_fd(),
                 events: libc::POLLOUT,
                 revents: 0,
             })

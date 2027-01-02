@@ -51,7 +51,8 @@ pub(super) fn make_test_state_with(
         bt_mac_bytes: [2, 0x11, 0x22, 0x33, 0x44, 0x55],
         store,
         session_ctl: ActiveSessionControl::new(),
-    });
+    })
+    .unwrap();
     (dir, st, stop)
 }
 

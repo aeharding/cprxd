@@ -4,7 +4,7 @@
 
 use super::callbacks::{DisableBluetoothAction, RtspCallbacks};
 use super::control::{ActiveSessionControl, InboundMainAudioAction};
-use super::modes::WireModesState;
+use super::modes::{WireModesState, build_change_modes_plist};
 use crate::bplist::{self, Plist};
 use crate::events::{EventPriority, ReverseEventSender};
 use crate::rtsp_wire::{RtspRequest, SessionStopSignal};
@@ -44,6 +44,7 @@ impl WifiIap2Channel {
         cb: &dyn RtspCallbacks,
     ) {
         let Some(ctrl) = self.ctrl.as_mut() else {
+            cb.on_log_warn("WIFI_IAP2_DROP: Wi-Fi iAP2 control session disabled");
             return;
         };
         let mut link_guard = self.link.lock().unwrap_or_else(|p| p.into_inner());
@@ -189,16 +190,7 @@ fn handle_request_ui(ctx: &CommandContext<'_>) {
     if ctx.cb.oem_return_take_screen()
         && let Some(tx) = ctx.event_tx
     {
-        let take_screen = Plist::dict(vec![(
-            "resources",
-            Plist::Array(vec![Plist::dict(vec![
-                ("resourceID", Plist::UInt(1)),
-                ("transferType", Plist::UInt(1)),       // Take
-                ("transferPriority", Plist::UInt(500)), // UserInitiated
-                ("takeConstraint", Plist::UInt(100)),   // Anytime
-                ("borrowConstraint", Plist::UInt(100)),
-            ])]),
-        )]);
+        let take_screen = build_change_modes_plist(Some((1, 100, 100)), None, None, None, None);
         if !tx.send_command("changeModes", take_screen, EventPriority::Control) {
             ctx.cb
                 .on_log_warn("OEM_RETURN_TAKE_SCREEN_DROP: reverse event channel closed");
@@ -209,13 +201,22 @@ fn handle_request_ui(ctx: &CommandContext<'_>) {
 }
 
 fn handle_wifi_iap2_message(params: Option<&Plist>, ctx: &mut CommandContext<'_>) {
-    if let (Some(data), Some(tx), Some(mfi_prov)) = (
-        params.and_then(|p| p.get("data")).and_then(Plist::as_data),
-        ctx.event_tx.as_ref(),
-        ctx.mfi,
-    ) {
-        ctx.wifi_iap2.handle_message(data, tx, mfi_prov, ctx.cb);
-    }
+    let Some(data) = params.and_then(|p| p.get("data")).and_then(Plist::as_data) else {
+        ctx.cb
+            .on_log_warn("WIFI_IAP2_DROP: iAPSendMessage missing data payload");
+        return;
+    };
+    let Some(tx) = ctx.event_tx.as_ref() else {
+        ctx.cb
+            .on_log_warn("WIFI_IAP2_DROP: reverse event channel not ready");
+        return;
+    };
+    let Some(mfi_prov) = ctx.mfi else {
+        ctx.cb
+            .on_log_warn("WIFI_IAP2_DROP: MFi provider unavailable");
+        return;
+    };
+    ctx.wifi_iap2.handle_message(data, tx, mfi_prov, ctx.cb);
 }
 
 pub(super) fn handle_command(req: &RtspRequest, ctx: &mut CommandContext<'_>) -> Plist {
@@ -227,8 +228,15 @@ pub(super) fn handle_command_at(
     ctx: &mut CommandContext<'_>,
     now: Instant,
 ) -> Plist {
-    let Ok(pl) = bplist::decode(&req.body) else {
-        return status_ok();
+    let pl = match bplist::decode(&req.body) {
+        Ok(pl) => pl,
+        Err(e) => {
+            ctx.cb.on_log_warn(&format!(
+                "COMMAND_BPLIST_DECODE_ERR: len={} err={e}",
+                req.body.len()
+            ));
+            return status_ok();
+        }
     };
     let cmd_type = pl.get("type").and_then(Plist::as_str).unwrap_or("");
     let params = pl.get("params");

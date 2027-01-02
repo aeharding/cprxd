@@ -9,7 +9,12 @@ use std::borrow::Cow;
 impl ReverseEventSender {
     /// Queues a reverse-event `POST /command` onto the open channel. Returns `false` if closed.
     #[must_use]
-    pub fn send_command(&self, cmd_type: &str, params: Plist, priority: EventPriority) -> bool {
+    pub fn send_command(
+        &self,
+        cmd_type: impl Into<Cow<'static, str>>,
+        params: Plist,
+        priority: EventPriority,
+    ) -> bool {
         let kind = if priority == EventPriority::Hid {
             EventCommandKind::OtherHid
         } else {
@@ -17,7 +22,7 @@ impl ReverseEventSender {
         };
         self.enqueue_non_touch(
             OutboundPayload::Command {
-                cmd_type: Cow::Owned(cmd_type.to_string()),
+                cmd_type: cmd_type.into(),
                 params,
             },
             priority,
@@ -25,17 +30,7 @@ impl ReverseEventSender {
         )
     }
 
-    /// Queues a generic `hidSendReport` onto the open reverse event channel. Returns `false` if closed.
-    #[must_use]
-    pub fn send_hid_report(&self, uuid: &str, report: &[u8]) -> bool {
-        self.enqueue_non_touch(
-            OutboundPayload::from_hid_report(Cow::Owned(uuid.to_string()), report),
-            EventPriority::Hid,
-            EventCommandKind::OtherHid,
-        )
-    }
-
-    /// Zero-allocation variant of [`Self::send_hid_report`] for static HID device UUID constants.
+    /// Zero-allocation generic `hidSendReport` enqueue for static HID device UUID constants.
     #[must_use]
     pub fn send_hid_report_static(&self, uuid: &'static str, report: &[u8]) -> bool {
         self.enqueue_non_touch(
@@ -45,25 +40,11 @@ impl ReverseEventSender {
         )
     }
 
-    /// Queues a rotary knob `hidSendReport` onto the open reverse event channel with
-    /// 1-in-flight pacing and signed relative delta coalescing for pure rotary turns.
-    #[must_use]
-    pub fn send_knob_hid_report(&self, uuid: &str, report: &[u8]) -> bool {
-        self.enqueue_knob(Cow::Owned(uuid.to_string()), report)
-    }
-
-    /// Zero-allocation variant of [`Self::send_knob_hid_report`] for static HID UUID constants.
+    /// Zero-allocation rotary knob `hidSendReport` enqueue with 1-in-flight pacing and
+    /// signed relative delta coalescing for pure rotary turns.
     #[must_use]
     pub fn send_knob_hid_report_static(&self, uuid: &'static str, report: &[u8]) -> bool {
         self.enqueue_knob(Cow::Borrowed(uuid), report)
-    }
-
-    /// Sends a touch HID report (5B single-touch or 24B 4-slot multi-touch), optionally coalescing
-    /// back-to-back moves that preserve the exact same tip-switch contact bitmask.
-    /// Returns `false` if the reverse event channel is closed.
-    #[must_use]
-    pub fn send_touch_hid_report(&self, uuid: &str, report: &[u8], coalesce: bool) -> bool {
-        self.enqueue_touch(Cow::Owned(uuid.to_string()), report, coalesce, false)
     }
 
     /// Zero-allocation touch HID report enqueue with explicit edge override (e.g. `force_edge = true`

@@ -95,6 +95,7 @@ fn ctrl_inviter_respects_suppression_clear_peers_and_handshake_pause() {
     );
 
     stop.store(true, Ordering::SeqCst);
+    inviter.signal_wake();
 }
 
 #[test]
@@ -147,6 +148,7 @@ fn ctrl_inviter_recovers_immediately_when_peer_updates_port_and_replaces_dead_ad
     );
 
     stop.store(true, Ordering::SeqCst);
+    inviter.signal_wake();
 }
 
 #[test]
@@ -208,6 +210,7 @@ fn ctrl_inviter_fails_over_to_ipv4_and_suppresses_duplicate_invite_after_200_ok(
     );
 
     stop.store(true, Ordering::SeqCst);
+    inviter.signal_wake();
 }
 
 #[test]
@@ -254,6 +257,7 @@ fn ctrl_inviter_completes_slow_power_save_peer_without_premature_abort() {
     }
 
     stop.store(true, Ordering::SeqCst);
+    inviter.signal_wake();
     let _ = srv.join();
 
     assert_eq!(hits.load(Ordering::SeqCst), 1);
@@ -360,6 +364,7 @@ fn stale_port_econnrefused_evicts_immediately_triggers_single_browse_and_recover
     assert_eq!(live_hits.load(Ordering::SeqCst), 1);
 
     stop.store(true, Ordering::SeqCst);
+    inviter.signal_wake();
     let _ = srv.join();
 
     let captured = events.lock().unwrap();

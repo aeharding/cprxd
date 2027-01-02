@@ -1,38 +1,25 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Thread-safe outbound Continuity event queue backed by a pollable wakeup notifier.
 
-use crate::cprx_err;
 use crate::ipc::ContinuityEvent;
-use cprx_hid::wake::WakeNotifier;
+use cprx_os::wake::WakeNotifier;
 use std::collections::VecDeque;
+use std::io;
 use std::sync::{Arc, Mutex};
 
 /// Thread-safe outbound Continuity event queue flushed by the event-driven Control IPC thread.
 #[derive(Clone)]
 pub struct ContinuityOutbox {
     queue: Arc<Mutex<VecDeque<ContinuityEvent>>>,
-    wake: Option<Arc<WakeNotifier>>,
-}
-
-impl Default for ContinuityOutbox {
-    fn default() -> Self {
-        Self::new()
-    }
+    wake: Arc<WakeNotifier>,
 }
 
 impl ContinuityOutbox {
-    pub fn new() -> Self {
-        let wake = match WakeNotifier::new() {
-            Ok(w) => Some(Arc::new(w)),
-            Err(e) => {
-                cprx_err!("ContinuityOutbox WakeNotifier init failed (falling back to poll): {e}");
-                None
-            }
-        };
-        Self {
+    pub fn new() -> io::Result<Self> {
+        Ok(Self {
             queue: Arc::new(Mutex::new(VecDeque::new())),
-            wake,
-        }
+            wake: Arc::new(WakeNotifier::new()?),
+        })
     }
 
     pub fn push(&self, evt: ContinuityEvent) {
@@ -42,9 +29,7 @@ impl ContinuityOutbox {
             }
             q.push_back(evt);
         }
-        if let Some(ref w) = self.wake {
-            w.signal();
-        }
+        self.wake.signal();
     }
 
     pub fn drain_all(&self) -> Vec<ContinuityEvent> {
@@ -58,13 +43,11 @@ impl ContinuityOutbox {
         self.queue.lock().map(|q| q.is_empty()).unwrap_or(true)
     }
 
-    pub fn wake_notifier(&self) -> Option<Arc<WakeNotifier>> {
-        self.wake.clone()
+    pub fn wake_notifier(&self) -> Arc<WakeNotifier> {
+        Arc::clone(&self.wake)
     }
 
     pub fn signal_wake(&self) {
-        if let Some(ref w) = self.wake {
-            w.signal();
-        }
+        self.wake.signal();
     }
 }

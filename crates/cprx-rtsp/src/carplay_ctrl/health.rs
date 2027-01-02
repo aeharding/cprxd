@@ -114,11 +114,11 @@ impl PeerIpHealthMap {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) enum AddrFamilyRank {
-    Ipv4,
-    Ipv6LinkLocal,
-    Ipv6Loopback,
+    Ipv4 = 0,
+    Ipv6LinkLocal = 1,
+    Ipv6Loopback = 2,
 }
 
 pub(super) fn classify_usable_addr(
@@ -152,15 +152,9 @@ fn order_addrs_by_health(
     mut health_of: impl FnMut(IpAddr) -> Option<PeerIpHealth>,
 ) -> Vec<SocketAddr> {
     let mut seen: Vec<IpAddr> = Vec::with_capacity(peer.addrs.len());
-    let mut preferred = Vec::new();
-    let mut fresh_v4 = Vec::new();
-    let mut fresh_ll = Vec::new();
-    let mut fresh_lo = Vec::new();
-    let mut demoted_v4 = Vec::new();
-    let mut demoted_ll = Vec::new();
-    let mut demoted_lo = Vec::new();
+    let mut ranked: Vec<((u8, u8, usize), SocketAddr)> = Vec::with_capacity(peer.addrs.len());
 
-    for &ip in &peer.addrs {
+    for (orig_idx, &ip) in peer.addrs.iter().enumerate() {
         if seen.contains(&ip) {
             continue;
         }
@@ -172,36 +166,24 @@ fn order_addrs_by_health(
         let Some((family_rank, sa)) = classify_usable_addr(ip, peer.port, if_index) else {
             continue;
         };
-        match (health, family_rank) {
-            (Some(PeerIpHealth::Preferred), _) => preferred.push(sa),
-            (None, AddrFamilyRank::Ipv4) => fresh_v4.push(sa),
-            (None, AddrFamilyRank::Ipv6LinkLocal) => fresh_ll.push(sa),
-            (None, AddrFamilyRank::Ipv6Loopback) => fresh_lo.push(sa),
-            (Some(PeerIpHealth::Demoted), AddrFamilyRank::Ipv4) => demoted_v4.push(sa),
-            (Some(PeerIpHealth::Demoted), AddrFamilyRank::Ipv6LinkLocal) => demoted_ll.push(sa),
-            (Some(PeerIpHealth::Demoted), AddrFamilyRank::Ipv6Loopback) => demoted_lo.push(sa),
-            (Some(PeerIpHealth::Unreachable | PeerIpHealth::Refused), _) => {}
-        }
+        let (tier, fam) = match health {
+            Some(PeerIpHealth::Preferred) => (0u8, 0u8),
+            None => (1u8, family_rank as u8),
+            Some(PeerIpHealth::Demoted) => (2u8, family_rank as u8),
+            Some(PeerIpHealth::Unreachable | PeerIpHealth::Refused) => continue,
+        };
+        ranked.push(((tier, fam, orig_idx), sa));
     }
 
-    let mut out = Vec::with_capacity(seen.len());
-    out.extend(preferred);
-    out.extend(fresh_v4);
-    out.extend(fresh_ll);
-    out.extend(fresh_lo);
-    out.extend(demoted_v4);
-    out.extend(demoted_ll);
-    out.extend(demoted_lo);
-    out
+    ranked.sort_by_key(|(key, _)| *key);
+    ranked.into_iter().map(|(_, sa)| sa).collect()
 }
 
 /// Orders resolved peer IP addresses while preserving sticky `preferred_ip` (last `200 OK`),
 /// sticky `demoted_ips` (previously timed-out/failed candidates pushed strictly behind fresh
 /// candidates), and omitting `unreachable_ips` (`ENETUNREACH`/`EHOSTUNREACH` on this port).
-///
-/// Within each tier (fresh vs demoted), prefers IPv4 ahead of IPv6 `fe80::` link-local and IPv6
-/// loopback (tests), and drops non-link-local global/ULA IPv6 addresses.
-pub fn ordered_peer_addrs(
+#[cfg(test)]
+pub(crate) fn ordered_peer_addrs(
     peer: &CarPlayCtrlPeer,
     if_index: u32,
     preferred_ip: Option<IpAddr>,
@@ -221,11 +203,10 @@ pub fn ordered_peer_addrs(
     })
 }
 
-/// Orders resolved peer IP addresses: IPv4 first (so peer TimeSync replies carry WMM `AC_VO`
-/// markings and IPv4-only APs avoid `ENETUNREACH` probes), then IPv6 `fe80::` link-local, then
-/// IPv6 loopback (tests). Drops non-link-local global/ULA IPv6 addresses (which can leak from a
-/// phone's home-LAN cache and always fail with `ENETUNREACH`).
-pub fn prioritized_peer_addrs(peer: &CarPlayCtrlPeer, if_index: u32) -> Vec<SocketAddr> {
+/// Orders resolved peer IP addresses: IPv4 first, then IPv6 `fe80::` link-local, then IPv6
+/// loopback (tests), dropping non-link-local global/ULA IPv6 addresses.
+#[cfg(test)]
+pub(crate) fn prioritized_peer_addrs(peer: &CarPlayCtrlPeer, if_index: u32) -> Vec<SocketAddr> {
     ordered_peer_addrs(peer, if_index, None, &[], &[])
 }
 

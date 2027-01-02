@@ -231,14 +231,14 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         self.state.reset_route_guidance_log();
         self.state.mark_hid_session_reset();
         self.state.location.reset_for_new_session();
-        let live_out = self
+        let entered_live_coex = self
             .state
             .policy
             .on_session_live(session_id, &self.state.stop);
         self.state
             .drain_revoked_provisional_controllers("session_live_superseded");
         self.state.cancel_coex_watchdog();
-        if live_out.entered_live_coex {
+        if entered_live_coex {
             self.state.emit_radio_priority(true);
         }
         #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
@@ -346,7 +346,6 @@ impl RtspCallbacks for DaemonRtspCallbacks {
         if let Some(ctl) = self.state.bt_ctl() {
             ctl.set_wifi_carplay_active(false);
         }
-        self.state.clear_phone_time_on_session_end();
         if was_loc_active {
             self.state
                 .continuity_out

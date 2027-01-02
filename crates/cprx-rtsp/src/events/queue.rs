@@ -30,6 +30,7 @@ struct EventQueueState {
     last_touch_tip_mask: Option<u8>,
     last_knob_buttons: [u8; 3],
     closed: bool,
+    #[cfg(test)]
     connected: bool,
 }
 
@@ -49,6 +50,7 @@ impl EventQueueState {
             last_touch_tip_mask: None,
             last_knob_buttons: [0; 3],
             closed: false,
+            #[cfg(test)]
             connected: false,
         }
     }
@@ -118,7 +120,9 @@ impl EventQueueState {
 struct ReverseEventShared {
     queue: Mutex<EventQueueState>,
     cv: Condvar,
+    #[cfg(test)]
     hid_acks: AtomicU32,
+    #[cfg(test)]
     knob_acks: AtomicU32,
     coalesced_touch: AtomicU32,
     coalesced_knob: AtomicU32,
@@ -140,7 +144,9 @@ impl ReverseEventSender {
             shared: Arc::new(ReverseEventShared {
                 queue: Mutex::new(EventQueueState::new(touch_drag_max_inflight)),
                 cv: Condvar::new(),
+                #[cfg(test)]
                 hid_acks: AtomicU32::new(0),
+                #[cfg(test)]
                 knob_acks: AtomicU32::new(0),
                 coalesced_touch: AtomicU32::new(0),
                 coalesced_knob: AtomicU32::new(0),
@@ -148,6 +154,7 @@ impl ReverseEventSender {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn set_connected(&self, connected: bool) {
         if let Ok(mut st) = self.shared.queue.lock() {
             st.connected = connected;
@@ -186,6 +193,7 @@ impl ReverseEventSender {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn record_ack(&self, kind: EventCommandKind) {
         match kind {
             EventCommandKind::Knob => {
@@ -199,6 +207,7 @@ impl ReverseEventSender {
         }
     }
 
+    #[cfg(test)]
     pub fn is_connected(&self) -> bool {
         self.shared
             .queue
@@ -211,11 +220,13 @@ impl ReverseEventSender {
         self.shared.queue.lock().map(|g| g.closed).unwrap_or(true)
     }
 
+    #[cfg(test)]
     pub fn hid_ack_count(&self) -> u32 {
         self.shared.hid_acks.load(Ordering::Acquire)
     }
 
     /// Returns monotonic count of acknowledged outbound rotary knob HID reports.
+    #[cfg(test)]
     pub fn knob_ack_count(&self) -> u32 {
         self.shared.knob_acks.load(Ordering::Acquire)
     }
@@ -400,7 +411,10 @@ impl ReverseEventSender {
     pub fn close(&self) {
         if let Ok(mut st) = self.shared.queue.lock() {
             st.closed = true;
-            st.connected = false;
+            #[cfg(test)]
+            {
+                st.connected = false;
+            }
             self.shared.cv.notify_all();
         }
     }
@@ -440,7 +454,7 @@ impl ReverseEventSender {
             let (guard, _) = self
                 .shared
                 .cv
-                .wait_timeout(st, Duration::from_millis(100))
+                .wait_timeout(st, Duration::from_millis(250))
                 .ok()?;
             st = guard;
         }
@@ -466,7 +480,7 @@ impl ReverseEventSender {
             let (guard, _) = self
                 .shared
                 .cv
-                .wait_timeout(st, Duration::from_millis(100))
+                .wait_timeout(st, Duration::from_millis(250))
                 .ok()?;
             st = guard;
         }

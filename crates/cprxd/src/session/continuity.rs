@@ -59,19 +59,17 @@ fn flush_control_events(
 
 fn poll_control_fds(
     pfds: &mut Vec<libc::pollfd>,
-    wake: Option<&cprx_hid::wake::WakeNotifier>,
+    wake: &cprx_os::wake::WakeNotifier,
     server: &ControlServer,
     gps_server: &GpsDgramServer,
     timeout_ms: libc::c_int,
 ) {
     pfds.clear();
-    if let Some(w) = wake {
-        pfds.push(libc::pollfd {
-            fd: w.read_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        });
-    }
+    pfds.push(libc::pollfd {
+        fd: wake.read_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    });
     server.collect_poll_fds(pfds);
     pfds.push(libc::pollfd {
         fd: gps_server.raw_fd(),
@@ -113,9 +111,7 @@ pub fn spawn_continuity_loop(
             while !stop.load(Ordering::Acquire) {
                 // Drain wake fd strictly BEFORE checking inbound sockets, timers, & outbound queue
                 // so any concurrent outbox push, timer arm, or shutdown leaves wake fd readable.
-                if let Some(ref w) = wake {
-                    w.drain();
-                }
+                wake.drain();
 
                 // 0. Drain raw NMEA-0183 datagrams from /run/cprxd/gps.sock (non-blocking, bounded).
                 for raw in gps_server.drain_datagrams(32) {
@@ -144,13 +140,11 @@ pub fn spawn_continuity_loop(
                 if !state.continuity_out.is_empty() {
                     continue;
                 }
-                let Some(timeout_ms) =
-                    state.control_poll_timeout_ms(Instant::now(), wake.is_some())
-                else {
+                let Some(timeout_ms) = state.control_poll_timeout_ms(Instant::now()) else {
                     continue;
                 };
 
-                poll_control_fds(&mut pfds, wake.as_deref(), &server, &gps_server, timeout_ms);
+                poll_control_fds(&mut pfds, &wake, &server, &gps_server, timeout_ms);
             }
 
             // Guarantee final RadioPriority(false) and any queued shutdown events flush before

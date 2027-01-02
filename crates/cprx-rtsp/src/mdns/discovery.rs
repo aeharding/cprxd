@@ -81,50 +81,6 @@ impl MdnsNeighborOutcome {
     }
 }
 
-/// Dual-stack mDNS socket availability flags for trace diagnostics.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct MdnsSocketFlags {
-    pub v4: bool,
-    pub v6: bool,
-}
-
-pub fn format_mdns_trace_trigger(v4: bool, v6: bool) -> String {
-    format!("ev=trigger v4={v4} v6={v6}")
-}
-
-pub fn format_mdns_trace_neigh_active(outcome: MdnsNeighborOutcome) -> String {
-    format!(
-        "ev=neigh_active fired={} reason={}",
-        outcome.fired(),
-        outcome.reason()
-    )
-}
-
-pub fn format_mdns_trace_tx(
-    kind: &str,
-    announce: bool,
-    query: bool,
-    sockets: MdnsSocketFlags,
-) -> String {
-    format!(
-        "ev=tx kind={kind} announce={announce} query={query} v4={} v6={}",
-        sockets.v4, sockets.v6
-    )
-}
-
-pub fn format_mdns_trace_rx_query(ver: &str, uc: bool) -> String {
-    format!("ev=rx_query ver={ver} uc={uc}")
-}
-
-pub fn format_mdns_trace_rx_ctrl_peer(
-    ver: &str,
-    port: u16,
-    addrs: usize,
-    announced: bool,
-) -> String {
-    format!("ev=rx_ctrl_peer ver={ver} port={port} addrs={addrs} announced={announced}")
-}
-
 /// Typed discovery phase for `cprx-mdns`, making mutually exclusive states explicit at compile time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MdnsDiscoveryMode {
@@ -174,15 +130,18 @@ impl MdnsDiscoveryState {
         }
     }
 
-    pub fn mode(&self) -> MdnsDiscoveryMode {
+    #[cfg(test)]
+    pub(crate) fn mode(&self) -> MdnsDiscoveryMode {
         self.mode
     }
 
-    pub fn ctrl_peer_discovered(&self) -> bool {
+    #[cfg(test)]
+    pub(crate) fn ctrl_peer_discovered(&self) -> bool {
         matches!(self.mode, MdnsDiscoveryMode::PeerDiscovered)
     }
 
-    pub fn burst_idx(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn burst_idx(&self) -> usize {
         match self.mode {
             MdnsDiscoveryMode::Bursting { next_idx, .. } => next_idx,
             MdnsDiscoveryMode::Calm | MdnsDiscoveryMode::PeerDiscovered => {
@@ -201,7 +160,8 @@ impl MdnsDiscoveryState {
         true
     }
 
-    pub fn trace_emitted(&self) -> u8 {
+    #[cfg(test)]
+    pub(crate) fn trace_emitted(&self) -> u8 {
         self.trace_emitted
     }
 
@@ -292,6 +252,7 @@ impl MdnsDiscoveryState {
 
     /// Handles a Netlink `RTM_NEWNEIGH` (`NUD_REACHABLE`) event. Returns `true` if caller should
     /// emit an immediate announce + `_carplay-ctrl` query and run the bounded burst schedule.
+    #[cfg(test)]
     pub fn on_neighbor_active(
         &mut self,
         now: Instant,
@@ -364,6 +325,32 @@ impl MdnsDiscoveryState {
         }
     }
 
+    /// Returns the exact duration until the next periodic burst or query action becomes due
+    /// when `idle == true`, or `None` when non-idle (no periodic discovery transmissions).
+    pub(crate) fn next_periodic_delay(
+        &self,
+        now: Instant,
+        idle: bool,
+        boosted: bool,
+    ) -> Option<Duration> {
+        if !idle {
+            return None;
+        }
+        let query_iv = if boosted {
+            MDNS_BOOSTED_QUERY_INTERVAL
+        } else {
+            MDNS_STEADY_QUERY_INTERVAL
+        };
+        let mut next_at = self.last_ctrl_query + query_iv;
+        if let MdnsDiscoveryMode::Bursting { origin, next_idx } = self.mode {
+            let burst_at = origin + Duration::from_millis(MDNS_BURST_SCHEDULE_MS[next_idx]);
+            if burst_at < next_at {
+                next_at = burst_at;
+            }
+        }
+        Some(next_at.saturating_duration_since(now))
+    }
+
     /// Evaluates periodic burst and steady query timers.
     pub fn poll_periodic(&mut self, now: Instant, idle: bool, boosted: bool) -> MdnsPeriodicAction {
         if !idle {
@@ -413,17 +400,28 @@ impl MdnsDiscoveryState {
     }
 }
 
-/// Computes the `poll(2)` timeout (in ms) for the mDNS/Netlink event loop.
+/// Computes the exact event-driven `poll(2)` timeout (in ms) for the mDNS/Netlink event loop
+/// from the earliest pending discovery burst/query deadline and interface address refresh cadence.
 ///
-/// Uses `25 ms` only while IPv4 is still missing or during boosted idle discovery. IPv4-only
-/// interfaces (`has_ipv4 = true`, no IPv6) stay at `100 ms` instead of spinning at 40 Hz because
-/// Netlink `RTMGRP_IPV6_IFADDR` wakes `poll(2)` immediately if IPv6 ever appears later.
-pub const fn mdns_poll_timeout_ms(has_ipv4: bool, boosted: bool, is_idle: bool) -> i32 {
-    if !has_ipv4 || (boosted && is_idle) {
-        25
-    } else {
-        100
+/// Because control actions (`MdnsControl`), UDP packets, and Netlink neighbor/address updates all
+/// wake `poll(2)` immediately, idle loops sleep cleanly until the next real timer deadline instead
+/// of spinning at 10–40 Hz.
+pub(crate) fn mdns_next_poll_timeout_ms(
+    periodic_delay: Option<Duration>,
+    addr_refresh_delay: Duration,
+    reannounce_delay: Option<Duration>,
+) -> i32 {
+    let mut wait = addr_refresh_delay;
+    if let Some(d) = periodic_delay {
+        wait = wait.min(d);
     }
+    if let Some(d) = reannounce_delay {
+        wait = wait.min(d);
+    }
+    if wait.is_zero() {
+        return 0;
+    }
+    wait.as_millis().clamp(1, libc::c_int::MAX as u128) as i32
 }
 
 /// Computes the periodic `query_iface()` fallback refresh cadence.

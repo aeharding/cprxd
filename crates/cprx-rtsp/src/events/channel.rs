@@ -2,7 +2,7 @@
 //! Reverse Event TCP accept, full-duplex encrypted writer/reader workers, and pipeline flow control.
 
 use super::queue::ReverseEventSender;
-use super::reply::{ReverseCmdTag, ReverseReplyInspector};
+use super::reply::{ReverseReplyInspector, cmd_tag_from_payload};
 use super::telemetry::{EventTelemetry, InflightEntry, InflightState};
 use super::wire::encode_outbound_command_into;
 use super::{
@@ -17,6 +17,7 @@ use crate::rtsp_wire::{
 use cprx_hap::HapError;
 use cprx_hap::hkdf::derive_event_keys;
 use cprx_hap::stream::HapStreamCipher;
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::io;
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -56,18 +57,32 @@ fn accept_event_stream(
         match listener.accept() {
             Ok((s, _)) => return Some(s),
             Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                let cap_ms: u128 = if stop.wake_fd().is_some() {
+                    i32::MAX as u128
+                } else {
+                    100
+                };
                 let rem_ms = accept_deadline
                     .saturating_duration_since(Instant::now())
                     .as_millis()
-                    .min(100) as libc::c_int;
+                    .min(cap_ms) as libc::c_int;
                 if rem_ms > 0 {
-                    let mut pfd = libc::pollfd {
+                    let mut pfds = [libc::pollfd {
                         fd: listener.as_raw_fd(),
                         events: libc::POLLIN,
                         revents: 0,
-                    };
-                    // SAFETY: `pfd` is a valid stack `pollfd` holding `listener`'s open socket FD.
-                    let _ = unsafe { libc::poll(&raw mut pfd, 1, rem_ms) };
+                    }; 2];
+                    let mut nfds: libc::nfds_t = 1;
+                    if let Some(wfd) = stop.wake_fd() {
+                        pfds[1] = libc::pollfd {
+                            fd: wfd,
+                            events: libc::POLLIN,
+                            revents: 0,
+                        };
+                        nfds = 2;
+                    }
+                    // SAFETY: `pfds[..nfds]` holds open FDs for `listener` and `stop`.
+                    let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, rem_ms) };
                 }
             }
             Err(_) => {
@@ -123,13 +138,24 @@ impl EventReader {
             if st.closed || self.stop.is_stopped() {
                 return ReaderWait::Done;
             }
-            if self.on_event_log.is_some() && self.telemetry.should_flush(Instant::now()) {
-                return ReaderWait::IdleFlush;
-            }
-            let Ok((g, _)) = self.inflight.1.wait_timeout(st, Duration::from_millis(100)) else {
-                return ReaderWait::Done;
+            let wait_dur = if self.on_event_log.is_some() {
+                match self.telemetry.next_flush_delay(Instant::now()) {
+                    Some(d) if d.is_zero() => return ReaderWait::IdleFlush,
+                    other => other,
+                }
+            } else {
+                None
             };
-            st = g;
+            st = match wait_dur {
+                Some(dur) => match self.inflight.1.wait_timeout(st, dur) {
+                    Ok((g, _)) => g,
+                    Err(_) => return ReaderWait::Done,
+                },
+                None => match self.inflight.1.wait(st) {
+                    Ok(g) => g,
+                    Err(_) => return ReaderWait::Done,
+                },
+            };
         }
     }
 
@@ -163,6 +189,7 @@ impl EventReader {
             return;
         };
         self.sender.on_inflight_acked(entry.pacing);
+        #[cfg(test)]
         self.sender.record_ack(entry.kind);
         if let Some(ref log_cb) = self.on_event_log {
             if let Some((ev_kind, reply_line)) =
@@ -238,13 +265,14 @@ struct EventWriter {
     inflight: Arc<(Mutex<InflightState>, Condvar)>,
     stop: Arc<SessionStopSignal>,
     sender: ReverseEventSender,
+    on_event_log: Option<EventTelemetryCallback>,
 }
 
 impl EventWriter {
     fn register_inflight(
         &self,
         cseq: u32,
-        cmd: ReverseCmdTag,
+        cmd: Cow<'static, str>,
         kind: EventCommandKind,
         pacing: PacingClass,
         enqueued_at: Instant,
@@ -273,6 +301,7 @@ impl EventWriter {
     }
 
     fn run(mut self, reader_handle: thread::JoinHandle<()>) {
+        #[cfg(test)]
         self.sender.set_connected(true);
         let mut cseq: u32 = 1;
         let mut drop_reason: Option<StopReason> = None;
@@ -281,11 +310,17 @@ impl EventWriter {
 
         while let Some(cmd) = self.sender.pop_ready(&self.stop) {
             let req_cseq = cseq;
-            let cmd_tag = ReverseCmdTag::from_payload(&cmd.payload);
+            let cmd_tag = cmd_tag_from_payload(&cmd.payload);
             let kind = cmd.kind;
             let pacing = cmd.pacing;
             let enqueued_at = cmd.enqueued_at;
             if !encode_outbound_command_into(cmd, req_cseq, &mut bplist_buf, &mut wire_buf) {
+                if let Some(ref log_cb) = self.on_event_log {
+                    log_cb(
+                        EventTelemetryKind::ReverseCmdError,
+                        &format!("cmd={cmd_tag} cseq={req_cseq} encode_failed"),
+                    );
+                }
                 self.sender.on_inflight_acked(pacing);
                 continue;
             }
@@ -394,6 +429,7 @@ pub fn spawn_reverse_event_channel_with_drag_cap(
                 Condvar::new(),
             ));
 
+            let writer_log = on_event_log.clone();
             let reader = EventReader {
                 read_conn,
                 inflight: Arc::clone(&inflight),
@@ -418,6 +454,7 @@ pub fn spawn_reverse_event_channel_with_drag_cap(
                 inflight,
                 stop,
                 sender: sender_t,
+                on_event_log: writer_log,
             };
             writer.run(reader_handle);
         })?;

@@ -174,32 +174,7 @@ pub fn dump_flight_recorder_to_stderr(live_audio_trims: u32, live_alsa_xruns: u3
     let _ = writeln!(err, "=== END CPRXD FLIGHT RECORDER DUMP ===");
 }
 
-/// Returns current `CLOCK_MONOTONIC` uptime in nanoseconds.
-pub fn mono_ns() -> u64 {
-    #[cfg(unix)]
-    {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: `ts` is a valid stack-allocated `libc::timespec` writable by POSIX `clock_gettime`.
-        let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-        if rc == 0 && ts.tv_sec >= 0 {
-            return (ts.tv_sec as u64)
-                .saturating_mul(1_000_000_000)
-                .saturating_add(ts.tv_nsec.max(0) as u64);
-        }
-    }
-    0
-}
-
-pub fn mono_us() -> u64 {
-    mono_ns() / 1_000
-}
-
-pub fn mono_ms() -> u64 {
-    mono_ns() / 1_000_000
-}
+pub use cprx_os::time::{mono_ms, mono_us};
 
 /// Emits an always-on `[<mono_s:9.3>s LIFE  cprxd]` event line to stderr and records it in
 /// the bounded 64 KiB flight recorder ring.

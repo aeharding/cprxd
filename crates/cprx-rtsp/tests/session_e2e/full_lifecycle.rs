@@ -137,7 +137,12 @@ fn verify_hid_reverse_event_roundtrip(
         .unwrap_or_else(|p| p.into_inner())
         .clone()
         .ok_or_else(|| io::Error::other("missing event_tx"))?;
-    assert!(ev_tx.send_touch_hid_report(HID_TOUCH_UUID, &[1, 0x90, 0x01, 0xF0, 0x00], true));
+    assert!(ev_tx.send_touch_hid_report_classified(
+        HID_TOUCH_UUID,
+        &[1, 0x90, 0x01, 0xF0, 0x00],
+        true,
+        false
+    ));
     let hid_req = ev_conn
         .read_request()
         .map_err(|e| io::Error::other(format!("{e}")))?

@@ -147,10 +147,8 @@ impl SharedRuntimeState {
             if let Some(wifi_priority) = transition {
                 self.emit_radio_priority(wifi_priority);
             }
-            self.clear_ctrl_inviter_peers();
-            self.send_mdns_goodbye();
+            self.teardown_wifi_discovery(None);
             self.session_ctl.disconnect_active();
-            self.clear_carplay_incoming();
             #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
             if let Some(ctl) = self.bt_ctl() {
                 ctl.on_pairing_started();
@@ -271,11 +269,6 @@ impl SharedRuntimeState {
         );
     }
 
-    #[allow(dead_code)]
-    pub fn clear_bt_call_active(&self) {
-        self.policy.clear_bt_call_active();
-    }
-
     /// Handles sequential Bluetooth bootstrap completion (`BtStatusEvent::BtBootstrapComplete`):
     /// atomically clears BT active-call state, consumes pending bootstrap generation, transitions
     /// `wifi_priority=true`, re-boosts mDNS into the clear 2.4 GHz radio, and arms the 10 s
@@ -343,7 +336,9 @@ impl SharedRuntimeState {
                 .and_then(normalize_mac)
                 .or_else(|| self.active_connect_target_bt_mac());
             if (disc_mac.is_some() || !self.has_suppressed_peers())
-                && self.telemetry.allow_ctrl_bt_disconnect()
+                && self
+                    .ctrl_bt_disconnect_cooldown
+                    .allow(Duration::from_secs(5), false)
             {
                 self.disconnect_bt_acl_keep_cache(disc_mac.clone());
                 bt_acl_disconnect_dispatched = Some(disc_mac);

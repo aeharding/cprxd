@@ -10,6 +10,7 @@ arm-neon = []
 
 [dependencies]
 cprx-hap.workspace = true
+cprx-os.workspace = true
 libc.workspace = true
 symphonia-codec-aac.workspace = true
 symphonia-core.workspace = true

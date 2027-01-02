@@ -3,7 +3,6 @@
 //! [`ConnectionPolicy`].
 
 use super::super::{BT_HANDOFF_AUTH_WINDOW, CONNECT_TARGET_WINDOW};
-use super::first_pair::SessionLivePolicyOutcome;
 use super::{ConnectionPolicy, ConnectionPolicyInner, DisplacedPeer, HoldMode, SuppressionKind};
 use cprx_iap2::bt_cache::normalize_mac;
 use std::net::IpAddr;
@@ -443,15 +442,14 @@ impl ConnectionPolicy {
         }
     }
 
-    pub fn on_session_live(&self, session_id: u64, stop: &AtomicBool) -> SessionLivePolicyOutcome {
+    /// Marks `session_id` live under policy and returns `true` iff radio priority transitioned
+    /// to live Wi-Fi coex (`wifi_priority = true`).
+    pub fn on_session_live(&self, session_id: u64, stop: &AtomicBool) -> bool {
         let now = Instant::now();
         let mut st = self.lock();
         st.prune_expired(now);
         if session_id != 0 && session_id < st.latest_session_id {
-            return SessionLivePolicyOutcome {
-                entered_live_coex: false,
-                awaiting_provisional_disable_bt: false,
-            };
+            return false;
         }
         if session_id != 0 {
             st.latest_session_id = session_id;
@@ -475,10 +473,6 @@ impl ConnectionPolicy {
             });
         }
         let pairing_active = st.is_bt_pairing(now);
-        let entered_live_coex = st.coex.enter_session_live(pairing_active, stop);
-        SessionLivePolicyOutcome {
-            entered_live_coex,
-            awaiting_provisional_disable_bt: awaiting_provisional,
-        }
+        st.coex.enter_session_live(pairing_active, stop)
     }
 }

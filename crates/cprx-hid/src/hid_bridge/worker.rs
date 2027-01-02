@@ -1,17 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Event-driven Unix `SOCK_DGRAM` HID bridge and synthetic pulse scheduler worker thread.
 
-use super::{HidDatagram, HidOutputSink, bind_unix_dgram_safe, parse_hid_datagram_bounds};
+use super::{HidDatagram, HidOutputSink, parse_hid_datagram_bounds};
 use crate::knob::{KnobButtons, KnobCoalescer};
 use crate::pulse::HidPulseQueue;
 use crate::touch::{TouchConfig, TouchContact, TouchReport, TouchTracker};
-use crate::wake::WakeNotifier;
-use std::fs;
+use cprx_os::socket::{SocketPathGuard, bind_unix_dgram_safe};
 use std::io;
-use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixDatagram;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
@@ -32,47 +30,42 @@ fn configure_hid_thread_priority() {
 
 struct HidWorker<S: HidOutputSink> {
     sock: UnixDatagram,
-    sock_path: PathBuf,
+    _sock_guard: SocketPathGuard,
     touch_cfg: TouchConfig,
     pulses: Arc<HidPulseQueue>,
     sink: S,
     stop: Arc<AtomicBool>,
     touch: TouchTracker,
     knob: KnobCoalescer,
-    wake: Option<Arc<WakeNotifier>>,
     buf: [u8; 256],
 }
 
 impl<S: HidOutputSink> HidWorker<S> {
     fn new(
         sock: UnixDatagram,
-        sock_path: PathBuf,
+        sock_guard: SocketPathGuard,
         touch_cfg: TouchConfig,
         pulses: Arc<HidPulseQueue>,
         sink: S,
         stop: Arc<AtomicBool>,
     ) -> Self {
-        let wake = sink.wake_notifier();
         Self {
             sock,
-            sock_path,
+            _sock_guard: sock_guard,
             touch_cfg,
             pulses,
             sink,
             stop,
             touch: TouchTracker::new(touch_cfg),
             knob: KnobCoalescer::new(),
-            wake,
             buf: [0u8; 256],
         }
     }
 
     fn process_pending_reset(&mut self) {
         // Drain wake fd strictly BEFORE checking session_reset and pulse deadlines so any
-        // concurrent enqueue or reset leaves wake fd readable (zero lost wakeups).
-        if let Some(ref w) = self.wake {
-            w.drain();
-        }
+        // concurrent enqueue, reset, or shutdown leaves wake fd readable (zero lost wakeups).
+        self.pulses.wake().drain();
         if self.sink.take_session_reset() {
             // Reset strictly worker-local touch and knob trackers. Callers reset `HidPulseQueue`
             // synchronously at the session boundary before flagging `session_reset` so a delayed
@@ -82,24 +75,14 @@ impl<S: HidOutputSink> HidWorker<S> {
         }
     }
 
-    fn poll_timeout_us(&self, now: Instant) -> u64 {
-        let base_timeout_us: u64 = if self.wake.is_some() {
-            1_000_000
-        } else {
-            20_000
-        };
-        match self.pulses.next_deadline(now) {
-            Some(deadline) => {
-                let rem_us = deadline.saturating_duration_since(now).as_micros();
-                u64::try_from(rem_us)
-                    .unwrap_or(base_timeout_us)
-                    .min(base_timeout_us)
-            }
-            None => base_timeout_us,
-        }
+    fn poll_timeout_us(&self, now: Instant) -> Option<u64> {
+        self.pulses.next_deadline(now).map(|deadline| {
+            let rem_us = deadline.saturating_duration_since(now).as_micros();
+            u64::try_from(rem_us).unwrap_or(u64::MAX)
+        })
     }
 
-    fn poll_wait(&self, timeout_us: u64) {
+    fn poll_wait(&self, timeout_us: Option<u64>) {
         let mut pfds = [
             libc::pollfd {
                 fd: self.sock.as_raw_fd(),
@@ -107,26 +90,31 @@ impl<S: HidOutputSink> HidWorker<S> {
                 revents: 0,
             },
             libc::pollfd {
-                fd: self.wake.as_ref().map_or(-1, |w| w.read_raw_fd()),
+                fd: self.pulses.wake().read_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             },
         ];
-        let nfds: libc::nfds_t = if self.wake.is_some() { 2 } else { 1 };
         #[cfg(target_os = "linux")]
         {
-            let ts = libc::timespec {
-                tv_sec: (timeout_us / 1_000_000) as libc::time_t,
-                tv_nsec: ((timeout_us % 1_000_000) * 1_000) as libc::c_long,
-            };
-            // SAFETY: `pfds` has `nfds` (`1` or `2`) valid entries and `&ts` is a valid timespec.
-            let _ = unsafe { libc::ppoll(pfds.as_mut_ptr(), nfds, &ts, std::ptr::null()) };
+            let ts = timeout_us.map(|us| libc::timespec {
+                tv_sec: (us / 1_000_000) as libc::time_t,
+                tv_nsec: ((us % 1_000_000) * 1_000) as libc::c_long,
+            });
+            let ts_ptr = ts
+                .as_ref()
+                .map_or(std::ptr::null(), |t| t as *const libc::timespec);
+            // SAFETY: `pfds` has 2 valid open descriptors and `ts_ptr` is either NULL (infinite
+            // block when idle) or points to a valid stack `timespec`.
+            let _ = unsafe { libc::ppoll(pfds.as_mut_ptr(), 2, ts_ptr, std::ptr::null()) };
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let timeout_ms = timeout_us.div_ceil(1_000).min(libc::c_int::MAX as u64) as libc::c_int;
-            // SAFETY: `pfds` has `nfds` (`1` or `2`) valid entries for `poll(2)`.
-            let _ = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+            let timeout_ms = timeout_us.map_or(-1, |us| {
+                us.div_ceil(1_000).min(libc::c_int::MAX as u64) as libc::c_int
+            });
+            // SAFETY: `pfds` has 2 valid open descriptors for `poll(2)`.
+            let _ = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout_ms) };
         }
     }
 
@@ -136,12 +124,8 @@ impl<S: HidOutputSink> HidWorker<S> {
         rep: TouchReport,
     ) -> bool {
         if self.touch_cfg.coalesce_drags && rep.is_coalesceable_drag() {
-            if let Some(prev) = *pending_drag
-                && prev.tip_mask() != rep.tip_mask()
-            {
-                *pending_drag = None;
-                let _ = self.sink.send_touch_report_ex(&prev);
-            }
+            // `TouchTracker` guarantees a coalesceable drag keeps the exact tip mask of any
+            // previously buffered drag, so overwriting in-place preserves strict FIFO order.
             *pending_drag = Some(rep);
             return true;
         }
@@ -149,11 +133,11 @@ impl<S: HidOutputSink> HidWorker<S> {
             // A same-tip `pre_up_move` supersedes a buffered mid-drag at the same contact mask;
             // any edge with a different mask (`Up`, multi-finger add/remove) flushes `prev` first
             // so the final drag coordinates precede the edge in strict FIFO order.
-            if prev.tip_mask() != rep.tip_mask() && !self.sink.send_touch_report_ex(&prev) {
+            if prev.tip_mask() != rep.tip_mask() && !self.sink.send_touch_report(&prev) {
                 return false;
             }
         }
-        self.sink.send_touch_report_ex(&rep)
+        self.sink.send_touch_report(&rep)
     }
 
     fn handle_touch(&mut self, pending_drag: &mut Option<TouchReport>, contacts: &[TouchContact]) {
@@ -197,14 +181,14 @@ impl<S: HidOutputSink> HidWorker<S> {
                 HidDatagram::Touch(contacts) => self.handle_touch(&mut pending_drag, &contacts),
                 HidDatagram::Knob { buttons, wheel } => {
                     if let Some(drag) = pending_drag.take() {
-                        let _ = self.sink.send_touch_report_ex(&drag);
+                        let _ = self.sink.send_touch_report(&drag);
                     }
                     self.handle_knob(buttons, wheel);
                 }
             }
         }
         if let Some(drag) = pending_drag.take() {
-            let _ = self.sink.send_touch_report_ex(&drag);
+            let _ = self.sink.send_touch_report(&drag);
         }
     }
 
@@ -232,9 +216,6 @@ impl<S: HidOutputSink> HidWorker<S> {
             self.drain_datagrams();
             self.tick_pulses();
         }
-        if fs::symlink_metadata(&self.sock_path).is_ok_and(|m| m.file_type().is_socket()) {
-            let _ = fs::remove_file(&self.sock_path);
-        }
     }
 }
 
@@ -248,11 +229,11 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
     stop: Arc<AtomicBool>,
 ) -> io::Result<thread::JoinHandle<()>> {
     let sock = bind_unix_dgram_safe(unix_path)?;
-    let sock_path = unix_path.to_path_buf();
+    let sock_guard = SocketPathGuard::new(unix_path.to_path_buf());
 
     thread::Builder::new()
         .name("cprx-hid-dgram".into())
         .spawn(move || {
-            HidWorker::new(sock, sock_path, touch_cfg, pulses, sink, stop).run();
+            HidWorker::new(sock, sock_guard, touch_cfg, pulses, sink, stop).run();
         })
 }

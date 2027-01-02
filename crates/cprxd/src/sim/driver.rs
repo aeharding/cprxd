@@ -3,19 +3,17 @@
 
 use super::dsl::{SimAction, parse_sim_line};
 use crate::cprx_err;
-use cprx_hid::hid_bridge::bind_unix_dgram_safe;
+use cprx_os::socket::{SocketPathGuard, bind_unix_dgram_safe};
 use std::collections::VecDeque;
-use std::fs;
 use std::io;
-use std::os::unix::fs::FileTypeExt;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::os::unix::net::UnixDatagram;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 pub(crate) const MAX_STDIN_LINE_BYTES: usize = 4096;
 
 pub(super) struct SimHidDgram {
-    path: PathBuf,
+    _sock_guard: SocketPathGuard,
     sock: UnixDatagram,
 }
 
@@ -23,7 +21,7 @@ impl SimHidDgram {
     pub(super) fn bind(path: &Path) -> io::Result<Self> {
         let sock = bind_unix_dgram_safe(path)?;
         Ok(Self {
-            path: path.to_path_buf(),
+            _sock_guard: SocketPathGuard::new(path.to_path_buf()),
             sock,
         })
     }
@@ -34,14 +32,6 @@ impl SimHidDgram {
 
     pub(super) fn as_raw_fd(&self) -> RawFd {
         self.sock.as_raw_fd()
-    }
-}
-
-impl Drop for SimHidDgram {
-    fn drop(&mut self) {
-        if fs::symlink_metadata(&self.path).is_ok_and(|m| m.file_type().is_socket()) {
-            let _ = fs::remove_file(&self.path);
-        }
     }
 }
 

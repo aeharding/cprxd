@@ -5,6 +5,7 @@ use super::telemetry::InflightEntry;
 use super::{EventTelemetryKind, OutboundPayload};
 use crate::bplist::{self, Plist};
 use crate::rtsp_wire::RtspResponse;
+use std::borrow::Cow;
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};
 
@@ -15,51 +16,11 @@ const MAX_FORMATTED_PLIST_BYTES: usize = 512;
 /// Maximum raw body preview bytes logged when a non-empty response fails `bplist00` decoding.
 const MAX_RAW_PREVIEW_BYTES: usize = 32;
 
-/// Zero-allocation tag for standard outbound Reverse Event `POST /command` types.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum ReverseCmdTag {
-    HidSendReport,
-    ChangeModes,
-    RequestUi,
-    SetNightMode,
-    RequestSiri,
-    ForceKeyFrame,
-    IapSendMessage,
-    Other(Box<str>),
-}
-
-impl ReverseCmdTag {
-    pub(super) fn from_payload(payload: &OutboundPayload) -> Self {
-        match payload {
-            OutboundPayload::HidReport { .. } => Self::HidSendReport,
-            OutboundPayload::Command { cmd_type, .. } => match cmd_type.as_ref() {
-                "hidSendReport" => Self::HidSendReport,
-                "changeModes" => Self::ChangeModes,
-                "requestUI" => Self::RequestUi,
-                "setNightMode" => Self::SetNightMode,
-                "requestSiri" => Self::RequestSiri,
-                "forceKeyFrame" => Self::ForceKeyFrame,
-                "iAPSendMessage" => Self::IapSendMessage,
-                other => Self::Other(other.into()),
-            },
-        }
-    }
-
-    pub(super) fn as_str(&self) -> &str {
-        match self {
-            Self::HidSendReport => "hidSendReport",
-            Self::ChangeModes => "changeModes",
-            Self::RequestUi => "requestUI",
-            Self::SetNightMode => "setNightMode",
-            Self::RequestSiri => "requestSiri",
-            Self::ForceKeyFrame => "forceKeyFrame",
-            Self::IapSendMessage => "iAPSendMessage",
-            Self::Other(s) => s,
-        }
-    }
-
-    pub(super) fn is_hot_path(&self) -> bool {
-        matches!(self, Self::HidSendReport)
+/// Zero-allocation command tag extraction for outbound Reverse Event `POST /command` payloads.
+pub(super) fn cmd_tag_from_payload(payload: &OutboundPayload) -> Cow<'static, str> {
+    match payload {
+        OutboundPayload::HidReport { .. } => Cow::Borrowed("hidSendReport"),
+        OutboundPayload::Command { cmd_type, .. } => cmd_type.clone(),
     }
 }
 
@@ -99,12 +60,12 @@ impl ReverseReplyInspector {
             || status_type_err
             || plist_status.is_some_and(|s| s != 0)
             || resp_cseq_mismatch.is_some();
-        let is_change_modes = entry.cmd == ReverseCmdTag::ChangeModes;
+        let is_change_modes = entry.cmd.as_ref() == "changeModes";
         if !is_error && !is_change_modes {
             return None;
         }
 
-        let suppressed = if is_error && entry.cmd.is_hot_path() {
+        let suppressed = if is_error && entry.cmd.as_ref() == "hidSendReport" {
             if self
                 .last_hot_path_err
                 .is_some_and(|last| now.saturating_duration_since(last) < HOT_PATH_ERR_MIN_INTERVAL)
@@ -177,7 +138,7 @@ fn append_reply_header(
     http_ok: bool,
     resp_cseq_mismatch: Option<&str>,
 ) {
-    let cmd_safe = sanitize_token(entry.cmd.as_str(), 48);
+    let cmd_safe = sanitize_token(entry.cmd.as_ref(), 48);
     let _ = write!(line, "cmd={cmd_safe} cseq={}", entry.cseq);
     if let Some(rc) = resp_cseq_mismatch {
         let _ = write!(line, " resp_cseq={}", sanitize_token(rc, 24));
@@ -248,7 +209,8 @@ fn append_reply_body(
                 .unwrap_or_default();
             if !extras.is_empty() {
                 line.push_str(" extra=");
-                format_dict_entries_bounded(&extras, line, 256);
+                let limit_end = line.len().saturating_add(256);
+                let _ = format_dict_entries(extras, line, limit_end, 0);
             }
         }
     }
@@ -314,26 +276,29 @@ fn format_plist_bounded(pl: &Plist, out: &mut String, max_bytes: usize) {
     let _ = format_plist_rec(pl, out, limit_end, 0);
 }
 
-fn format_dict_entries_bounded(entries: &[(&str, &Plist)], out: &mut String, max_bytes: usize) {
-    let limit_end = out.len().saturating_add(max_bytes);
-    let mut sorted: Vec<(&str, &Plist)> = entries.to_vec();
-    sorted.sort_by_key(|(k, _)| *k);
+fn format_dict_entries(
+    mut entries: Vec<(&str, &Plist)>,
+    out: &mut String,
+    limit_end: usize,
+    depth: usize,
+) -> bool {
+    entries.sort_by_key(|(k, _)| *k);
     if !push_bounded(out, limit_end, "{") {
-        return;
+        return false;
     }
-    for (idx, (k, v)) in sorted.into_iter().enumerate() {
+    for (idx, (k, v)) in entries.into_iter().enumerate() {
         if idx > 0 && !push_bounded(out, limit_end, ",") {
-            return;
+            return false;
         }
         let k_safe = sanitize_token(k, 48);
         if !push_bounded(out, limit_end, &k_safe) || !push_bounded(out, limit_end, ":") {
-            return;
+            return false;
         }
-        if !format_plist_rec(v, out, limit_end, 1) {
-            return;
+        if !format_plist_rec(v, out, limit_end, depth + 1) {
+            return false;
         }
     }
-    let _ = push_bounded(out, limit_end, "}");
+    push_bounded(out, limit_end, "}")
 }
 
 fn format_plist_rec(pl: &Plist, out: &mut String, limit_end: usize, depth: usize) -> bool {
@@ -376,25 +341,8 @@ fn format_plist_rec(pl: &Plist, out: &mut String, limit_end: usize, depth: usize
             push_bounded(out, limit_end, "]")
         }
         Plist::Dict(entries) => {
-            let mut sorted: Vec<(&str, &Plist)> =
-                entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            sorted.sort_by_key(|(k, _)| *k);
-            if !push_bounded(out, limit_end, "{") {
-                return false;
-            }
-            for (idx, (k, v)) in sorted.into_iter().enumerate() {
-                if idx > 0 && !push_bounded(out, limit_end, ",") {
-                    return false;
-                }
-                let k_safe = sanitize_token(k, 48);
-                if !push_bounded(out, limit_end, &k_safe) || !push_bounded(out, limit_end, ":") {
-                    return false;
-                }
-                if !format_plist_rec(v, out, limit_end, depth + 1) {
-                    return false;
-                }
-            }
-            push_bounded(out, limit_end, "}")
+            let refs = entries.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            format_dict_entries(refs, out, limit_end, depth)
         }
     }
 }
@@ -404,11 +352,11 @@ mod tests {
     use super::*;
     use crate::events::{EventCommandKind, PacingClass};
 
-    fn make_entry(cseq: u32, cmd: ReverseCmdTag) -> InflightEntry {
+    fn make_entry(cseq: u32, cmd: &'static str) -> InflightEntry {
         let now = Instant::now();
         InflightEntry {
             cseq,
-            cmd,
+            cmd: Cow::Borrowed(cmd),
             kind: EventCommandKind::ControlOrIap2,
             pacing: PacingClass::Immediate,
             enqueued_at: now,
@@ -420,7 +368,7 @@ mod tests {
     #[test]
     fn change_modes_200_ok_logs_status_and_decoded_params() {
         let mut insp = ReverseReplyInspector::default();
-        let entry = make_entry(7, ReverseCmdTag::ChangeModes);
+        let entry = make_entry(7, "changeModes");
         let body = bplist::encode(&Plist::dict(vec![
             ("status", Plist::Int(0)),
             (
@@ -450,7 +398,7 @@ mod tests {
     #[test]
     fn non_zero_plist_status_and_non_200_http_emit_reverse_cmd_error() {
         let mut insp = ReverseReplyInspector::default();
-        let entry = make_entry(9, ReverseCmdTag::ChangeModes);
+        let entry = make_entry(9, "changeModes");
         let body = bplist::encode(&Plist::dict(vec![("status", Plist::Int(-6705))])).unwrap();
         let resp = RtspResponse::ok("9", Some("application/x-apple-binary-plist"), body);
         let (kind, line) = insp.inspect(&entry, &resp, Instant::now()).unwrap();
@@ -478,7 +426,7 @@ mod tests {
         let ok_body = bplist::encode(&Plist::dict(vec![("status", Plist::Int(0))])).unwrap();
         let ok_resp = RtspResponse::ok("1", Some("application/x-apple-binary-plist"), ok_body);
         assert!(
-            insp.inspect(&make_entry(1, ReverseCmdTag::HidSendReport), &ok_resp, t0)
+            insp.inspect(&make_entry(1, "hidSendReport"), &ok_resp, t0)
                 .is_none()
         );
 
@@ -489,7 +437,7 @@ mod tests {
             err_body.clone(),
         );
         let (kind1, line1) = insp
-            .inspect(&make_entry(2, ReverseCmdTag::HidSendReport), &err_resp1, t0)
+            .inspect(&make_entry(2, "hidSendReport"), &err_resp1, t0)
             .unwrap();
         assert_eq!(kind1, EventTelemetryKind::ReverseCmdError);
         assert!(line1.contains("suppressed=0"), "got: {line1}");
@@ -502,7 +450,7 @@ mod tests {
         );
         assert!(
             insp.inspect(
-                &make_entry(3, ReverseCmdTag::HidSendReport),
+                &make_entry(3, "hidSendReport"),
                 &err_resp2,
                 t0 + Duration::from_millis(100),
             )
@@ -513,7 +461,7 @@ mod tests {
         let err_resp3 = RtspResponse::ok("4", Some("application/x-apple-binary-plist"), err_body);
         let (_, line3) = insp
             .inspect(
-                &make_entry(4, ReverseCmdTag::HidSendReport),
+                &make_entry(4, "hidSendReport"),
                 &err_resp3,
                 t0 + HOT_PATH_ERR_MIN_INTERVAL,
             )
@@ -524,7 +472,7 @@ mod tests {
     #[test]
     fn malformed_non_empty_body_logs_decode_err_and_raw_preview() {
         let mut insp = ReverseReplyInspector::default();
-        let entry = make_entry(3, ReverseCmdTag::RequestUi);
+        let entry = make_entry(3, "requestUI");
         let resp = RtspResponse::ok("3", Some("text/plain"), b"not-a-bplist".to_vec());
         let (kind, line) = insp.inspect(&entry, &resp, Instant::now()).unwrap();
         assert_eq!(kind, EventTelemetryKind::ReverseCmdError);
@@ -538,7 +486,7 @@ mod tests {
     #[test]
     fn non_dict_root_bplist_on_200_ok_emits_reverse_cmd_error() {
         let mut insp = ReverseReplyInspector::default();
-        let entry = make_entry(11, ReverseCmdTag::RequestUi);
+        let entry = make_entry(11, "requestUI");
         let body = bplist::encode(&Plist::Array(vec![Plist::Int(1), Plist::Int(2)])).unwrap();
         let resp = RtspResponse::ok("11", Some("application/x-apple-binary-plist"), body);
         let (kind, line) = insp.inspect(&entry, &resp, Instant::now()).unwrap();

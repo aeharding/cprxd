@@ -2,10 +2,13 @@
 //! Clean-room RFC 6762 / RFC 6763 mDNS responder (`_airplay._tcp.local.`) and
 //! `_carplay-ctrl._tcp.local.` browser (`docs/WIRE_SPEC.md` §6).
 
+#[cfg(any(target_os = "linux", test))]
 mod cache;
 #[cfg(target_os = "linux")]
 mod control;
+#[cfg(any(target_os = "linux", test))]
 mod discovery;
+#[cfg(any(target_os = "linux", test))]
 mod netlink;
 #[cfg(target_os = "linux")]
 mod responder;
@@ -13,48 +16,61 @@ mod responder;
 mod sockets;
 #[cfg(test)]
 mod tests;
+#[cfg(any(target_os = "linux", test))]
 mod wire;
 
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::IpAddr;
+#[cfg(target_os = "linux")]
+use std::net::{Ipv4Addr, Ipv6Addr};
 
-pub use cache::{MdnsPeerCache, is_usable_ap_peer_ip};
+#[cfg(test)]
+pub(crate) use cache::MdnsPeerCache;
 #[cfg(target_os = "linux")]
 pub use control::MdnsControl;
-pub use discovery::{
+#[cfg(test)]
+pub(crate) use discovery::{
     MDNS_BOOST_WINDOW, MDNS_BOOSTED_QUERY_INTERVAL, MDNS_BURST_SCHEDULE_MS,
     MDNS_CTRL_ANNOUNCE_THROTTLE, MDNS_NEIGH_BOOST_WINDOW, MDNS_NEIGH_BURST_COOLDOWN,
     MDNS_STALE_REFRESH_COOLDOWN, MDNS_STEADY_QUERY_INTERVAL, MDNS_TRACE_MAX_PER_CYCLE,
     MdnsDiscoveryMode, MdnsDiscoveryState, MdnsIfaceRefreshPlan, MdnsNeighborOutcome,
-    MdnsPeriodicAction, MdnsPeriodicKind, MdnsSocketAction, MdnsSocketFlags,
-    format_mdns_trace_neigh_active, format_mdns_trace_rx_ctrl_peer, format_mdns_trace_rx_query,
-    format_mdns_trace_trigger, format_mdns_trace_tx, mdns_addr_refresh_interval,
-    mdns_poll_timeout_ms, plan_mdns_iface_refresh,
+    MdnsPeriodicAction, MdnsPeriodicKind, MdnsSocketAction, mdns_addr_refresh_interval,
+    mdns_next_poll_timeout_ms, plan_mdns_iface_refresh,
 };
-pub use netlink::{NetlinkRouteWake, parse_netlink_route_events};
+#[cfg(test)]
+pub(crate) use netlink::{NetlinkRouteWake, parse_netlink_route_events};
 #[cfg(target_os = "linux")]
 pub use responder::spawn_mdns_responder;
-pub use wire::{
-    ParsedQuestion, build_airplay_response, build_carplay_ctrl_query, parse_carplay_ctrl_response,
-    parse_relevant_query,
-};
+#[cfg(test)]
+pub(crate) use wire::{build_airplay_response, parse_carplay_ctrl_response, parse_relevant_query};
 
-pub const MDNS_PORT: u16 = 5353;
-pub const MDNS_MCAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
-pub const MDNS_MCAST_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
+#[cfg(target_os = "linux")]
+pub(crate) const MDNS_PORT: u16 = 5353;
+#[cfg(target_os = "linux")]
+pub(crate) const MDNS_MCAST_V4: Ipv4Addr = Ipv4Addr::new(224, 0, 0, 251);
+#[cfg(target_os = "linux")]
+pub(crate) const MDNS_MCAST_V6: Ipv6Addr = Ipv6Addr::new(0xff02, 0, 0, 0, 0, 0, 0, 0xfb);
 
-pub const TYPE_A: u16 = 1;
-pub const TYPE_PTR: u16 = 12;
-pub const TYPE_TXT: u16 = 16;
-pub const TYPE_AAAA: u16 = 28;
-pub const TYPE_SRV: u16 = 33;
-pub const TYPE_ANY: u16 = 255;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const TYPE_A: u16 = 1;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const TYPE_PTR: u16 = 12;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const TYPE_TXT: u16 = 16;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const TYPE_AAAA: u16 = 28;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const TYPE_SRV: u16 = 33;
 
-pub const CLASS_IN: u16 = 1;
-pub const CLASS_IN_FLUSH: u16 = 0x8001;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const CLASS_IN: u16 = 1;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const CLASS_IN_FLUSH: u16 = 0x8001;
 
-pub const AIRPLAY_SERVICE: &str = "_airplay._tcp.local";
-pub const CARPLAY_CTRL_SERVICE: &str = "_carplay-ctrl._tcp.local";
-pub const DNSSD_SERVICES_ENUM: &str = "_services._dns-sd._udp.local";
+pub(crate) const AIRPLAY_SERVICE: &str = "_airplay._tcp.local";
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const CARPLAY_CTRL_SERVICE: &str = "_carplay-ctrl._tcp.local";
+#[cfg(any(target_os = "linux", test))]
+pub(crate) const DNSSD_SERVICES_ENUM: &str = "_services._dns-sd._udp.local";
 
 #[derive(Debug, Clone)]
 pub struct MdnsServiceConfig {
@@ -73,24 +89,23 @@ pub struct MdnsServiceConfig {
 }
 
 impl MdnsServiceConfig {
-    pub fn features_txt_value(&self) -> String {
-        let low = (self.features & 0xFFFF_FFFF) as u32;
-        let high = (self.features >> 32) as u32;
-        format!("0x{low:X},0x{high:X}")
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn txt_fields(&self) -> crate::info::AirPlayTxtFields<'_> {
+        crate::info::AirPlayTxtFields {
+            device_id_mac: &self.device_id_mac,
+            features: self.features,
+            status_flags: self.flags,
+            model: &self.model,
+            pi_uuid: &self.pi_uuid,
+            pk_hex: &self.pk_hex,
+            protocol_version: &self.protovers,
+            source_version: &self.srcvers,
+        }
     }
 
-    pub fn txt_entries(&self) -> Vec<String> {
-        // Exact Wireless CarPlay `_airplay._tcp` TXT set (no AppleTV `vv`/`pw` keys).
-        vec![
-            format!("deviceid={}", self.device_id_mac),
-            format!("features={}", self.features_txt_value()),
-            format!("flags=0x{:02x}", self.flags),
-            format!("model={}", self.model),
-            format!("pi={}", self.pi_uuid),
-            format!("pk={}", self.pk_hex),
-            format!("protovers={}", self.protovers),
-            format!("srcvers={}", self.srcvers),
-        ]
+    #[cfg(test)]
+    pub(crate) fn features_txt_value(&self) -> String {
+        crate::info::format_airplay_features(self.features)
     }
 
     pub fn instance_fqdn(&self) -> String {
