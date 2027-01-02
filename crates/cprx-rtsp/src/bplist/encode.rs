@@ -123,12 +123,18 @@ fn min_byte_size(max_val: usize) -> u8 {
 }
 
 pub fn encode(root: &Plist) -> Result<Vec<u8>, PlistError> {
+    let mut out = Vec::with_capacity(256);
+    encode_into(root, &mut out)?;
+    Ok(out)
+}
+
+pub fn encode_into(root: &Plist, out: &mut Vec<u8>) -> Result<(), PlistError> {
     let mut objs = Vec::new();
     let root_idx = flatten(root, &mut objs, 0)?;
     let num_objects = objs.len();
     let ref_size = min_byte_size(num_objects.saturating_sub(1));
 
-    let mut out = Vec::with_capacity(256);
+    out.clear();
     out.extend_from_slice(BPLIST_MAGIC);
     let mut offsets = Vec::with_capacity(num_objects);
 
@@ -138,8 +144,8 @@ pub fn encode(root: &Plist) -> Result<Vec<u8>, PlistError> {
             FlatObj::Null => out.push(0x00),
             FlatObj::Bool(false) => out.push(0x08),
             FlatObj::Bool(true) => out.push(0x09),
-            FlatObj::Int(v) => write_signed_int_obj(&mut out, *v),
-            FlatObj::UInt(v) => write_int_obj(&mut out, *v),
+            FlatObj::Int(v) => write_signed_int_obj(out, *v),
+            FlatObj::UInt(v) => write_int_obj(out, *v),
             FlatObj::Real(f) => {
                 out.push(0x23);
                 out.extend_from_slice(&f.to_be_bytes());
@@ -149,34 +155,34 @@ pub fn encode(root: &Plist) -> Result<Vec<u8>, PlistError> {
                 out.extend_from_slice(&d.to_be_bytes());
             }
             FlatObj::Data(b) => {
-                write_length_marker(&mut out, 0x04, b.len());
+                write_length_marker(out, 0x04, b.len());
                 out.extend_from_slice(b);
             }
             FlatObj::String(s) => {
                 if s.is_ascii() {
-                    write_length_marker(&mut out, 0x05, s.len());
+                    write_length_marker(out, 0x05, s.len());
                     out.extend_from_slice(s.as_bytes());
                 } else {
                     let units: Vec<u16> = s.encode_utf16().collect();
-                    write_length_marker(&mut out, 0x06, units.len());
+                    write_length_marker(out, 0x06, units.len());
                     for u in units {
                         out.extend_from_slice(&u.to_be_bytes());
                     }
                 }
             }
             FlatObj::Array(refs) => {
-                write_length_marker(&mut out, 0x0A, refs.len());
+                write_length_marker(out, 0x0A, refs.len());
                 for &r in refs {
-                    write_sized_be(&mut out, r, ref_size);
+                    write_sized_be(out, r, ref_size);
                 }
             }
             FlatObj::Dict(krefs, vrefs) => {
-                write_length_marker(&mut out, 0x0D, krefs.len());
+                write_length_marker(out, 0x0D, krefs.len());
                 for &k in krefs {
-                    write_sized_be(&mut out, k, ref_size);
+                    write_sized_be(out, k, ref_size);
                 }
                 for &v in vrefs {
-                    write_sized_be(&mut out, v, ref_size);
+                    write_sized_be(out, v, ref_size);
                 }
             }
         }
@@ -185,7 +191,7 @@ pub fn encode(root: &Plist) -> Result<Vec<u8>, PlistError> {
     let offset_table_offset = out.len();
     let offset_int_size = min_byte_size(offset_table_offset);
     for off in offsets {
-        write_sized_be(&mut out, off, offset_int_size);
+        write_sized_be(out, off, offset_int_size);
     }
 
     // 32-byte trailer
@@ -195,5 +201,5 @@ pub fn encode(root: &Plist) -> Result<Vec<u8>, PlistError> {
     out.extend_from_slice(&(num_objects as u64).to_be_bytes());
     out.extend_from_slice(&(root_idx as u64).to_be_bytes());
     out.extend_from_slice(&(offset_table_offset as u64).to_be_bytes());
-    Ok(out)
+    Ok(())
 }

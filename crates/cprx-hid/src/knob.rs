@@ -12,9 +12,22 @@ pub struct KnobButtons {
 }
 
 impl KnobButtons {
+    /// Encodes buttons, clamped D-pad axes (`[-127, +127]`), and clamped rotary wheel delta
+    /// (`[-127, +127]`), matching USB HID descriptor Logical Minimum `0x81` (`-127`).
     pub const fn encode_with_wheel(self, wheel: i8) -> [u8; 4] {
         let b0 = (self.select as u8) | ((self.home as u8) << 1) | ((self.back as u8) << 2);
-        [b0, self.dpad_x as u8, self.dpad_y as u8, wheel as u8]
+        let dx = if self.dpad_x == i8::MIN {
+            -127
+        } else {
+            self.dpad_x
+        };
+        let dy = if self.dpad_y == i8::MIN {
+            -127
+        } else {
+            self.dpad_y
+        };
+        let w = if wheel == i8::MIN { -127 } else { wheel };
+        [b0, dx as u8, dy as u8, w as u8]
     }
 }
 
@@ -125,11 +138,21 @@ mod tests {
         assert_eq!(kc.feed(neutral, 0).as_slice(), &[[0, 0, 0, 0]]);
         assert!(kc.feed(neutral, 0).is_empty());
 
-        // Valid ±127 bounds pass through; i8::MIN (-128) clamps cleanly to -127 (0x81).
+        // Valid ±127 bounds pass through; i8::MIN (-128) clamps cleanly to -127 (0x81) on
+        // wheel and D-pad axes alike.
         assert_eq!(kc.feed(neutral, i8::MAX).as_slice(), &[[0, 0, 0, 127]]);
         assert_eq!(
             kc.feed(neutral, i8::MIN).as_slice(),
             &[[0, 0, 0, (-127i8) as u8]]
+        );
+        let min_dpad = KnobButtons {
+            dpad_x: i8::MIN,
+            dpad_y: i8::MIN,
+            ..Default::default()
+        };
+        assert_eq!(
+            min_dpad.encode_with_wheel(i8::MIN),
+            [0, (-127i8) as u8, (-127i8) as u8, (-127i8) as u8]
         );
 
         // Reset clears tracked button state so subsequent press re-emits cleanly.

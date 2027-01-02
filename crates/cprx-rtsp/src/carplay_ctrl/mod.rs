@@ -16,7 +16,8 @@ mod tests;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-pub use health::{PeerIpHealth, ordered_peer_addrs, prioritized_peer_addrs};
+#[cfg(test)]
+pub(crate) use health::{ordered_peer_addrs, prioritized_peer_addrs};
 pub use inviter::{CarPlayCtrlInviter, CtrlInviteEvent};
 
 /// Bounded per-batch TCP connect timeout for local 1-hop AP `_carplay-ctrl._tcp` invites.

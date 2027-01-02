@@ -30,6 +30,7 @@ OpenMZD/cprxd (this repo)          Standalone head-unit-agnostic GPL-3.0 Wireles
 
 ## Architecture
 
+- **`cprx-os`**: Shared POSIX/Linux OS primitives (`CLOCK_MONOTONIC` helpers, dual-stack TCP/UDP/QoS/keepalive/quickack helpers, symlink-safe Unix socket binding + RAII path guard, and `eventfd`/self-pipe `WakeNotifier`).
 - **`cprx-mfi`**: Hardware Apple MFi 2.0C I2C driver (`/dev/i2c-* @ 0x10`, optional configurable GPIO wake pulse, 500 µs turnaround, boot-once DER X.509 certificate cache, mutex-serialized RSA signing).
 - **`cprx-hap`**: HAP TLV8, zero-alloc 2-block-interleaved ARMv7 NEON ChaCha20-Poly1305 AEAD (`AT_HWCAP` guarded), HKDF-SHA-512 session/stream key derivation, Pair-Setup (SRP-6a 3072-bit), Pair-Verify (X25519 + Ed25519), optional MFi-SAP v1 `/auth-setup`, encrypted `<= 1024 B` TCP framing, and atomic `0600` UTF-8 JSON v1 pairing & Bluetooth peer store.
 - **`cprx-iap2`**: 802.11 Wireless CarPlay Vendor IE (`00:A0:40`), iAP2 Link Layer (`0xFF 0x5A`), Control Session (`0x40 0x40`) auth / identification / Wi-Fi credential handoff (`0x5703`) / Location (`0xFFFA..0xFFFC`) / RouteGuidance (`0x5200..0x5203`) / CallState (`0x4154..0x4156`), and dual server+client BlueZ D-Bus profile & non-blocking `ConnectProfile` manager.

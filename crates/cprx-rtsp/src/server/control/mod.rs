@@ -320,16 +320,6 @@ impl ActiveSessionControl {
         }
     }
 
-    /// Updates the duplex speech keep-awake flag on the active session's TimeSync loop.
-    pub fn set_timesync_speech_active(&self, active_speech: bool) {
-        if let Ok(guard) = self.inner.lock()
-            && let Some(ref active) = guard.active
-            && let Some(ref boost) = active.timesync_boost
-        {
-            boost.set_speech_active(active_speech);
-        }
-    }
-
     pub(super) fn clear_if_same(&self, stop: &Arc<SessionStopSignal>) -> bool {
         if let Ok(mut guard) = self.inner.lock()
             && guard

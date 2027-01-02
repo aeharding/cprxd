@@ -210,6 +210,7 @@ dependencies = [
 name = "cprx-hid"
 version = "0.4.9"
 dependencies = [
+ "cprx-os",
  "libc",
 ]
 
@@ -227,6 +228,7 @@ name = "cprx-media"
 version = "0.4.9"
 dependencies = [
  "cprx-hap",
+ "cprx-os",
  "libc",
  "opus-pure",
  "symphonia-codec-aac",
@@ -242,6 +244,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "cprx-os"
+version = "0.4.9"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "cprx-rtsp"
 version = "0.4.9"
 dependencies = [
@@ -249,6 +258,7 @@ dependencies = [
  "cprx-hid",
  "cprx-iap2",
  "cprx-mfi",
+ "cprx-os",
  "ed25519-dalek",
  "libc",
  "thiserror",
@@ -264,7 +274,9 @@ dependencies = [
  "cprx-iap2",
  "cprx-media",
  "cprx-mfi",
+ "cprx-os",
  "cprx-rtsp",
+ "crc32fast",
  "libc",
  "serde",
  "serde_json",
@@ -278,6 +290,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "59ed5838eebb26a2bb2e58f6d5b5316989ae9d08bab10e0e6d103e656d1b0280"
 dependencies = [
  "libc",
+]
+
+[[package]]
+name = "crc32fast"
+version = "1.5.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945"
+dependencies = [
+ "cfg-if",
 ]
 
 [[package]]

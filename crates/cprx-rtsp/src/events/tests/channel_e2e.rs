@@ -155,9 +155,9 @@ fn pipelined_event_channel_enforces_inflight_bound_fifo_order_and_splits_knob_ac
     });
 
     for i in 1u8..=10 {
-        assert!(tx.send_knob_hid_report("knob-uuid", &[0, i, 0, 0]));
+        assert!(tx.send_knob_hid_report_static("knob-uuid", &[0, i, 0, 0]));
     }
-    assert!(tx.send_touch_hid_report("touch-uuid", &[1, 20, 0, 30, 0], false));
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 20, 0, 30, 0], false, false));
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while tx.hid_ack_count() < 11 && Instant::now() < deadline {
@@ -220,14 +220,14 @@ fn event_channel_emits_slow_ack_and_teardown_cadence_with_coalesced_and_backpres
     });
 
     for i in 1..=(EVENT_PIPELINE_MAX_INFLIGHT as u8) {
-        assert!(tx.send_knob_hid_report("knob-uuid", &[0, i, 0, 0]));
+        assert!(tx.send_knob_hid_report_static("knob-uuid", &[0, i, 0, 0]));
     }
     thread::sleep(Duration::from_millis(20));
     // Down(10) stays preserved; Move1(20) + Move2(30) + Move3(50) coalesce to Move3(50) (coalesced=2).
-    assert!(tx.send_touch_hid_report("touch-uuid", &[1, 10, 0, 20, 0], true));
-    assert!(tx.send_touch_hid_report("touch-uuid", &[1, 20, 0, 20, 0], true));
-    assert!(tx.send_touch_hid_report("touch-uuid", &[1, 30, 0, 20, 0], true));
-    assert!(tx.send_touch_hid_report("touch-uuid", &[1, 50, 0, 20, 0], true));
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 10, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 20, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 30, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("touch-uuid", &[1, 50, 0, 20, 0], true, false));
 
     let expected_acks = EVENT_PIPELINE_MAX_INFLIGHT as u32 + 2;
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -734,7 +734,7 @@ fn reverse_event_channel_decodes_and_logs_change_modes_params_and_errors() {
     assert!(tx.send_command("changeModes", Plist::dict(vec![]), EventPriority::Control));
     assert!(tx.send_command("changeModes", Plist::dict(vec![]), EventPriority::Control));
     assert!(tx.send_request_ui("nowplaying:"));
-    assert!(tx.send_hid_report("media-uuid", &[0x00]));
+    assert!(tx.send_hid_report_static("media-uuid", &[0x00]));
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while tx.hid_ack_count() < 1 && Instant::now() < deadline {

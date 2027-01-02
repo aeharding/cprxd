@@ -2,7 +2,7 @@
 //! Single-thread multiplexed `poll(2)` downlink RTP audio & RTCP `controlPort` RX worker.
 
 use super::wire::{
-    canonical_ip, decrypt_rtcp_retransmit_in_place, decrypt_rtp_in_place, ip_matches_peer, mono_ms,
+    decrypt_rtcp_retransmit_in_place, decrypt_rtp_in_place, ip_matches_peer, mono_ms,
     resolve_peer_udp_addr,
 };
 use super::{
@@ -65,7 +65,7 @@ impl<FEvent: Fn(RtpAudioEvent)> RtpRxWorker<FEvent> {
         {
             return;
         }
-        let canon = canonical_ip(src.ip());
+        let canon = cprx_os::socket::normalize_ip(src.ip());
         if !ctrl_is_v6 && canon.is_ipv6() {
             return;
         }

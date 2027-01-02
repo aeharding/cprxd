@@ -188,8 +188,7 @@ fn handle_disconnect_session(state: &SharedRuntimeState, clear_flag: bool, bt_ma
         "DISCONNECT_SESSION",
         "reason=ipc_command clear_bt_last={clear_flag} bt_mac={bt_mac:?} pairing_window={in_pairing}"
     );
-    state.clear_ctrl_inviter_peers();
-    state.send_mdns_goodbye();
+    state.teardown_wifi_discovery(None);
     if clear_flag
         && let Ok(mut s) = state.store.lock()
         && let Err(e) = s.clear_last_bt_mac_if_matches(eff_mac.as_deref())
@@ -209,7 +208,6 @@ fn handle_disconnect_session(state: &SharedRuntimeState, clear_flag: bool, bt_ma
     #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
     let _ = (bt_mac, eff_mac);
     state.session_ctl.disconnect_active();
-    state.clear_carplay_incoming();
     state.restore_bt_coex("disconnect_cmd");
 }
 
@@ -359,12 +357,7 @@ fn handle_forget_device(
     let _ = eff_mac;
 
     if policy_outcome.teardown_transport {
-        state.clear_ctrl_inviter_peers();
-        state.send_mdns_goodbye();
-        if remaining_controllers == 0 {
-            state.pause_ctrl_inviter(Duration::from_secs(3));
-        }
-        state.clear_carplay_incoming();
+        state.teardown_wifi_discovery((remaining_controllers == 0).then(|| Duration::from_secs(3)));
         state.restore_bt_coex("forget_device");
     }
     if policy_outcome.teardown_session
@@ -417,10 +410,7 @@ fn handle_clear_pairings(state: &SharedRuntimeState) {
         .policy
         .on_clear_pairings(state.session_ctl.is_active(), cleared_peers);
     state.drain_revoked_provisional_controllers("clear_pairings");
-    state.clear_ctrl_inviter_peers();
-    state.pause_ctrl_inviter(Duration::from_secs(3));
-    state.send_mdns_goodbye();
-    state.clear_carplay_incoming();
+    state.teardown_wifi_discovery(Some(Duration::from_secs(3)));
     state.info.invalidate_cache();
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
     if let Some(ctl) = state.bt_ctl() {

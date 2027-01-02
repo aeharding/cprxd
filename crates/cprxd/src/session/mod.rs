@@ -13,7 +13,6 @@ mod media_ctl;
 mod outbox;
 mod peer_cache;
 mod peer_identity;
-mod phone_time;
 mod policy;
 mod rtsp_callbacks;
 mod telemetry;
@@ -47,16 +46,18 @@ use self::location::LocationRuntimeState;
 pub(crate) use self::location::{LocationForwarder, format_nmea_kinds};
 use self::media_ctl::{HidRuntimeState, MediaRuntimeState};
 use self::peer_identity::AdapterIdentityState;
-use self::phone_time::PhoneTimeTracker;
-use self::telemetry::SessionTelemetryState;
+use self::telemetry::{Cooldown, SessionTelemetryState};
 use self::timers::SessionTimers;
 use crate::config::EnvConfig;
-use crate::ipc::{ContinuityCommand, ContinuityEvent, PhoneTimeSample, TimeObservationSource};
+use crate::ipc::{
+    ContinuityCommand, ContinuityEvent, clear_carplay_incoming, touch_carplay_incoming,
+};
 use crate::log;
 use crate::{cprx_err, cprx_life};
 use cprx_hap::store::{PairingStore, is_read_only_fs_error};
 use cprx_rtsp::carplay_ctrl::CarPlayCtrlInviter;
 use cprx_rtsp::server::ActiveSessionControl;
+use std::io;
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -126,7 +127,7 @@ pub struct SharedRuntimeState {
     pub(in crate::session) telemetry: SessionTelemetryState,
     pub(in crate::session) active_session: Mutex<ActiveSessionTracker>,
     pub(in crate::session) timers: Mutex<SessionTimers>,
-    phone_time: Mutex<PhoneTimeTracker>,
+    pub(in crate::session) ctrl_bt_disconnect_cooldown: Cooldown,
     pub(in crate::session) ctrl_inviter: Mutex<Option<CarPlayCtrlInviter>>,
     #[cfg(target_os = "linux")]
     pub(in crate::session) mdns_ctl: Mutex<Option<cprx_rtsp::mdns::MdnsControl>>,
@@ -151,20 +152,22 @@ pub struct SharedRuntimeState {
 }
 
 impl SharedRuntimeState {
-    pub fn new(init: RuntimeInit) -> Arc<Self> {
+    pub fn new(init: RuntimeInit) -> io::Result<Arc<Self>> {
         let oem_label = init.cfg.oem_icon_label.clone();
         let init_nav_split = init.cfg.audio.nav_split;
         let init_audio_output_ready = !init.cfg.audio.start_audio_output_unready;
         let _ = init
             .session_ctl
             .sync_audio_output_ready(init_audio_output_ready);
-        Arc::new(Self {
+        let continuity_out = ContinuityOutbox::new()?;
+        let hid = HidRuntimeState::new()?;
+        Ok(Arc::new(Self {
             cfg: init.cfg,
             stop: init.stop,
             night_mode: AtomicBool::new(false),
             session_ctl: init.session_ctl,
             session_gen: AtomicU32::new(0),
-            continuity_out: ContinuityOutbox::new(),
+            continuity_out,
             store: init.store,
             policy: Arc::new(ConnectionPolicy::new(init_audio_output_ready)),
             adapter: AdapterIdentityState::new(
@@ -175,12 +178,12 @@ impl SharedRuntimeState {
             ),
             info: AccessoryInfoState::new(oem_label),
             location: LocationRuntimeState::default(),
-            hid: HidRuntimeState::new(),
+            hid,
             media: MediaRuntimeState::new(init_nav_split),
             telemetry: SessionTelemetryState::default(),
             active_session: Mutex::new(ActiveSessionTracker::default()),
             timers: Mutex::new(SessionTimers::default()),
-            phone_time: Mutex::new(PhoneTimeTracker::default()),
+            ctrl_bt_disconnect_cooldown: Cooldown::default(),
             ctrl_inviter: Mutex::new(None),
             #[cfg(target_os = "linux")]
             mdns_ctl: Mutex::new(None),
@@ -202,7 +205,7 @@ impl SharedRuntimeState {
             bt_rfcomm_hold_cancel_count: AtomicU32::new(0),
             #[cfg(test)]
             bt_acl_disconnect_calls: Mutex::new(Vec::new()),
-        })
+        }))
     }
 
     /// Best-effort flush of deferred early-boot `EROFS` pairing store writes once persistent
@@ -218,13 +221,25 @@ impl SharedRuntimeState {
         }
     }
 
-    /// Wakes all eventfd/pipe-blocked worker loops (`cprx-hid-dgram`, `cprx-control`,
-    /// `cprx-alsa-mix`) immediately after `stop` is raised during shutdown.
+    /// Wakes all eventfd/pipe/condvar-blocked worker loops (`cprx-hid-dgram`, `cprx-control`,
+    /// `cprx-alsa-mix`, `cprx-ctrl-inv`, `cprx-mdns`) immediately after `stop` is raised during
+    /// shutdown.
     pub fn signal_shutdown_wakes(&self) {
         self.hid.signal_wake();
         self.continuity_out.signal_wake();
         if let Some(m) = self.audio_mixer() {
             m.signal_wake();
+        }
+        if let Ok(g) = self.ctrl_inviter.lock()
+            && let Some(ref inv) = *g
+        {
+            inv.signal_wake();
+        }
+        #[cfg(target_os = "linux")]
+        if let Ok(g) = self.mdns_ctl.lock()
+            && let Some(ref ctl) = *g
+        {
+            ctl.signal_wake();
         }
     }
 
@@ -232,24 +247,23 @@ impl SharedRuntimeState {
     /// (best-effort, symlink-safe) so external video decoders can prewarm ~1.5 s ahead of
     /// `SCREEN_SETUP` without impacting idle no-phone boot latency.
     pub fn touch_carplay_incoming(&self) {
-        let p = self.cfg.run_dir.join("carplay-incoming");
-        if std::fs::symlink_metadata(&p).is_ok() {
-            return;
-        }
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o644);
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let _ = opts.open(&p);
+        touch_carplay_incoming(&self.cfg.run_dir);
     }
 
     /// Removes `<run_dir>/carplay-incoming` when CarPlay disconnects or shuts down.
     pub fn clear_carplay_incoming(&self) {
-        let _ = std::fs::remove_file(self.cfg.run_dir.join("carplay-incoming"));
+        clear_carplay_incoming(&self.cfg.run_dir);
+    }
+
+    /// Clears cached `_carplay-ctrl._tcp` peers, optionally pauses outbound invites, emits an
+    /// mDNS goodbye, and clears `<run_dir>/carplay-incoming`.
+    pub(super) fn teardown_wifi_discovery(&self, pause_inviter: Option<Duration>) {
+        self.clear_ctrl_inviter_peers();
+        if let Some(dur) = pause_inviter {
+            self.pause_ctrl_inviter(dur);
+        }
+        self.send_mdns_goodbye();
+        self.clear_carplay_incoming();
     }
 
     pub(super) fn emit_radio_priority(&self, wifi_priority: bool) {
@@ -301,68 +315,8 @@ impl SharedRuntimeState {
             if let Some(loc_ev) = self.location.active_replay_event() {
                 evs.push(loc_ev);
             }
-            if let Ok(pt) = self.phone_time.lock() {
-                evs.extend(pt.replay_events());
-            }
         }
         evs
-    }
-
-    /// Records a normalized wall-clock observation for one transport source and broadcasts it
-    /// over `control.sock`. Never sets `CLOCK_REALTIME` or arbitrates across sources.
-    #[allow(dead_code)]
-    pub fn record_phone_time(&self, sample: PhoneTimeSample) {
-        let evt = match self.phone_time.lock() {
-            Ok(mut pt) => pt.record(sample),
-            Err(_) => sample.to_event(),
-        };
-        cprx_life!(
-            "PHONE_TIME",
-            "source={:?} valid=true utc_ms={} utc_offset_min={:?} dst_offset_min={:?} uncertainty_ms={:?}",
-            sample.source,
-            sample.utc_ms,
-            sample.utc_offset_min,
-            sample.dst_offset_min,
-            sample.uncertainty_ms
-        );
-        self.continuity_out.push(evt);
-    }
-
-    /// Invalidates a single phone-time source (e.g. RTCP TimeSync loss) and emits `valid: false`
-    /// only if that source had previously reported a valid observation.
-    #[allow(dead_code)]
-    pub fn invalidate_phone_time_source(&self, source: TimeObservationSource) {
-        let now_ms = log::mono_ms();
-        let maybe_evt = self
-            .phone_time
-            .lock()
-            .ok()
-            .and_then(|mut pt| pt.invalidate_source(source, now_ms));
-        if let Some(evt) = maybe_evt {
-            cprx_life!("PHONE_TIME", "source={:?} valid=false", source);
-            self.continuity_out.push(evt);
-        }
-    }
-
-    /// Invalidates all active phone-time sources on CarPlay session teardown so downstream hosts
-    /// never hold stale phone-time state after disconnect.
-    pub fn clear_phone_time_on_session_end(&self) {
-        let now_ms = log::mono_ms();
-        let evs = self
-            .phone_time
-            .lock()
-            .map(|mut pt| pt.invalidate_all(now_ms))
-            .unwrap_or_default();
-        for evt in evs {
-            if let ContinuityEvent::TimeObservation { source, .. } = evt {
-                cprx_life!(
-                    "PHONE_TIME",
-                    "source={:?} valid=false reason=session_ended",
-                    source
-                );
-            }
-            self.continuity_out.push(evt);
-        }
     }
 
     /// Dumps the bounded 64 KiB flight recorder ring + counters to stderr, and when `emit_ipc` is

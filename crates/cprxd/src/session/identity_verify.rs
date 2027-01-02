@@ -20,7 +20,6 @@ pub struct ActiveSessionPeer {
     pub controller_id: String,
     pub peer_ip: IpAddr,
     pub bt_mac: Option<String>,
-    pub bt_mac_verified: bool,
     pub device_name: Option<String>,
     pub live: bool,
 }
@@ -40,7 +39,6 @@ impl ActiveSessionTracker {
         controller_id: String,
         peer_ip: IpAddr,
         bt_mac: Option<String>,
-        bt_mac_verified: bool,
     ) {
         if session_id != 0 && session_id < self.latest_session_id {
             return;
@@ -53,7 +51,6 @@ impl ActiveSessionTracker {
             controller_id,
             peer_ip,
             bt_mac,
-            bt_mac_verified,
             device_name: None,
             live: false,
         });
@@ -84,7 +81,6 @@ impl ActiveSessionTracker {
         }
         let changed = active.bt_mac.as_deref() != Some(norm_mac);
         active.bt_mac = Some(norm_mac.to_string());
-        active.bt_mac_verified = true;
         Some((active.clone(), changed))
     }
 
@@ -239,28 +235,16 @@ impl SharedRuntimeState {
             self.policy
                 .on_pair_verify_accepted(Instant::now(), session_id, controller_id);
         self.drain_revoked_provisional_controllers("pair_verify_superseded");
-        let (bt_mac, bt_mac_verified) = if is_provisional {
-            (None, false)
+        let bt_mac = if is_provisional {
+            None
         } else {
             self.store
                 .lock()
                 .ok()
-                .map(|s| {
-                    (
-                        s.mac_for_controller(controller_id).map(ToOwned::to_owned),
-                        s.is_controller_mac_verified(controller_id),
-                    )
-                })
-                .unwrap_or((None, false))
+                .and_then(|s| s.mac_for_controller(controller_id).map(ToOwned::to_owned))
         };
         if let Ok(mut g) = self.active_session.lock() {
-            g.on_verified(
-                session_id,
-                controller_id.to_string(),
-                norm_ip,
-                bt_mac,
-                bt_mac_verified,
-            );
+            g.on_verified(session_id, controller_id.to_string(), norm_ip, bt_mac);
         }
     }
 

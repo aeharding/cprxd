@@ -4,21 +4,20 @@
 use super::SharedRuntimeState;
 use crate::AIRPLAY_FEATURES;
 use crate::ipc::OemIconDescriptor;
-use crate::oem_icons::{ValidatedOemIcon, load_oem_icon_file, load_oem_icons_from_dir_with_errors};
+use crate::oem_icons::{load_oem_icon_file, load_oem_icons_from_dir_with_errors};
 use crate::{cprx_err, cprx_life};
 use cprx_rtsp::bplist;
 use cprx_rtsp::info::{AccessoryInfoConfig, InitialMainAudioPolicy, OemIconInfo, build_info_plist};
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::thread;
 
 type InfoCacheKey = (bool, InitialMainAudioPolicy, String, String, String, u32);
 type InfoCacheEntry = (InfoCacheKey, Arc<[u8]>);
 
 struct OemIconsData {
     label: String,
-    icons: Vec<ValidatedOemIcon>,
+    icons: Vec<OemIconInfo>,
     generation: u32,
 }
 
@@ -67,19 +66,7 @@ impl AccessoryInfoState {
     fn snapshot_oem_full(&self, fallback: &str) -> (String, Vec<OemIconInfo>, u32) {
         self.oem
             .lock()
-            .map(|g| {
-                let icons = g
-                    .icons
-                    .iter()
-                    .map(|ic| OemIconInfo {
-                        width_px: ic.width_px,
-                        height_px: ic.height_px,
-                        prerendered: ic.prerendered,
-                        png_bytes: ic.png_bytes.clone(),
-                    })
-                    .collect();
-                (g.label.clone(), icons, g.generation)
-            })
+            .map(|g| (g.label.clone(), g.icons.clone(), g.generation))
             .unwrap_or_else(|_| (fallback.to_string(), Vec::new(), 0))
     }
 
@@ -272,18 +259,10 @@ impl SharedRuntimeState {
         }
     }
 
-    pub fn prewarm_info_cache(self: &Arc<Self>) {
-        let st = Arc::clone(self);
-        if let Err(e) = thread::Builder::new()
-            .name("cprx-info-warm".into())
-            .spawn(move || {
-                st.load_oem_icons_if_empty();
-                let _ = st.cached_info_bplist_bytes();
-            })
-        {
-            cprx_err!("spawn cprx-info-warm failed (warming synchronously): {e}");
-            self.load_oem_icons_if_empty();
-            let _ = self.cached_info_bplist_bytes();
-        }
+    /// Loads OEM icons from disk (if none set via IPC) and pre-encodes the cached `/info` bplist
+    /// synchronously after all daemon subsystems are already running.
+    pub fn warm_info_cache(&self) {
+        self.load_oem_icons_if_empty();
+        let _ = self.cached_info_bplist_bytes();
     }
 }

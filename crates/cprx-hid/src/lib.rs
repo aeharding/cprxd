@@ -7,4 +7,3 @@ pub mod hid_bridge;
 pub mod knob;
 pub mod pulse;
 pub mod touch;
-pub mod wake;

@@ -326,7 +326,6 @@ fn timesync_from_env() -> TimeSyncConfig {
         steady_interval_ms: env_var("CPRX_TIMESYNC_STEADY_MS")
             .and_then(|s| s.parse::<u32>().ok())
             .unwrap_or(def.steady_interval_ms),
-        ..def
     }
     .sanitized()
 }

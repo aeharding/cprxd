@@ -20,7 +20,7 @@ fn forget_unrelated_active_session_preserves_hold_call_and_cancels_matching_targ
     // 1) Phone A is live with an active BT call; forgetting unrelated Phone B must preserve
     //    Open hold, preserve bt_call_active, keep disconnect_cmd_active false, clear any
     //    lingering PendingFirstPair token, and record Phone B as Forgotten.
-    assert!(policy.on_session_live(1, &stop).entered_live_coex);
+    assert!(policy.on_session_live(1, &stop));
     assert!(
         policy
             .begin_post_creds_handoff(t0, Some(phone_b), Some(cid_b), false)

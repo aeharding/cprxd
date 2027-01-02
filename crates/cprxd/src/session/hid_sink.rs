@@ -9,7 +9,6 @@ use cprx_hid::descriptors::{HID_KNOB_UUID, HID_MEDIA_UUID, HID_TELEPHONY_UUID, H
 use cprx_hid::hid_bridge::HidOutputSink;
 use cprx_hid::pulse::{HidPulseQueue, HidPulseSpec, HidPulseStep};
 use cprx_hid::touch::{TouchReport, build_touch_tap_report};
-use cprx_hid::wake::WakeNotifier;
 use cprx_media::alsa::AlsaStreamInfo;
 use cprx_media::mixer::{AudioRingStats, AutoUnduckReason, MixerCallbacks};
 use cprx_media::screen::ScreenCallbacks;
@@ -107,11 +106,7 @@ pub(super) fn send_pulse_step_to_tx(tx: &ReverseEventSender, step: &HidPulseStep
 }
 
 impl HidOutputSink for HidBridgeSink {
-    fn send_touch_report(&self, report: &[u8]) -> bool {
-        self.dispatch_touch(report, false)
-    }
-
-    fn send_touch_report_ex(&self, report: &TouchReport) -> bool {
+    fn send_touch_report(&self, report: &TouchReport) -> bool {
         self.dispatch_touch(report.as_bytes(), !report.is_coalesceable_drag())
     }
 
@@ -164,10 +159,6 @@ impl HidOutputSink for HidBridgeSink {
 
     fn on_parse_error(&self, raw: &[u8]) {
         self.state.log_hid_parse_error(raw);
-    }
-
-    fn wake_notifier(&self) -> Option<Arc<WakeNotifier>> {
-        self.state.hid.wake()
     }
 }
 

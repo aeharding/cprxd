@@ -6,10 +6,11 @@ use super::hid_sink::{HID_WARN_LOG_INTERVAL, HidLogLimits};
 use crate::{cprx_err, cprx_life};
 use cprx_hid::descriptors::DISPLAY_MAIN_UUID;
 use cprx_hid::pulse::HidPulseQueue;
-use cprx_hid::wake::WakeNotifier;
 use cprx_media::mixer::AudioMixerHandle;
 use cprx_media::rtp_audio::RtpAudioStreamHandle;
 use cprx_media::screen::ScreenStreamHandle;
+use cprx_os::wake::WakeNotifier;
+use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -144,7 +145,6 @@ impl MediaRuntimeState {
 
 /// Owns HID wake notifier, pulse queue, session reset flags, and rate-limited HID diagnostics.
 pub(super) struct HidRuntimeState {
-    wake: Option<Arc<WakeNotifier>>,
     pulses: Arc<HidPulseQueue>,
     session_reset: AtomicBool,
     first_touch: AtomicBool,
@@ -153,23 +153,16 @@ pub(super) struct HidRuntimeState {
 }
 
 impl HidRuntimeState {
-    pub(super) fn new() -> Self {
-        let wake = match WakeNotifier::new() {
-            Ok(w) => Some(Arc::new(w)),
-            Err(e) => {
-                cprx_err!("HID WakeNotifier init failed (falling back to poll): {e}");
-                None
-            }
-        };
-        let pulses = Arc::new(HidPulseQueue::new(wake.clone()));
-        Self {
-            wake,
+    pub(super) fn new() -> io::Result<Self> {
+        let wake = Arc::new(WakeNotifier::new()?);
+        let pulses = Arc::new(HidPulseQueue::new(wake));
+        Ok(Self {
             pulses,
             session_reset: AtomicBool::new(false),
             first_touch: AtomicBool::new(false),
             first_knob: AtomicBool::new(false),
             log_limits: Mutex::new(HidLogLimits::default()),
-        }
+        })
     }
 
     pub(super) fn pulses(&self) -> Arc<HidPulseQueue> {
@@ -180,14 +173,8 @@ impl HidRuntimeState {
         &self.pulses
     }
 
-    pub(super) fn wake(&self) -> Option<Arc<WakeNotifier>> {
-        self.wake.clone()
-    }
-
     pub(super) fn signal_wake(&self) {
-        if let Some(ref w) = self.wake {
-            w.signal();
-        }
+        self.pulses.wake().signal();
     }
 
     pub(super) fn mark_first_touch(&self) -> bool {

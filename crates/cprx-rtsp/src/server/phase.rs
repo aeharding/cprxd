@@ -49,6 +49,7 @@ impl RtspSessionPhase {
     }
 
     /// Returns `true` once `RECORD` has promoted this session to live media/HID streaming.
+    #[cfg(test)]
     pub const fn is_live(&self) -> bool {
         matches!(self, Self::Live { .. })
     }

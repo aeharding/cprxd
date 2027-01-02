@@ -105,16 +105,12 @@ impl SharedRuntimeState {
 
     /// Computes the `poll(2)` timeout in milliseconds capped to the earliest armed session timer
     /// deadline, or `None` if a deadline is already due and the loop should service timers immediately.
-    pub(super) fn control_poll_timeout_ms(
-        &self,
-        now: Instant,
-        has_wake: bool,
-    ) -> Option<libc::c_int> {
-        let base_ms: libc::c_int = if has_wake { 500 } else { 20 };
+    pub(super) fn control_poll_timeout_ms(&self, now: Instant) -> Option<libc::c_int> {
+        const BASE_MS: libc::c_int = 500;
         self.timers
             .lock()
             .ok()
-            .map_or(Some(base_ms), |t| t.poll_timeout_ms(now, base_ms))
+            .map_or(Some(BASE_MS), |t| t.poll_timeout_ms(now, BASE_MS))
     }
 
     pub(super) fn poll_session_timers(&self, now: Instant) {

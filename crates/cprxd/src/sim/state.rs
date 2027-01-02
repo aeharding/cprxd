@@ -8,10 +8,9 @@ use crate::config::EnvConfig;
 use crate::cprx_life;
 use crate::ipc::{
     CallStatus, CarPlayCallState, CarPlayRouteGuidance, ContinuityEvent, ControlServer,
-    ModeStateSnapshot,
+    ModeStateSnapshot, clear_carplay_incoming, touch_carplay_incoming,
 };
 use crate::log;
-use std::fs;
 use std::io::Write;
 use std::os::unix::net::UnixStream;
 use std::path::PathBuf;
@@ -156,26 +155,11 @@ impl SimState {
     }
 
     fn touch_carplay_incoming(&self) {
-        let p = self.opts.run_dir.join("carplay-incoming");
-        if fs::symlink_metadata(&p).is_ok() {
-            return;
-        }
-        let mut opts = fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o644);
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let _ = opts.open(&p);
+        touch_carplay_incoming(&self.opts.run_dir);
     }
 
     pub(super) fn clear_carplay_incoming(&self) {
-        let p = self.opts.run_dir.join("carplay-incoming");
-        if fs::symlink_metadata(&p).is_ok_and(|m| m.file_type().is_file()) {
-            let _ = fs::remove_file(&p);
-        }
+        clear_carplay_incoming(&self.opts.run_dir);
     }
 
     pub(super) fn write_synthetic_vpu_keyframe(&mut self) {

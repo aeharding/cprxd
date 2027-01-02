@@ -3,17 +3,33 @@
 
 use super::discovery::MDNS_BOOST_WINDOW;
 use crate::netinfo::{IfaceNetInfo, query_iface};
+use cprx_os::wake::WakeNotifier;
+use std::io;
+use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(super) enum MdnsPendingAction {
+    #[default]
+    None,
+    Trigger,
+    RefreshQuery,
+    Goodbye,
+}
+
+#[derive(Default)]
+struct MdnsControlState {
+    boost_until: Option<Instant>,
+    clear_cache: bool,
+    pending_action: MdnsPendingAction,
+}
+
 struct MdnsControlShared {
-    boost_until: Mutex<Option<Instant>>,
-    trigger_now: AtomicBool,
-    goodbye_now: AtomicBool,
-    clear_cache: AtomicBool,
-    refresh_query_now: AtomicBool,
+    state: Mutex<MdnsControlState>,
+    wake: Option<WakeNotifier>,
 }
 
 /// Control handle to trigger an aggressive `_airplay._tcp` announce + `_carplay-ctrl._tcp`
@@ -26,93 +42,115 @@ pub struct MdnsControl {
 }
 
 impl MdnsControl {
-    pub(super) fn new() -> Self {
-        Self {
-            shared: Arc::new(MdnsControlShared {
-                boost_until: Mutex::new(None),
-                trigger_now: AtomicBool::new(false),
-                goodbye_now: AtomicBool::new(false),
-                clear_cache: AtomicBool::new(false),
-                refresh_query_now: AtomicBool::new(false),
-            }),
+    pub(super) fn new() -> (Self, Option<io::Error>) {
+        let (wake, wake_err) = match WakeNotifier::new() {
+            Ok(w) => (Some(w), None),
+            Err(e) => (None, Some(e)),
+        };
+        (
+            Self {
+                shared: Arc::new(MdnsControlShared {
+                    state: Mutex::new(MdnsControlState::default()),
+                    wake,
+                }),
+            },
+            wake_err,
+        )
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, MdnsControlState> {
+        self.shared
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Wakes `cprx-mdns` immediately out of `poll(2)` (e.g. on daemon shutdown).
+    pub fn signal_wake(&self) {
+        if let Some(ref w) = self.shared.wake {
+            w.signal();
+        }
+    }
+
+    pub(super) fn wake_fd(&self) -> RawFd {
+        self.shared
+            .wake
+            .as_ref()
+            .map_or(-1, WakeNotifier::read_raw_fd)
+    }
+
+    pub(super) fn drain_wake(&self) {
+        if let Some(ref w) = self.shared.wake {
+            w.drain();
         }
     }
 
     pub fn boost_discovery(&self) {
-        self.shared.goodbye_now.store(false, Ordering::SeqCst);
-        if let Ok(mut g) = self.shared.boost_until.lock() {
-            *g = Some(Instant::now() + MDNS_BOOST_WINDOW);
+        {
+            let mut st = self.lock();
+            st.boost_until = Some(Instant::now() + MDNS_BOOST_WINDOW);
+            st.pending_action = MdnsPendingAction::Trigger;
         }
-        self.shared.trigger_now.store(true, Ordering::SeqCst);
+        self.signal_wake();
     }
 
     /// Requests ONE rate-limited `_carplay-ctrl._tcp` browse query after a cached peer port fails
     /// with `ECONNREFUSED`, without arming a multi-packet burst or extending `boost_until`.
     pub fn refresh_ctrl_peer(&self) {
-        self.shared.refresh_query_now.store(true, Ordering::SeqCst);
+        {
+            let mut st = self.lock();
+            if st.pending_action == MdnsPendingAction::None {
+                st.pending_action = MdnsPendingAction::RefreshQuery;
+            }
+        }
+        self.signal_wake();
     }
 
     /// Schedules an immediate wipe of `MdnsPeerCache` inside `cprx-mdns` so stale addresses
     /// or prior phones can never linger across disconnect/forget/phone-switch transitions.
     pub fn clear_peer_cache(&self) {
-        self.shared.clear_cache.store(true, Ordering::SeqCst);
+        self.lock().clear_cache = true;
+        self.signal_wake();
     }
 
     /// Cancels any active discovery boost, schedules a peer-cache wipe, and sends an immediate
     /// RFC 6762 `TTL=0` goodbye packet so iOS `mDNSResponder` evicts our cached `_airplay._tcp`.
     pub fn send_goodbye(&self) {
-        if let Ok(mut g) = self.shared.boost_until.lock() {
-            *g = None;
+        {
+            let mut st = self.lock();
+            st.boost_until = None;
+            st.clear_cache = true;
+            st.pending_action = MdnsPendingAction::Goodbye;
         }
-        self.shared.trigger_now.store(false, Ordering::SeqCst);
-        self.shared.refresh_query_now.store(false, Ordering::SeqCst);
-        self.shared.clear_cache.store(true, Ordering::SeqCst);
-        self.shared.goodbye_now.store(true, Ordering::SeqCst);
+        self.signal_wake();
     }
 
     pub(super) fn is_boosted(&self, now: Instant) -> bool {
-        self.shared
-            .boost_until
-            .lock()
-            .ok()
-            .and_then(|g| *g)
-            .is_some_and(|until| now < until)
+        self.lock().boost_until.is_some_and(|until| now < until)
     }
 
     pub(super) fn with_boost_until<R>(&self, f: impl FnOnce(&mut Option<Instant>) -> R) -> R {
-        let mut g = self
-            .shared
-            .boost_until
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        f(&mut g)
+        let mut st = self.lock();
+        f(&mut st.boost_until)
     }
 
-    pub(super) fn take_clear_cache(&self) -> bool {
-        self.shared.clear_cache.swap(false, Ordering::SeqCst)
-    }
-
-    pub(super) fn take_goodbye(&self) -> bool {
-        self.shared.goodbye_now.swap(false, Ordering::SeqCst)
-    }
-
-    pub(super) fn take_trigger(&self) -> bool {
-        if self.shared.trigger_now.swap(false, Ordering::SeqCst) {
-            self.shared.refresh_query_now.store(false, Ordering::SeqCst);
-            true
-        } else {
-            false
+    pub(super) fn take_actions(&self, now: Instant) -> (bool, MdnsPendingAction) {
+        let mut st = self.lock();
+        let clear_cache = std::mem::take(&mut st.clear_cache);
+        let action = std::mem::take(&mut st.pending_action);
+        if action == MdnsPendingAction::Trigger {
+            let min_until = now + MDNS_BOOST_WINDOW;
+            if st.boost_until.is_none_or(|u| u < min_until) {
+                st.boost_until = Some(min_until);
+            }
         }
-    }
-
-    pub(super) fn take_refresh_query(&self) -> bool {
-        self.shared.refresh_query_now.swap(false, Ordering::SeqCst)
+        (clear_cache, action)
     }
 }
 
 pub(super) fn wait_for_initial_iface(iface: &str, stop: &AtomicBool) -> Option<IfaceNetInfo> {
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return None;
         }
         let q = query_iface(iface);

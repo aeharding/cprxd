@@ -14,9 +14,13 @@ use crate::rtsp_wire::{
 };
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6, UdpSocket};
+use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
+
+const IO_ERR_LOG_INTERVAL: Duration = Duration::from_secs(5);
+const WATCHDOG_POLL_CAP: Duration = Duration::from_millis(1_000);
 
 /// Remote peer endpoint for outbound RTCP TimeSync `0xD2` probes and inbound peer filtering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -42,6 +46,54 @@ impl TimeSyncPeer {
     }
 }
 
+fn poll_udp_and_wakes(
+    sock_fd: RawFd,
+    stop_wake: Option<RawFd>,
+    boost_wake: Option<RawFd>,
+    timeout_ms: libc::c_int,
+) -> io::Result<(bool, bool)> {
+    let mut pfds = [libc::pollfd {
+        fd: sock_fd,
+        events: libc::POLLIN,
+        revents: 0,
+    }; 3];
+    let mut nfds: libc::nfds_t = 1;
+    let mut boost_idx = None;
+    if let Some(fd) = stop_wake {
+        pfds[nfds as usize] = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        nfds += 1;
+    }
+    if let Some(fd) = boost_wake {
+        boost_idx = Some(nfds as usize);
+        pfds[nfds as usize] = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        nfds += 1;
+    }
+    // SAFETY: `pfds[..nfds]` contains valid open file descriptors owned for this call.
+    let rc = unsafe { libc::poll(pfds.as_mut_ptr(), nfds, timeout_ms) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let sock_ready = (pfds[0].revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0;
+    let boost_ready = boost_idx.is_some_and(|i| (pfds[i].revents & libc::POLLIN) != 0);
+    Ok((sock_ready, boost_ready))
+}
+
+fn duration_to_poll_ms(dur: Duration) -> libc::c_int {
+    if dur.is_zero() {
+        return 0;
+    }
+    let ms = dur.as_nanos().saturating_add(999_999) / 1_000_000;
+    ms.min(i32::MAX as u128) as libc::c_int
+}
+
 struct TimeSyncWorker<FLog> {
     sock: UdpSocket,
     peer_timing_port: u16,
@@ -53,10 +105,7 @@ struct TimeSyncWorker<FLog> {
     on_log: FLog,
     cadence: TimeSyncCadence,
     watchdog: TimeSyncWatchdog,
-    cur_recv_to: Duration,
-    min_rtt_ns: Option<i64>,
-    locked: bool,
-    offset_ns: i64,
+    last_io_err: Option<Instant>,
 }
 
 impl<FLog: Fn(&str) + Send + 'static> TimeSyncWorker<FLog> {
@@ -72,35 +121,103 @@ impl<FLog: Fn(&str) + Send + 'static> TimeSyncWorker<FLog> {
 
         let mut buf = [0u8; 64];
         while !self.stop.is_stopped() {
-            self.maybe_send_probe_and_update_timeout();
-
-            if let Ok((n, src)) = self.sock.recv_from(&mut buf)
-                && n >= TIMESYNC_PKT_LEN
-                && normalize_ip(src.ip()) == self.expected_peer
-            {
-                self.handle_datagram(&buf[..n], src);
+            if self.peer_timing_port > 0 {
+                self.maybe_send_probe();
+                if self.poll_watchdog_timed_out() {
+                    return;
+                }
             }
 
-            if self.peer_timing_port > 0 && self.poll_watchdog_timed_out() {
-                return;
+            let timeout_ms = self.next_poll_timeout_ms();
+            let boost_wake = (self.peer_timing_port > 0)
+                .then(|| self.boost.wake_fd())
+                .flatten();
+            match poll_udp_and_wakes(
+                self.sock.as_raw_fd(),
+                self.stop.wake_fd(),
+                boost_wake,
+                timeout_ms,
+            ) {
+                Ok((sock_ready, boost_ready)) => {
+                    if boost_ready {
+                        self.boost.drain_wake();
+                    }
+                    if sock_ready {
+                        self.drain_socket(&mut buf);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => self.log_io_err("TimeSync poll failed", &e),
             }
         }
     }
 
-    fn maybe_send_probe_and_update_timeout(&mut self) {
+    fn log_io_err(&mut self, context: &str, err: &io::Error) {
+        let now = Instant::now();
+        if self
+            .last_io_err
+            .is_some_and(|prev| now.saturating_duration_since(prev) < IO_ERR_LOG_INTERVAL)
+        {
+            return;
+        }
+        self.last_io_err = Some(now);
+        (self.on_log)(&format!("{context}: {err}"));
+    }
+
+    fn maybe_send_probe(&mut self) {
         let now = Instant::now();
         let keep_awake = self.boost.keep_awake(now);
         let stalled = self.watchdog.is_stalled();
-        if self.peer_timing_port > 0 && self.cadence.is_probe_due(now, keep_awake, stalled) {
+        if self.cadence.is_probe_due(now, keep_awake, stalled) {
             let t1 = mono_ns_to_ntp(now_mono_ns());
             let req = encode_timesync_request(t1);
-            let _ = self.sock.send_to(&req, self.target);
+            if let Err(e) = self.sock.send_to(&req, self.target)
+                && !matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                )
+            {
+                self.log_io_err("TimeSync UDP probe send failed", &e);
+            }
             self.cadence.on_probe_sent(now);
         }
-        let desired_to = self.cadence.recv_timeout(now, keep_awake, stalled);
-        if desired_to != self.cur_recv_to {
-            let _ = self.sock.set_read_timeout(Some(desired_to));
-            self.cur_recv_to = desired_to;
+    }
+
+    fn next_poll_timeout_ms(&self) -> libc::c_int {
+        if self.peer_timing_port == 0 {
+            return if self.stop.wake_fd().is_some() {
+                -1
+            } else {
+                250
+            };
+        }
+        let now = Instant::now();
+        let keep_awake = self.boost.keep_awake(now);
+        let stalled = self.watchdog.is_stalled();
+        let delay = self.cadence.next_probe_delay(now, keep_awake, stalled);
+        let cap = if self.boost.wake_fd().is_some() {
+            WATCHDOG_POLL_CAP
+        } else {
+            Duration::from_millis(100)
+        };
+        duration_to_poll_ms(delay.min(cap))
+    }
+
+    fn drain_socket(&mut self, buf: &mut [u8; 64]) {
+        loop {
+            match self.sock.recv_from(buf) {
+                Ok((n, src)) => {
+                    if n >= TIMESYNC_PKT_LEN && normalize_ip(src.ip()) == self.expected_peer {
+                        self.handle_datagram(&buf[..n], src);
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => {
+                    self.log_io_err("TimeSync UDP recv failed", &e);
+                    break;
+                }
+            }
         }
     }
 
@@ -128,25 +245,6 @@ impl<FLog: Fn(&str) + Send + 'static> TimeSyncWorker<FLog> {
         }
         let rtt_us = (sample.rtt_ns / 1_000).min(i64::from(u32::MAX)) as u32;
         self.liveness.record_timesync_rtt_us(rtt_us);
-        let accept = match self.min_rtt_ns {
-            None => true,
-            Some(min_r) => {
-                sample.rtt_ns <= (min_r * 2).max(4_000_000)
-                    && (!self.locked || sample.rtt_ns <= 25_000_000)
-            }
-        };
-        if accept {
-            self.min_rtt_ns = Some(match self.min_rtt_ns {
-                None => sample.rtt_ns,
-                Some(m) => m.min(sample.rtt_ns),
-            });
-            if !self.locked {
-                self.offset_ns = sample.offset_ns;
-                self.locked = true;
-            } else {
-                self.offset_ns += (sample.offset_ns - self.offset_ns) / 8;
-            }
-        }
     }
 
     fn handle_request(&mut self, pkt: &[u8], t_now: u64, rx_at: Instant, src: SocketAddr) {
@@ -161,7 +259,14 @@ impl<FLog: Fn(&str) + Send + 'static> TimeSyncWorker<FLog> {
         };
         let t1 = u64::from_be_bytes(t1_bytes);
         let resp = encode_timesync_response(t1, t_now, mono_ns_to_ntp(now_mono_ns()));
-        let _ = self.sock.send_to(&resp, src);
+        if let Err(e) = self.sock.send_to(&resp, src)
+            && !matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+            )
+        {
+            self.log_io_err("TimeSync UDP reply send failed", &e);
+        }
     }
 
     /// Only tears down on TimeSync silence when all other session channels are ALSO silent.
@@ -178,7 +283,6 @@ impl<FLog: Fn(&str) + Send + 'static> TimeSyncWorker<FLog> {
                 false
             }
             TimeSyncAction::Timeout => {
-                let _ = self.offset_ns;
                 self.stop.trigger(StopReason::TimesyncTimeout);
                 true
             }
@@ -188,7 +292,8 @@ impl<FLog: Fn(&str) + Send + 'static> TimeSyncWorker<FLog> {
 }
 
 /// Spawns the RTCP TimeSync UDP loop with default adaptive cadence and returns `timingPort`.
-pub fn spawn_timesync<FLog>(
+#[cfg(test)]
+pub(super) fn spawn_timesync<FLog>(
     peer_ip: IpAddr,
     peer_scope_id: u32,
     peer_timing_port: u16,
@@ -229,9 +334,8 @@ where
     // starved behind H.264 video bursts on half-duplex 2.4 GHz Wi-Fi.
     let sock = bind_dual_stack_udp_qos(Some(0xC0))?;
     let local_port = sock.local_addr()?.port();
+    sock.set_nonblocking(true)?;
     let cfg = cfg.sanitized();
-    let cur_recv_to = Duration::from_millis(25);
-    sock.set_read_timeout(Some(cur_recv_to))?;
 
     let expected_peer = normalize_ip(peer.ip);
     let target = peer.target_addr();
@@ -251,10 +355,7 @@ where
                 on_log,
                 cadence: TimeSyncCadence::new(cfg, start_at),
                 watchdog: TimeSyncWatchdog::new(start_at),
-                cur_recv_to,
-                min_rtt_ns: None,
-                locked: false,
-                offset_ns: 0,
+                last_io_err: None,
             }
             .run();
         })?;
@@ -272,18 +373,30 @@ pub fn spawn_keepalive_sink(
 ) -> io::Result<u16> {
     let sock = bind_dual_stack_udp_qos(None)?;
     let local_port = sock.local_addr()?.port();
-    sock.set_read_timeout(Some(Duration::from_millis(250)))?;
+    sock.set_nonblocking(true)?;
     let expected_peer = normalize_ip(peer_ip);
     thread::Builder::new()
         .name("cprx-kplv".into())
         .spawn(move || {
             let mut buf = [0u8; 64];
+            let timeout_ms = if stop.wake_fd().is_some() { -1 } else { 250 };
             while !stop.is_stopped() {
-                if let Ok((n, src)) = sock.recv_from(&mut buf)
-                    && n > 0
-                    && normalize_ip(src.ip()) == expected_peer
-                {
-                    liveness.record_keepalive(Instant::now());
+                match poll_udp_and_wakes(sock.as_raw_fd(), stop.wake_fd(), None, timeout_ms) {
+                    Ok((true, _)) => loop {
+                        match sock.recv_from(&mut buf) {
+                            Ok((n, src)) => {
+                                if n > 0 && normalize_ip(src.ip()) == expected_peer {
+                                    liveness.record_keepalive(Instant::now());
+                                }
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                            Err(_) => break,
+                        }
+                    },
+                    Ok((false, _)) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
                 }
             }
         })?;

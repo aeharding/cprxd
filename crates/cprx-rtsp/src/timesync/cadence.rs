@@ -2,60 +2,51 @@
 //! Adaptive RTCP TimeSync probe cadence, lock-free radio keep-awake boost handle, and liveness
 //! watchdog state machines.
 
+use cprx_os::wake::WakeNotifier;
+use std::os::unix::io::RawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-pub const TIMESYNC_STALL_WARN_MS: u64 = 12_000;
-pub const TIMESYNC_TIMEOUT_MS: u64 = 30_000;
-pub const TIMESYNC_OTHER_CHANNEL_FRESH_MS: u64 = 25_000;
+pub(super) const TIMESYNC_STALL_WARN_MS: u64 = 12_000;
+pub(super) const TIMESYNC_TIMEOUT_MS: u64 = 30_000;
+pub(super) const TIMESYNC_OTHER_CHANNEL_FRESH_MS: u64 = 25_000;
 
-pub const TIMESYNC_DEFAULT_STARTUP_WINDOW_MS: u32 = 4_000;
-pub const TIMESYNC_DEFAULT_LOCK_BURST_PROBES: u8 = 5;
-pub const TIMESYNC_DEFAULT_LOCK_BURST_MS: u32 = 40;
+const TIMESYNC_STARTUP_WINDOW_MS: u32 = 4_000;
+const TIMESYNC_LOCK_BURST_PROBES: u8 = 5;
+const TIMESYNC_LOCK_BURST_MS: u32 = 40;
+const TIMESYNC_BOOST_DURATION_MS: u32 = 3_000;
+const TIMESYNC_SPEECH_MS: u32 = 120;
+const TIMESYNC_STALLED_MS: u32 = 2_000;
+
 pub const TIMESYNC_DEFAULT_STARTUP_MS: u32 = 80;
 pub const TIMESYNC_DEFAULT_BOOST_MS: u32 = 80;
-pub const TIMESYNC_DEFAULT_BOOST_DURATION_MS: u32 = 3_000;
 pub const TIMESYNC_DEFAULT_ACTIVE_SCREEN_MS: u32 = 120;
-pub const TIMESYNC_DEFAULT_SPEECH_MS: u32 = 120;
 pub const TIMESYNC_DEFAULT_STEADY_MS: u32 = 500;
-pub const TIMESYNC_DEFAULT_STALLED_MS: u32 = 2_000;
 /// Backoff floor when 1 consecutive outbound `0xD2` TimeSync probe is still unacknowledged.
-pub const TIMESYNC_UNACKED_BACKOFF_1_MS: u32 = 250;
+pub(super) const TIMESYNC_UNACKED_BACKOFF_1_MS: u32 = 250;
 /// Backoff floor when `>= 2` consecutive outbound `0xD2` TimeSync probes are unacknowledged,
 /// preventing `AC_VO` probes from piling up in AP power-save queues during 2–4 s peer pauses.
-pub const TIMESYNC_UNACKED_BACKOFF_MAX_MS: u32 = 500;
+pub(super) const TIMESYNC_UNACKED_BACKOFF_MAX_MS: u32 = 500;
 
 /// Adaptive RTCP TimeSync cadence configuration keeping wireless peer STAs awake across
 /// session bring-up, active Controller screen ownership, interactive touch/knob input,
 /// and duplex voice/speech transitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TimeSyncConfig {
-    pub startup_window_ms: u32,
-    pub lock_burst_probes: u8,
-    pub lock_burst_interval_ms: u32,
     pub startup_interval_ms: u32,
     pub boost_interval_ms: u32,
-    pub boost_duration_ms: u32,
     pub active_screen_interval_ms: u32,
-    pub speech_interval_ms: u32,
     pub steady_interval_ms: u32,
-    pub stalled_interval_ms: u32,
 }
 
 impl Default for TimeSyncConfig {
     fn default() -> Self {
         Self {
-            startup_window_ms: TIMESYNC_DEFAULT_STARTUP_WINDOW_MS,
-            lock_burst_probes: TIMESYNC_DEFAULT_LOCK_BURST_PROBES,
-            lock_burst_interval_ms: TIMESYNC_DEFAULT_LOCK_BURST_MS,
             startup_interval_ms: TIMESYNC_DEFAULT_STARTUP_MS,
             boost_interval_ms: TIMESYNC_DEFAULT_BOOST_MS,
-            boost_duration_ms: TIMESYNC_DEFAULT_BOOST_DURATION_MS,
             active_screen_interval_ms: TIMESYNC_DEFAULT_ACTIVE_SCREEN_MS,
-            speech_interval_ms: TIMESYNC_DEFAULT_SPEECH_MS,
             steady_interval_ms: TIMESYNC_DEFAULT_STEADY_MS,
-            stalled_interval_ms: TIMESYNC_DEFAULT_STALLED_MS,
         }
     }
 }
@@ -63,41 +54,31 @@ impl Default for TimeSyncConfig {
 impl TimeSyncConfig {
     pub const fn sanitized(self) -> Self {
         Self {
-            startup_window_ms: clamp_u32(self.startup_window_ms, 0, 15_000),
-            lock_burst_probes: if self.lock_burst_probes > 10 {
-                10
-            } else {
-                self.lock_burst_probes
-            },
-            lock_burst_interval_ms: clamp_u32(self.lock_burst_interval_ms, 20, 250),
             startup_interval_ms: clamp_u32(self.startup_interval_ms, 40, 1_000),
             boost_interval_ms: clamp_u32(self.boost_interval_ms, 40, 1_000),
-            boost_duration_ms: clamp_u32(self.boost_duration_ms, 250, 15_000),
             active_screen_interval_ms: clamp_u32(self.active_screen_interval_ms, 40, 1_000),
-            speech_interval_ms: clamp_u32(self.speech_interval_ms, 40, 1_000),
             steady_interval_ms: clamp_u32(self.steady_interval_ms, 100, 2_000),
-            stalled_interval_ms: clamp_u32(self.stalled_interval_ms, 500, 5_000),
         }
     }
 
     pub const fn boost_duration(self) -> Duration {
-        Duration::from_millis(self.boost_duration_ms as u64)
+        Duration::from_millis(TIMESYNC_BOOST_DURATION_MS as u64)
     }
 
     pub fn format_summary(self) -> String {
         let c = self.sanitized();
         format!(
             "burst={}x{}ms startup={}ms/{}ms boost={}ms/{}ms screen={}ms speech={}ms steady={}ms stalled={}ms",
-            c.lock_burst_probes,
-            c.lock_burst_interval_ms,
+            TIMESYNC_LOCK_BURST_PROBES,
+            TIMESYNC_LOCK_BURST_MS,
             c.startup_interval_ms,
-            c.startup_window_ms,
+            TIMESYNC_STARTUP_WINDOW_MS,
             c.boost_interval_ms,
-            c.boost_duration_ms,
+            TIMESYNC_BOOST_DURATION_MS,
             c.active_screen_interval_ms,
-            c.speech_interval_ms,
+            TIMESYNC_SPEECH_MS,
             c.steady_interval_ms,
-            c.stalled_interval_ms,
+            TIMESYNC_STALLED_MS,
         )
     }
 }
@@ -134,6 +115,7 @@ struct TimeSyncBoostInner {
     boost_until_ms: AtomicU32,
     screen_active: AtomicBool,
     speech_active: AtomicBool,
+    wake: Option<WakeNotifier>,
 }
 
 /// Lock-free handle shared between RTSP `SETUP`/`MODES_CHANGED`, HID input, and `cprx-timesync`
@@ -156,6 +138,7 @@ impl TimeSyncBoostHandle {
                 boost_until_ms: AtomicU32::new(0),
                 screen_active: AtomicBool::new(false),
                 speech_active: AtomicBool::new(false),
+                wake: WakeNotifier::new().ok(),
             }),
         }
     }
@@ -174,9 +157,15 @@ impl TimeSyncBoostHandle {
             .min(u128::from(u32::MAX)) as u32;
         let add_ms = dur.as_millis().min(u128::from(u32::MAX)) as u32;
         let target_ms = now_ms.saturating_add(add_ms.max(1)).max(1);
-        self.inner
+        let prev = self
+            .inner
             .boost_until_ms
             .fetch_max(target_ms, Ordering::AcqRel);
+        if prev <= now_ms.saturating_add(1)
+            && let Some(ref wake) = self.inner.wake
+        {
+            wake.signal();
+        }
     }
 
     pub fn is_boosted(&self, now: Instant) -> bool {
@@ -192,7 +181,13 @@ impl TimeSyncBoostHandle {
     }
 
     pub fn set_screen_active(&self, active: bool) {
-        self.inner.screen_active.store(active, Ordering::Release);
+        let prev = self.inner.screen_active.swap(active, Ordering::AcqRel);
+        if !prev
+            && active
+            && let Some(ref wake) = self.inner.wake
+        {
+            wake.signal();
+        }
     }
 
     pub fn is_screen_active(&self) -> bool {
@@ -200,11 +195,27 @@ impl TimeSyncBoostHandle {
     }
 
     pub fn set_speech_active(&self, active: bool) {
-        self.inner.speech_active.store(active, Ordering::Release);
+        let prev = self.inner.speech_active.swap(active, Ordering::AcqRel);
+        if !prev
+            && active
+            && let Some(ref wake) = self.inner.wake
+        {
+            wake.signal();
+        }
     }
 
     pub fn is_speech_active(&self) -> bool {
         self.inner.speech_active.load(Ordering::Acquire)
+    }
+
+    pub(super) fn wake_fd(&self) -> Option<RawFd> {
+        self.inner.wake.as_ref().map(WakeNotifier::read_raw_fd)
+    }
+
+    pub(super) fn drain_wake(&self) {
+        if let Some(ref wake) = self.inner.wake {
+            wake.drain();
+        }
     }
 
     /// Samples the effective keep-awake state at `now` for [`TimeSyncCadence`].
@@ -259,13 +270,14 @@ impl TimeSyncCadence {
         }
     }
 
-    pub fn unacked_probes(&self) -> u32 {
+    #[cfg(test)]
+    pub(super) fn unacked_probes(&self) -> u32 {
         self.unacked_probes
     }
 
     fn in_startup(&self, now: Instant) -> bool {
         now.saturating_duration_since(self.started_at)
-            < Duration::from_millis(u64::from(self.cfg.startup_window_ms))
+            < Duration::from_millis(u64::from(TIMESYNC_STARTUP_WINDOW_MS))
     }
 
     pub fn current_interval(
@@ -275,10 +287,10 @@ impl TimeSyncCadence {
         stalled: bool,
     ) -> Duration {
         if stalled {
-            return Duration::from_millis(u64::from(self.cfg.stalled_interval_ms));
+            return Duration::from_millis(u64::from(TIMESYNC_STALLED_MS));
         }
-        let base_ms = if self.probes_sent < u32::from(self.cfg.lock_burst_probes) {
-            self.cfg.lock_burst_interval_ms
+        let base_ms = if self.probes_sent < u32::from(TIMESYNC_LOCK_BURST_PROBES) {
+            TIMESYNC_LOCK_BURST_MS
         } else if self.in_startup(now) {
             if keep_awake == TimeSyncKeepAwake::Boosted {
                 self.cfg.startup_interval_ms.min(self.cfg.boost_interval_ms)
@@ -288,12 +300,11 @@ impl TimeSyncCadence {
         } else {
             match keep_awake {
                 TimeSyncKeepAwake::Boosted => self.cfg.boost_interval_ms,
-                TimeSyncKeepAwake::ActiveScreenAndSpeech => self
-                    .cfg
-                    .active_screen_interval_ms
-                    .min(self.cfg.speech_interval_ms),
+                TimeSyncKeepAwake::ActiveScreenAndSpeech => {
+                    self.cfg.active_screen_interval_ms.min(TIMESYNC_SPEECH_MS)
+                }
                 TimeSyncKeepAwake::ActiveScreen => self.cfg.active_screen_interval_ms,
-                TimeSyncKeepAwake::Speech => self.cfg.speech_interval_ms,
+                TimeSyncKeepAwake::Speech => TIMESYNC_SPEECH_MS,
                 TimeSyncKeepAwake::Idle => self.cfg.steady_interval_ms,
             }
         };
@@ -308,13 +319,22 @@ impl TimeSyncCadence {
     /// Returns `true` when the next `0xD2` TimeSync probe should be transmitted immediately
     /// (reacting immediately if a boost or valid reply shortens the active interval mid-wait).
     pub fn is_probe_due(&self, now: Instant, keep_awake: TimeSyncKeepAwake, stalled: bool) -> bool {
-        match self.last_probe_at {
-            None => true,
-            Some(last) => {
-                now.saturating_duration_since(last)
-                    >= self.current_interval(now, keep_awake, stalled)
-            }
-        }
+        self.next_probe_delay(now, keep_awake, stalled).is_zero()
+    }
+
+    /// Remaining duration until the next outbound `0xD2` TimeSync probe is due (`Duration::ZERO`
+    /// when a probe is immediately due).
+    pub fn next_probe_delay(
+        &self,
+        now: Instant,
+        keep_awake: TimeSyncKeepAwake,
+        stalled: bool,
+    ) -> Duration {
+        let Some(last) = self.last_probe_at else {
+            return Duration::ZERO;
+        };
+        self.current_interval(now, keep_awake, stalled)
+            .saturating_sub(now.saturating_duration_since(last))
     }
 
     pub fn on_probe_sent(&mut self, now: Instant) {
@@ -327,36 +347,6 @@ impl TimeSyncCadence {
     /// active `burst`/`startup`/`boost`/`screen`/`speech` pacing resumes immediately.
     pub fn on_reply_received(&mut self) {
         self.unacked_probes = 0;
-    }
-
-    /// Socket `recv_from` timeout sized so fast `burst`/`startup`/`boost`/`screen`/`speech`
-    /// schedules (`40–120 ms`) are never overshot (`25 ms` active when peer is replying or within
-    /// the first `25 ms` in-flight RTT window of a single probe vs `50 ms` once a probe goes
-    /// unacknowledged past its first `25 ms` `recv_from` window or `>= 2` consecutive probes are
-    /// unacked, idle steady, or stalled; keeping `25 ms` during normal `< 25 ms` in-flight RTT
-    /// avoids thrashing `setsockopt(SO_RCVTIMEO)` twice per healthy probe-reply cycle, and
-    /// `recv_from` still wakes immediately when a UDP reply arrives).
-    pub fn recv_timeout(
-        &self,
-        now: Instant,
-        keep_awake: TimeSyncKeepAwake,
-        stalled: bool,
-    ) -> Duration {
-        let awaiting_stale_reply = self.unacked_probes >= 2
-            || (self.unacked_probes == 1
-                && self.last_probe_at.is_some_and(|t| {
-                    now.saturating_duration_since(t) >= Duration::from_millis(25)
-                }));
-        if !stalled
-            && !awaiting_stale_reply
-            && (self.probes_sent < u32::from(self.cfg.lock_burst_probes)
-                || self.in_startup(now)
-                || keep_awake != TimeSyncKeepAwake::Idle)
-        {
-            Duration::from_millis(25)
-        } else {
-            Duration::from_millis(50)
-        }
     }
 }
 
@@ -388,14 +378,6 @@ impl TimeSyncWatchdog {
 
     pub fn is_stalled(&self) -> bool {
         self.stalled
-    }
-
-    pub fn probe_interval(&self) -> Duration {
-        if self.stalled {
-            Duration::from_millis(2_000)
-        } else {
-            Duration::from_millis(1_000)
-        }
     }
 
     pub fn on_rx(&mut self, now: Instant) -> TimeSyncAction {

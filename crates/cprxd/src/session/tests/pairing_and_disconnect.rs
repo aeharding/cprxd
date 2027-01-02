@@ -182,6 +182,7 @@ fn set_pairing_mode_suppresses_rtsp_tcp_reconnect_expires_on_timeout_and_logs() 
     );
 
     stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -271,6 +272,7 @@ fn explicit_disconnect_refuses_rtsp_and_clears_ctrl_inviter_until_connect_sessio
     );
 
     stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

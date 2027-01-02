@@ -6,7 +6,8 @@ use crate::session::hid_sink::DaemonScreenCallbacks;
 use crate::{cprx_err, cprx_life, log};
 use cprx_media::mixer::MixerLane;
 use cprx_media::rtp_audio::{
-    RtpAudioEvent, RtpAudioStatsSnapshot, RtpAudioStreamConfig, spawn_rtp_audio_stream,
+    RtpAudioEvent, RtpAudioStatsSnapshot, RtpAudioStreamConfig, RtpAudioStreamHandle,
+    spawn_rtp_audio_stream,
 };
 use cprx_media::screen::{ScreenStreamConfig, spawn_screen_receiver};
 use cprx_rtsp::server::{AudioStreamPorts, AudioStreamSetup, ScreenStreamSetup};
@@ -19,37 +20,25 @@ pub(super) fn log_close_audio(
     s: RtpAudioStatsSnapshot,
     alt_underruns_delta: u32,
 ) {
-    if stream_type == 101 || lane == MixerLane::AltPrompt {
-        cprx_life!(
-            "CARPLAY_CLOSE_AUDIO",
-            "stream_type={stream_type} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={} rtp_ooo={} rtp_lost={} rtp_rtx_tx={} rtp_rtx_ok={} alt_underruns={alt_underruns_delta}",
-            s.rx_packets,
-            s.rx_frames,
-            s.ctrl_rx_packets,
-            s.max_peak_i16,
-            s.decrypt_errs,
-            s.decode_errs,
-            s.rtp_ooo,
-            s.rtp_lost,
-            s.rtp_rtx_tx,
-            s.rtp_rtx_ok
-        );
+    let alt_suffix = if stream_type == 101 || lane == MixerLane::AltPrompt {
+        format!(" alt_underruns={alt_underruns_delta}")
     } else {
-        cprx_life!(
-            "CARPLAY_CLOSE_AUDIO",
-            "stream_type={stream_type} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={} rtp_ooo={} rtp_lost={} rtp_rtx_tx={} rtp_rtx_ok={}",
-            s.rx_packets,
-            s.rx_frames,
-            s.ctrl_rx_packets,
-            s.max_peak_i16,
-            s.decrypt_errs,
-            s.decode_errs,
-            s.rtp_ooo,
-            s.rtp_lost,
-            s.rtp_rtx_tx,
-            s.rtp_rtx_ok
-        );
-    }
+        String::new()
+    };
+    cprx_life!(
+        "CARPLAY_CLOSE_AUDIO",
+        "stream_type={stream_type} rx_pkts={} rx_frames={} ctrl_rx_pkts={} max_peak_i16={} decrypt_errs={} decode_errs={} rtp_ooo={} rtp_lost={} rtp_rtx_tx={} rtp_rtx_ok={}{alt_suffix}",
+        s.rx_packets,
+        s.rx_frames,
+        s.ctrl_rx_packets,
+        s.max_peak_i16,
+        s.decrypt_errs,
+        s.decode_errs,
+        s.rtp_ooo,
+        s.rtp_lost,
+        s.rtp_rtx_tx,
+        s.rtp_rtx_ok
+    );
 }
 
 pub(super) fn setup_screen(
@@ -144,34 +133,25 @@ pub(super) fn setup_audio(
     })
 }
 
-pub(super) fn teardown_audio(state: &SharedRuntimeState, stream_type: u8) {
-    let closed_streams = state.media.remove_audio_streams_by_type(stream_type);
-    for h in &closed_streams {
+fn close_audio_streams(state: &SharedRuntimeState, streams: Vec<RtpAudioStreamHandle>) {
+    for h in &streams {
         h.stop();
     }
     let alt_underruns_now = state
         .audio_mixer()
         .map(|m| m.alt_underrun_count())
         .unwrap_or(0);
-    for h in closed_streams {
-        let s = h.stats_snapshot();
-        let alt_delta = alt_underruns_now.saturating_sub(h.alt_underruns_start);
-        log_close_audio(stream_type, h.lane, s, alt_delta);
-    }
-}
-
-pub(super) fn close_all_audio_streams(state: &SharedRuntimeState) {
-    let drained_streams = state.media.drain_audio_streams();
-    for h in &drained_streams {
-        h.stop();
-    }
-    let alt_underruns_now = state
-        .audio_mixer()
-        .map(|m| m.alt_underrun_count())
-        .unwrap_or(0);
-    for h in drained_streams {
+    for h in streams {
         let s = h.stats_snapshot();
         let alt_delta = alt_underruns_now.saturating_sub(h.alt_underruns_start);
         log_close_audio(h.stream_type, h.lane, s, alt_delta);
     }
+}
+
+pub(super) fn teardown_audio(state: &SharedRuntimeState, stream_type: u8) {
+    close_audio_streams(state, state.media.remove_audio_streams_by_type(stream_type));
+}
+
+pub(super) fn close_all_audio_streams(state: &SharedRuntimeState) {
+    close_audio_streams(state, state.media.drain_audio_streams());
 }

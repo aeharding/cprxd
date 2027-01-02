@@ -10,6 +10,7 @@ use super::{
     XRUN_LOG_INTERVAL, frames_to_ms_ceil,
 };
 use crate::alsa::StereoPlaybackSink;
+pub(super) use cprx_os::time::mono_ms;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -477,18 +478,4 @@ pub(super) fn dispatch_edges(cb: &dyn MixerCallbacks, edges: MixerEdgeEvents) {
     if let Some(s) = edges.nav_split_state {
         cb.on_nav_split_state(s);
     }
-}
-
-pub(super) fn mono_ms() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `ts` is a valid stack-allocated `libc::timespec` writable by `clock_gettime`.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 && ts.tv_sec >= 0 {
-        return (ts.tv_sec as u64)
-            .saturating_mul(1_000)
-            .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000);
-    }
-    0
 }

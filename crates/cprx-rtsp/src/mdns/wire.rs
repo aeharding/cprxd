@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! RFC 6762 / RFC 6763 DNS wire packet encoding and query/name decoding helpers.
 
+#[cfg(target_os = "linux")]
+use super::CARPLAY_CTRL_SERVICE;
+#[cfg(test)]
+use super::CarPlayCtrlPeer;
+#[cfg(test)]
 use super::cache::MdnsPeerCache;
 use super::{
-    AIRPLAY_SERVICE, CARPLAY_CTRL_SERVICE, CLASS_IN, CLASS_IN_FLUSH, CarPlayCtrlPeer,
-    DNSSD_SERVICES_ENUM, MdnsServiceConfig, TYPE_A, TYPE_AAAA, TYPE_PTR, TYPE_SRV, TYPE_TXT,
+    AIRPLAY_SERVICE, CLASS_IN, CLASS_IN_FLUSH, DNSSD_SERVICES_ENUM, MdnsServiceConfig, TYPE_A,
+    TYPE_AAAA, TYPE_PTR, TYPE_SRV, TYPE_TXT,
 };
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -104,13 +109,7 @@ pub fn build_airplay_response(
 
     // 4. TXT <instance>._airplay._tcp.local
     {
-        let mut rdata = Vec::new();
-        for entry in cfg.txt_entries() {
-            let b = entry.as_bytes();
-            let len = b.len().min(255);
-            rdata.push(len as u8);
-            rdata.extend_from_slice(&b[..len]);
-        }
+        let rdata = cfg.txt_fields().encode_wire();
         push_rr(
             &mut answers,
             &inst_fqdn,
@@ -160,6 +159,7 @@ pub fn build_airplay_response(
 }
 
 /// Builds an mDNS PTR query browsing for `_carplay-ctrl._tcp.local.`.
+#[cfg(target_os = "linux")]
 pub fn build_carplay_ctrl_query() -> Vec<u8> {
     let mut pkt = Vec::with_capacity(64);
     pkt.extend_from_slice(&0u16.to_be_bytes()); // ID
@@ -219,13 +219,6 @@ pub(super) fn read_dns_name(pkt: &[u8], mut off: usize) -> Option<(String, usize
     Some((labels.join("."), end_off))
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ParsedQuestion {
-    pub name: String,
-    pub qtype: u16,
-    pub unicast_response: bool,
-}
-
 /// Inspects an incoming mDNS query packet and returns whether it asks for our AirPlay service
 /// or host, and whether the querier requested a unicast (`QU`) reply.
 pub fn parse_relevant_query(pkt: &[u8], cfg: &MdnsServiceConfig) -> Option<bool> {
@@ -267,6 +260,7 @@ pub fn parse_relevant_query(pkt: &[u8], cfg: &MdnsServiceConfig) -> Option<bool>
 }
 
 /// Parses an incoming mDNS response for `_carplay-ctrl._tcp.local.` announcements.
+#[cfg(test)]
 pub fn parse_carplay_ctrl_response(pkt: &[u8]) -> Option<CarPlayCtrlPeer> {
     let mut cache = MdnsPeerCache::default();
     cache.ingest(pkt, None)

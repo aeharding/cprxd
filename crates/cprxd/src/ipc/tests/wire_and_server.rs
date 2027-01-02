@@ -416,27 +416,27 @@ fn golden_system_and_time_events() -> Vec<(u64, ContinuityEvent)> {
         ),
         (
             1400,
-            PhoneTimeSample {
+            ContinuityEvent::TimeObservation {
                 source: TimeObservationSource::Iap2DeviceTime,
+                valid: true,
                 observed_mono_ms: 1395,
-                utc_ms: 1_765_315_200_000,
+                utc_ms: Some(1_765_315_200_000),
                 utc_offset_min: Some(-360),
                 dst_offset_min: Some(0),
                 uncertainty_ms: Some(1000),
-            }
-            .to_event(),
+            },
         ),
         (
             1401,
-            PhoneTimeSample {
+            ContinuityEvent::TimeObservation {
                 source: TimeObservationSource::AirplayTimesync,
+                valid: true,
                 observed_mono_ms: 1400,
-                utc_ms: 1_765_315_200_123,
+                utc_ms: Some(1_765_315_200_123),
                 utc_offset_min: None,
                 dst_offset_min: None,
                 uncertainty_ms: Some(4),
-            }
-            .to_event(),
+            },
         ),
         (
             1402,
@@ -476,30 +476,30 @@ fn golden_ipc_v1_events_fixture_matches_exact_wire_json() {
 
 #[test]
 fn time_observation_allows_unusual_unix_epochs_and_omits_optional_fields_when_invalid() {
-    let y1975 = PhoneTimeSample {
+    let y1975 = ContinuityEvent::TimeObservation {
         source: TimeObservationSource::Iap2DeviceTime,
+        valid: true,
         observed_mono_ms: 50,
-        utc_ms: 157_766_400_000,
+        utc_ms: Some(157_766_400_000),
         utc_offset_min: Some(330),
         dst_offset_min: Some(0),
         uncertainty_ms: Some(1000),
-    }
-    .to_event();
+    };
     let line_1975 = ContinuityEnvelope::event(51, y1975)
         .to_ndjson_line()
         .unwrap();
     assert!(line_1975.contains("\"utc_ms\":157766400000"));
     assert!(line_1975.contains("\"utc_offset_min\":330"));
 
-    let pre_epoch = PhoneTimeSample {
+    let pre_epoch = ContinuityEvent::TimeObservation {
         source: TimeObservationSource::AirplayTimesync,
+        valid: true,
         observed_mono_ms: 60,
-        utc_ms: -86_400_000,
+        utc_ms: Some(-86_400_000),
         utc_offset_min: None,
         dst_offset_min: None,
         uncertainty_ms: None,
-    }
-    .to_event();
+    };
     let line_neg = ContinuityEnvelope::event(61, pre_epoch)
         .to_ndjson_line()
         .unwrap();

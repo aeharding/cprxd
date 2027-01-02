@@ -7,7 +7,7 @@ mod encode;
 mod tests;
 
 pub use decode::decode;
-pub use encode::encode;
+pub use encode::{encode, encode_into};
 
 pub(super) const BPLIST_MAGIC: &[u8; 8] = b"bplist00";
 pub(super) const MAX_PLIST_DEPTH: usize = 32;

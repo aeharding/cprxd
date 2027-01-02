@@ -22,7 +22,6 @@ pub struct RevokedProvisional {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct PendingFirstPair {
     pub(super) expected_bt_mac: String,
-    pub(super) armed_at: Instant,
     pub(super) expires_at: Instant,
     pub(super) provisional_cid: Option<String>,
     pub(super) provisional_prev_ltpk: Option<[u8; 32]>,
@@ -45,13 +44,6 @@ pub enum DisableBtPolicyVerdict {
         imposter_bt_mac: String,
         provisional: RevokedProvisional,
     },
-}
-
-/// Outcome of [`ConnectionPolicy::on_session_live`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct SessionLivePolicyOutcome {
-    pub entered_live_coex: bool,
-    pub awaiting_provisional_disable_bt: bool,
 }
 
 /// Outcome of [`ConnectionPolicy::on_session_ended`].
@@ -114,7 +106,6 @@ impl ConnectionPolicyInner {
         self.clear_pending_first_pair();
         self.pending_first_pair = Some(PendingFirstPair {
             expected_bt_mac,
-            armed_at: now,
             expires_at: now + window,
             provisional_cid: None,
             provisional_prev_ltpk: None,
@@ -299,9 +290,8 @@ impl ConnectionPolicy {
             return DisableBtPolicyVerdict::ProvisionalConfirmed { expected_bt_mac };
         }
         let pending = st.pending_first_pair.take();
-        let (armed_at, prev_expires_at, prov_cid, prov_prev_ltpk) = match pending {
+        let (prev_expires_at, prov_cid, prov_prev_ltpk) = match pending {
             Some(p) => (
-                p.armed_at,
                 p.expires_at,
                 p.provisional_cid
                     .or_else(|| controller_id.map(ToOwned::to_owned))
@@ -309,7 +299,6 @@ impl ConnectionPolicy {
                 p.provisional_prev_ltpk,
             ),
             None => (
-                now,
                 now + BT_HANDOFF_AUTH_WINDOW,
                 controller_id.map(ToOwned::to_owned).unwrap_or_default(),
                 None,
@@ -324,7 +313,6 @@ impl ConnectionPolicy {
         let restored_expires = prev_expires_at.max(now + BT_HANDOFF_AUTH_WINDOW);
         st.pending_first_pair = Some(PendingFirstPair {
             expected_bt_mac: expected_bt_mac.clone(),
-            armed_at,
             expires_at: restored_expires,
             provisional_cid: None,
             provisional_prev_ltpk: None,

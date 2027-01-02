@@ -13,6 +13,7 @@ pub struct NetlinkRouteWake {
 }
 
 impl NetlinkRouteWake {
+    #[cfg(target_os = "linux")]
     pub fn merge(&mut self, other: Self) {
         self.iface_addr_changed |= other.iface_addr_changed;
         self.neighbor_active |= other.neighbor_active;

@@ -13,17 +13,19 @@ mod wire;
 mod tests;
 
 #[cfg(any(feature = "sim", test))]
-pub use schema::BorrowReason;
+pub use schema::{BorrowReason, TimeObservationSource};
 pub use schema::{
     CallDirection, CallStatus, CarPlayCallState, CarPlayHidAction, CarPlayManeuverType,
     CarPlayRouteGuidance, CarPlayRouteState, DistanceUnits, Entity, HidInputMode,
     MainAudioModeSnapshot, ModeChangeRequest, ModeStateSnapshot, ModeTransferType,
-    NmeaSentenceMask, OemIconDescriptor, PhoneTimeSample, ResourceConstraint, ResourceTransfer,
-    ScreenModeSnapshot, SpeechMode, SpeechState, TimeObservationSource,
+    NmeaSentenceMask, OemIconDescriptor, ResourceConstraint, ResourceTransfer, ScreenModeSnapshot,
+    SpeechMode, SpeechState,
 };
 #[cfg(test)]
 pub use schema::{GnssFix, GnssFixQuality, KinematicsSentenceMask, PositionSentenceMask};
-pub use server::{ControlServer, GpsDgramServer, ensure_run_dir};
+pub use server::{
+    ControlServer, GpsDgramServer, clear_carplay_incoming, ensure_run_dir, touch_carplay_incoming,
+};
 #[cfg(test)]
 pub use wire::{
     CONTINUITY_API_VERSION, ContinuityEnvelope, ContinuityMessage, MAX_IPC_LINE_BYTES, hello_event,

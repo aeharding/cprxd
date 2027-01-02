@@ -2,6 +2,7 @@
 //! Fail-closed OEM return icon PNG loader and IEEE CRC-32 validator
 //! (`docs/IPC_V1.md` §3.3).
 
+use cprx_rtsp::info::OemIconInfo;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 #[cfg(unix)]
@@ -11,29 +12,6 @@ use std::path::{Component, Path, PathBuf};
 pub const MAX_OEM_ICON_BYTES: usize = 512 * 1024;
 pub const OEM_ICON_SIZES_PX: [u16; 3] = [120, 180, 256];
 const PNG_SIG: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
-
-#[derive(Debug, Clone)]
-pub struct ValidatedOemIcon {
-    pub width_px: u16,
-    pub height_px: u16,
-    pub prerendered: bool,
-    pub png_bytes: Vec<u8>,
-}
-
-pub fn png_crc32(bytes: &[u8]) -> u32 {
-    let mut crc = 0xFFFF_FFFFu32;
-    for &b in bytes {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            if (crc & 1) != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
-}
 
 pub fn validate_path(path: &str) -> Result<(), &'static str> {
     if path.is_empty() || path.len() > 256 {
@@ -66,7 +44,7 @@ pub fn validate_oem_png(bytes: &[u8]) -> Result<u16, &'static str> {
         return Err("invalid IHDR header");
     }
     let ihdr_crc = u32::from_be_bytes([bytes[29], bytes[30], bytes[31], bytes[32]]);
-    if png_crc32(&bytes[12..29]) != ihdr_crc {
+    if crc32fast::hash(&bytes[12..29]) != ihdr_crc {
         return Err("IHDR CRC-32 mismatch");
     }
     let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
@@ -111,7 +89,7 @@ pub fn validate_oem_png(bytes: &[u8]) -> Result<u16, &'static str> {
             bytes[crc_start + 2],
             bytes[crc_start + 3],
         ]);
-        if png_crc32(&bytes[off + 4..crc_start]) != stored_crc {
+        if crc32fast::hash(&bytes[off + 4..crc_start]) != stored_crc {
             return Err("PNG chunk CRC-32 mismatch");
         }
         if ctype == b"PLTE" {
@@ -145,10 +123,7 @@ pub fn validate_oem_png(bytes: &[u8]) -> Result<u16, &'static str> {
 }
 
 /// Loads one validated regular-file OEM icon (rejecting symlinks and `..` traversal).
-pub fn load_oem_icon_file(
-    path: &Path,
-    prerendered: bool,
-) -> Result<ValidatedOemIcon, &'static str> {
+pub fn load_oem_icon_file(path: &Path, prerendered: bool) -> Result<OemIconInfo, &'static str> {
     let path_str = path.to_str().ok_or("non-utf8 icon path")?;
     validate_path(path_str)?;
     let link_meta = fs::symlink_metadata(path).map_err(|_| "stat icon failed")?;
@@ -175,7 +150,7 @@ pub fn load_oem_icon_file(
         return Err("icon exceeds 512 KiB");
     }
     let px = validate_oem_png(&bytes)?;
-    Ok(ValidatedOemIcon {
+    Ok(OemIconInfo {
         width_px: px,
         height_px: px,
         prerendered,
@@ -188,7 +163,7 @@ pub fn load_oem_icon_file(
 /// yet fails validation/read/dimension checks.
 pub fn load_oem_icons_from_dir_with_errors(
     dir: &Path,
-) -> (Vec<ValidatedOemIcon>, Vec<(PathBuf, &'static str)>) {
+) -> (Vec<OemIconInfo>, Vec<(PathBuf, &'static str)>) {
     let mut out = Vec::new();
     let mut errs = Vec::new();
     for size in OEM_ICON_SIZES_PX {
@@ -231,16 +206,16 @@ mod tests {
         ihdr.extend_from_slice(&[8, 6, 0, 0, 0]); // 8-bit RGBA non-interlaced
         out.extend_from_slice(&13u32.to_be_bytes());
         out.extend_from_slice(&ihdr);
-        out.extend_from_slice(&png_crc32(&ihdr).to_be_bytes());
+        out.extend_from_slice(&crc32fast::hash(&ihdr).to_be_bytes());
 
         let idat = b"IDAT\x78\x9c\x63\x00\x00\x00\x02\x00\x01";
         out.extend_from_slice(&((idat.len() - 4) as u32).to_be_bytes());
         out.extend_from_slice(idat);
-        out.extend_from_slice(&png_crc32(idat).to_be_bytes());
+        out.extend_from_slice(&crc32fast::hash(idat).to_be_bytes());
 
         out.extend_from_slice(&0u32.to_be_bytes());
         out.extend_from_slice(b"IEND");
-        out.extend_from_slice(&png_crc32(b"IEND").to_be_bytes());
+        out.extend_from_slice(&crc32fast::hash(b"IEND").to_be_bytes());
         out
     }
 
@@ -287,7 +262,7 @@ mod tests {
         let mut out = Vec::with_capacity(12 + data.len());
         out.extend_from_slice(&(data.len() as u32).to_be_bytes());
         out.extend_from_slice(&body);
-        out.extend_from_slice(&png_crc32(&body).to_be_bytes());
+        out.extend_from_slice(&crc32fast::hash(&body).to_be_bytes());
         out
     }
 
@@ -361,7 +336,7 @@ mod tests {
         // Unsupported bit_depth=4 or interlace=1 -> rejected
         let mut bad_depth = make_indexed_png(120, Some(48), false);
         bad_depth[24] = 4;
-        let new_crc = png_crc32(&bad_depth[12..29]);
+        let new_crc = crc32fast::hash(&bad_depth[12..29]);
         bad_depth[29..33].copy_from_slice(&new_crc.to_be_bytes());
         assert!(validate_oem_png(&bad_depth).is_err());
     }

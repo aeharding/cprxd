@@ -484,7 +484,7 @@ fn happy_eyeballs_immediate_primary_error_bypasses_stagger() {
 
 #[test]
 fn happy_eyeballs_stalled_primary_dials_fallback_after_stagger_and_lets_fallback_win() {
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
     // A listening TCP fd never becomes POLLOUT-ready on Linux/macOS, deterministically modeling
     // a silent SYN drop without external network routes.
@@ -510,10 +510,11 @@ fn happy_eyeballs_stalled_primary_dials_fallback_after_stagger_and_lets_fallback
             dial_times.push((addr, Instant::now()));
             if addr == stalled_addr {
                 // SAFETY: `stall_listener` stays alive for the duration of this call; `dup`
-                // returns a fresh owned fd closed cleanly by `PendingConnect::drop`.
+                // returns a fresh owned fd wrapped immediately in `OwnedFd`.
                 let dup_fd = unsafe { libc::dup(stall_listener.as_raw_fd()) };
                 assert!(dup_fd >= 0, "dup(stall_listener) failed");
-                Ok((dup_fd, false))
+                // SAFETY: `dup_fd >= 0` is uniquely owned here.
+                Ok((unsafe { OwnedFd::from_raw_fd(dup_fd) }, false))
             } else {
                 start_nonblocking_tcp_connect(addr)
             }

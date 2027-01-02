@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Pure unit tests for Reverse Event queue coalescing and telemetry formatting.
 
-use super::super::reply::ReverseCmdTag;
 use super::super::telemetry::{EventTelemetry, InflightEntry};
-use super::super::wire::{encode_hid_report_bplist_into, encode_outbound_command_into};
+use super::super::wire::encode_outbound_command_into;
 use super::super::{
     EVENT_TELEMETRY_MAX_SAMPLES, EventCommandKind, OutboundCommand, OutboundPayload, PacingClass,
     ReverseEventSender,
@@ -20,10 +19,10 @@ fn touch_coalesce_collapses_same_tip_drags_but_preserves_edges() {
 
     // Down (tip=1), drag1 (tip=1), drag2 (tip=1), lift (tip=0):
     // Down MUST be preserved (never overwritten by drag coords); drag2 coalesces onto drag1.
-    assert!(tx.send_touch_hid_report("u", &[1, 10, 0, 20, 0], true));
-    assert!(tx.send_touch_hid_report("u", &[1, 30, 0, 20, 0], true));
-    assert!(tx.send_touch_hid_report("u", &[1, 50, 0, 20, 0], true));
-    assert!(tx.send_touch_hid_report("u", &[0, 50, 0, 20, 0], true));
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 10, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 30, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("u", &[1, 50, 0, 20, 0], true, false));
+    assert!(tx.send_touch_hid_report_classified("u", &[0, 50, 0, 20, 0], true, false));
 
     let down = tx.pop_next(&stop).unwrap();
     let drag = tx.pop_next(&stop).unwrap();
@@ -140,7 +139,7 @@ fn synthetic_touch_pulse_stays_fifo_behind_gated_drag() {
 }
 
 #[test]
-fn hid_send_report_fast_encoder_matches_generic_bplist_byte_for_byte() {
+fn hid_send_report_encoder_matches_generic_rtsp_and_bplist_byte_for_byte() {
     let long_uuid = "a".repeat(260);
     let cases: &[(&str, &[u8])] = &[
         ("u", &[0x04]),
@@ -154,20 +153,12 @@ fn hid_send_report_fast_encoder_matches_generic_bplist_byte_for_byte() {
     let mut bplist_buf = Vec::with_capacity(256);
     let mut wire_buf = Vec::with_capacity(512);
     for (idx, (uuid, report)) in cases.iter().enumerate() {
-        encode_hid_report_bplist_into(uuid, report, &mut bplist_buf);
         let generic_plist = Plist::dict(vec![
             ("type", Plist::String("hidSendReport".into())),
             ("uuid", Plist::String((*uuid).to_string())),
             ("hidReport", Plist::Data((*report).to_vec())),
         ]);
         let generic_bplist = bplist::encode(&generic_plist).unwrap();
-        assert_eq!(
-            bplist_buf,
-            generic_bplist,
-            "bplist mismatch for uuid len={} report len={}",
-            uuid.len(),
-            report.len()
-        );
 
         let cseq = (idx as u32) + 1;
         let cmd = OutboundCommand {
@@ -183,6 +174,7 @@ fn hid_send_report_fast_encoder_matches_generic_bplist_byte_for_byte() {
             &mut bplist_buf,
             &mut wire_buf
         ));
+        assert_eq!(bplist_buf, generic_bplist);
         let generic_wire = encode_rtsp_request(
             "POST",
             "/command",
@@ -304,7 +296,7 @@ fn event_telemetry_formats_cadence_percentiles_and_resets_window() {
         let slow = tel.record_ack(
             InflightEntry {
                 cseq: (idx + 1) as u32,
-                cmd: ReverseCmdTag::HidSendReport,
+                cmd: Cow::Borrowed("hidSendReport"),
                 kind,
                 pacing: PacingClass::Immediate,
                 enqueued_at: enq,
@@ -362,7 +354,7 @@ fn event_telemetry_slow_ack_threshold_and_500ms_rate_limit_suppression() {
     let below = tel.record_ack(
         InflightEntry {
             cseq: 1,
-            cmd: ReverseCmdTag::HidSendReport,
+            cmd: Cow::Borrowed("hidSendReport"),
             kind: EventCommandKind::Knob,
             pacing: PacingClass::Immediate,
             enqueued_at: t0,
@@ -380,7 +372,7 @@ fn event_telemetry_slow_ack_threshold_and_500ms_rate_limit_suppression() {
         .record_ack(
             InflightEntry {
                 cseq: 2,
-                cmd: ReverseCmdTag::HidSendReport,
+                cmd: Cow::Borrowed("hidSendReport"),
                 kind: EventCommandKind::Touch,
                 pacing: PacingClass::Immediate,
                 enqueued_at: t1,
@@ -404,7 +396,7 @@ fn event_telemetry_slow_ack_threshold_and_500ms_rate_limit_suppression() {
         let sup = tel.record_ack(
             InflightEntry {
                 cseq: 3,
-                cmd: ReverseCmdTag::HidSendReport,
+                cmd: Cow::Borrowed("hidSendReport"),
                 kind: EventCommandKind::Knob,
                 pacing: PacingClass::Immediate,
                 enqueued_at: enq,
@@ -425,7 +417,7 @@ fn event_telemetry_slow_ack_threshold_and_500ms_rate_limit_suppression() {
         .record_ack(
             InflightEntry {
                 cseq: 4,
-                cmd: ReverseCmdTag::HidSendReport,
+                cmd: Cow::Borrowed("hidSendReport"),
                 kind: EventCommandKind::Knob,
                 pacing: PacingClass::Immediate,
                 enqueued_at: enq_emit,

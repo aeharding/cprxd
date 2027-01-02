@@ -7,9 +7,11 @@ use super::{
     RTP_TAG_LEN, RtpAudioStatsSnapshot,
 };
 use cprx_hap::aead;
+use cprx_os::socket::{bind_dual_stack_udp_qos, normalize_ip, setsockopt_val};
+pub(super) use cprx_os::time::mono_ms;
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6, UdpSocket};
-use std::os::unix::io::FromRawFd;
+use std::os::unix::io::AsRawFd;
 use std::sync::atomic::{AtomicU32, Ordering};
 
 /// Single-writer 32-bit atomic counters updated by the RTP RX thread (zero 64-bit atomics).
@@ -113,19 +115,9 @@ impl RtpAudioStats {
     }
 }
 
-pub(super) fn canonical_ip(ip: IpAddr) -> IpAddr {
-    match ip {
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => IpAddr::V4(v4),
-            None => IpAddr::V6(v6),
-        },
-        IpAddr::V4(v4) => IpAddr::V4(v4),
-    }
-}
-
 #[inline]
 pub(super) fn ip_matches_peer(src: IpAddr, peer: IpAddr) -> bool {
-    canonical_ip(src) == canonical_ip(peer)
+    normalize_ip(src) == normalize_ip(peer)
 }
 
 pub(super) fn resolve_peer_udp_addr(
@@ -241,85 +233,11 @@ pub fn encrypt_rtp_packet(key: &[u8; 32], hdr: RtpPacketHeader, payload: &[u8], 
 }
 
 pub(super) fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
-    use std::os::unix::io::{AsRawFd, OwnedFd};
-
-    // SAFETY: `libc::socket` creates a new unbound UDP/IPv6 socket fd with standard constants.
-    #[cfg(target_os = "linux")]
-    let raw = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    // SAFETY: `libc::socket` creates a new unbound UDP/IPv6 socket fd with standard constants.
-    #[cfg(not(target_os = "linux"))]
-    let raw = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
-
-    if raw >= 0 {
-        // SAFETY: `raw` is a freshly created, uniquely owned socket descriptor.
-        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
-        let raw = fd.as_raw_fd();
-        #[cfg(not(target_os = "linux"))]
-        // SAFETY: `raw` is a valid open socket fd owned exclusively by `fd`.
-        let cloexec_ok = unsafe {
-            let flags = libc::fcntl(raw, libc::F_GETFD);
-            flags >= 0 && libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) >= 0
-        };
-        #[cfg(target_os = "linux")]
-        let cloexec_ok = true;
-
-        // IPV6_V6ONLY=0 MUST be set BEFORE bind() (post-bind returns EINVAL on Linux/macOS).
-        let zero: libc::c_int = 0;
-        let rcvbuf: libc::c_int = 262_144;
-        // SAFETY: `raw` is an open IPv6 socket fd and both option pointers point to valid `c_int`s
-        // of exact length `size_of::<libc::c_int>()`.
-        let v6only_ok = cloexec_ok
-            && unsafe {
-                libc::setsockopt(
-                    raw,
-                    libc::IPPROTO_IPV6,
-                    libc::IPV6_V6ONLY,
-                    (&raw const zero).cast::<libc::c_void>(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                ) == 0
-            };
-        if v6only_ok {
-            // Best-effort receive buffer enlargement (kernel may clamp to rmem_max).
-            // SAFETY: `raw` is an open socket fd and `&rcvbuf` is a valid `c_int`.
-            let _ = unsafe {
-                libc::setsockopt(
-                    raw,
-                    libc::SOL_SOCKET,
-                    libc::SO_RCVBUF,
-                    (&raw const rcvbuf).cast::<libc::c_void>(),
-                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-                )
-            };
-            // SAFETY: `libc::sockaddr_in6` is a plain-old-data C struct where all-zero bits are valid.
-            let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-            addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-            addr.sin6_port = 0;
-            // SAFETY: `raw` is an open IPv6 socket fd and `&addr` points to a valid `sockaddr_in6`.
-            if unsafe {
-                libc::bind(
-                    raw,
-                    (&raw const addr).cast::<libc::sockaddr>(),
-                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-                )
-            } == 0
-            {
-                return Ok(UdpSocket::from(fd));
-            }
-        }
-    }
-    UdpSocket::bind("0.0.0.0:0")
-}
-
-pub(super) fn mono_ms() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
+    let sock = match bind_dual_stack_udp_qos(None) {
+        Ok(s) => s,
+        Err(_) => UdpSocket::bind("0.0.0.0:0")?,
     };
-    // SAFETY: `ts` is a valid stack-allocated `libc::timespec` writable by `clock_gettime`.
-    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) } == 0 && ts.tv_sec >= 0 {
-        return (ts.tv_sec as u64)
-            .saturating_mul(1_000)
-            .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000_000);
-    }
-    0
+    let rcvbuf: libc::c_int = 262_144;
+    let _ = setsockopt_val(sock.as_raw_fd(), libc::SOL_SOCKET, libc::SO_RCVBUF, &rcvbuf);
+    Ok(sock)
 }

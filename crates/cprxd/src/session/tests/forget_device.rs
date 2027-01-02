@@ -39,7 +39,7 @@ fn make_multi_peer_state(tag: &str) -> (PathBuf, Arc<SharedRuntimeState>, Arc<At
 fn activate_peer_a(st: &SharedRuntimeState, stop: &AtomicBool, ip_a: IpAddr) {
     st.mock_session_active.store(true, Ordering::Release);
     st.record_verified_session_peer(1, CID_A, ip_a);
-    assert!(st.policy.on_session_live(1, stop).entered_live_coex);
+    assert!(st.policy.on_session_live(1, stop));
     assert!(st.policy.is_wifi_priority());
     st.touch_carplay_incoming();
     assert!(st.cfg.run_dir.join("carplay-incoming").exists());

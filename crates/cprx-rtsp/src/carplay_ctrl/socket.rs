@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Non-blocking POSIX TCP socket setup, RAII descriptor guard, and errno classification for
+//! Non-blocking POSIX TCP socket setup, `OwnedFd` descriptor guard, and errno classification for
 //! `_carplay-ctrl._tcp` invites.
 
 use std::net::{SocketAddr, TcpStream};
-use std::os::unix::io::{FromRawFd, RawFd};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd};
 
 #[derive(Debug)]
 pub(super) struct InviteErr {
@@ -37,19 +37,7 @@ pub(super) fn is_refused_errno(errno: libc::c_int) -> bool {
 
 pub(super) struct PendingConnect {
     pub(super) addr: SocketAddr,
-    pub(super) fd: RawFd,
-}
-
-impl Drop for PendingConnect {
-    fn drop(&mut self) {
-        if self.fd >= 0 {
-            // SAFETY: `self.fd` is an exclusively owned socket descriptor opened by
-            // `start_nonblocking_tcp_connect` and not transferred to a `TcpStream` (`fd == -1`).
-            unsafe {
-                libc::close(self.fd);
-            }
-        }
-    }
+    pub(super) fd: OwnedFd,
 }
 
 fn build_sockaddr(addr: SocketAddr) -> (libc::c_int, libc::sockaddr_storage, libc::socklen_t) {
@@ -93,7 +81,9 @@ fn build_sockaddr(addr: SocketAddr) -> (libc::c_int, libc::sockaddr_storage, lib
     }
 }
 
-pub(super) fn start_nonblocking_tcp_connect(addr: SocketAddr) -> Result<(RawFd, bool), InviteErr> {
+pub(super) fn start_nonblocking_tcp_connect(
+    addr: SocketAddr,
+) -> Result<(OwnedFd, bool), InviteErr> {
     let (domain, storage, salen) = build_sockaddr(addr);
 
     #[cfg(target_os = "linux")]
@@ -102,8 +92,8 @@ pub(super) fn start_nonblocking_tcp_connect(addr: SocketAddr) -> Result<(RawFd, 
     let sock_type = libc::SOCK_STREAM;
 
     // SAFETY: Standard POSIX `socket(2)` syscall with scalar domain/type/protocol arguments.
-    let fd = unsafe { libc::socket(domain, sock_type, 0) };
-    if fd < 0 {
+    let raw = unsafe { libc::socket(domain, sock_type, 0) };
+    if raw < 0 {
         let e = std::io::Error::last_os_error();
         return Err(InviteErr {
             message: format!("socket {addr}: {e}"),
@@ -111,19 +101,27 @@ pub(super) fn start_nonblocking_tcp_connect(addr: SocketAddr) -> Result<(RawFd, 
             refused: false,
         });
     }
+    // SAFETY: `raw` is a freshly created, uniquely owned socket descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     #[cfg(not(target_os = "linux"))]
     // SAFETY: `fd` is a valid open socket FD just created above and exclusively owned here.
     unsafe {
-        let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        let flags = libc::fcntl(fd, libc::F_GETFL);
+        let _ = libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
         if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            let _ = libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
         }
     }
 
     // SAFETY: `fd` is an open socket FD, `storage` is initialized for `domain`, and `salen`
     // matches the initialized address length.
-    let rc = unsafe { libc::connect(fd, (&raw const storage).cast::<libc::sockaddr>(), salen) };
+    let rc = unsafe {
+        libc::connect(
+            fd.as_raw_fd(),
+            (&raw const storage).cast::<libc::sockaddr>(),
+            salen,
+        )
+    };
     if rc == 0 {
         return Ok((fd, true));
     }
@@ -134,10 +132,6 @@ pub(super) fn start_nonblocking_tcp_connect(addr: SocketAddr) -> Result<(RawFd, 
     ) {
         return Ok((fd, false));
     }
-    // SAFETY: `fd` is exclusively owned by this function and is not returned on error.
-    unsafe {
-        libc::close(fd);
-    }
     Err(InviteErr {
         message: format!("connect {addr}: {err}"),
         unreachable: is_unreachable_io_err(&err),
@@ -145,14 +139,13 @@ pub(super) fn start_nonblocking_tcp_connect(addr: SocketAddr) -> Result<(RawFd, 
     })
 }
 
-pub(super) fn finalize_connected_stream(fd: RawFd) -> TcpStream {
-    // SAFETY: `fd` is a live connected TCP socket FD whose exclusive ownership has been
-    // transferred here (caller either never wrapped it or disarmed `PendingConnect.fd = -1`).
+pub(super) fn finalize_connected_stream(fd: OwnedFd) -> TcpStream {
+    // SAFETY: `fd` is a live connected TCP socket FD exclusively owned here.
     unsafe {
-        let flags = libc::fcntl(fd, libc::F_GETFL);
+        let flags = libc::fcntl(fd.as_raw_fd(), libc::F_GETFL);
         if flags >= 0 {
-            let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+            let _ = libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, flags & !libc::O_NONBLOCK);
         }
-        TcpStream::from_raw_fd(fd)
     }
+    TcpStream::from(fd)
 }

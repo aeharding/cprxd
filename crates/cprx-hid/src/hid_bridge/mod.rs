@@ -12,13 +12,6 @@ use crate::descriptors::{DISPLAY_HEIGHT, DISPLAY_WIDTH};
 use crate::knob::KnobButtons;
 use crate::pulse::HidPulseStep;
 use crate::touch::{MAX_SLOTS, TouchContact, TouchReport};
-use crate::wake::WakeNotifier;
-use std::fs;
-use std::io;
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
-use std::os::unix::net::UnixDatagram;
-use std::path::Path;
-use std::sync::Arc;
 
 pub const MAX_HID_DATAGRAM_BYTES: usize = 128;
 const MAX_HID_TOKENS: usize = 2 + MAX_SLOTS * 4;
@@ -164,16 +157,10 @@ pub fn parse_hid_datagram(raw: &str) -> Option<HidDatagram> {
 
 /// Sink trait delivering touch, knob, and synthetic pulse reports to the AirPlay session.
 pub trait HidOutputSink: Send + 'static {
-    /// Queues a touch HID report onto an active session channel.
-    /// Returns `true` iff queued onto an open session channel (`false` if dropped).
-    #[must_use]
-    fn send_touch_report(&self, report: &[u8]) -> bool;
     /// Queues a classified [`TouchReport`] (carrying mid-drag vs edge metadata) onto an active
-    /// session channel. Default delegates to [`Self::send_touch_report`].
+    /// session channel. Returns `true` iff queued onto an open session channel (`false` if dropped).
     #[must_use]
-    fn send_touch_report_ex(&self, report: &TouchReport) -> bool {
-        self.send_touch_report(report.as_bytes())
-    }
+    fn send_touch_report(&self, report: &TouchReport) -> bool;
     /// Queues a 4-byte rotary knob HID report onto an active session channel.
     /// Returns `true` iff queued onto an open session channel (`false` if dropped).
     #[must_use]
@@ -194,76 +181,11 @@ pub trait HidOutputSink: Send + 'static {
     fn take_session_reset(&self) -> bool;
     /// Called when an incoming HID datagram fails UTF-8 or grammar/bounds validation.
     fn on_parse_error(&self, _raw: &[u8]) {}
-    /// Optional pollable wakeup handle signaled on synthetic pulse enqueue, session reset, or
-    /// shutdown so `hid_bridge` blocks in `poll`/`ppoll` with zero idle polling overhead.
-    fn wake_notifier(&self) -> Option<Arc<WakeNotifier>> {
-        None
-    }
 }
 
 #[cfg(test)]
-pub(super) fn mono_us() -> u64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: `&mut ts` is a valid writable `libc::timespec` pointer for `clock_gettime`.
-    let rc = unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
-    if rc == 0 && ts.tv_sec >= 0 {
-        return (ts.tv_sec as u64)
-            .saturating_mul(1_000_000)
-            .saturating_add((ts.tv_nsec.max(0) as u64) / 1_000);
-    }
-    0
-}
-
-fn ensure_parent_dir_safe(dir: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if !meta.file_type().is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!(
-                        "HID socket parent is not a real directory: {}",
-                        dir.display()
-                    ),
-                ));
-            }
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(dir)?;
-        }
-        Err(e) => return Err(e),
-    }
-    if !matches!(dir.to_str(), Some("/" | "/tmp" | "/var/tmp" | "/run")) {
-        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o750));
-    }
-    Ok(())
-}
-
-/// Binds a Unix `SOCK_DGRAM` socket at `path` with mode `0660`, refusing to follow symlinked
-/// parent directories or unlink symlinks/non-socket files (symlink-safe).
-pub fn bind_unix_dgram_safe(path: &Path) -> io::Result<UnixDatagram> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        ensure_parent_dir_safe(parent)?;
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.file_type().is_socket() {
-                return Err(io::Error::new(
-                    io::ErrorKind::AlreadyExists,
-                    format!("refusing to unlink non-socket HID path: {}", path.display()),
-                ));
-            }
-            fs::remove_file(path)?;
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-    }
-    let sock = UnixDatagram::bind(path)?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
-    sock.set_nonblocking(true)?;
-    Ok(sock)
+pub(super) fn next_test_id() -> usize {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static COUNTER: AtomicUsize = AtomicUsize::new(1);
+    COUNTER.fetch_add(1, Ordering::Relaxed)
 }

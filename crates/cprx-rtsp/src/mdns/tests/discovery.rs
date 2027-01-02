@@ -176,44 +176,29 @@ fn mdns_discovery_stale_refresh_exits_peer_discovered_and_enforces_cooldown() {
 }
 
 #[test]
-fn mdns_neighbor_outcomes_and_trace_formatting() {
+fn mdns_neighbor_outcomes_report_explicit_reasons() {
     let t0 = Instant::now();
     let mut sched = MdnsDiscoveryState::new(t0);
     let mut boost_until = None;
 
-    assert_eq!(
-        sched.on_neighbor_active_outcome(t0, false, &mut boost_until),
-        MdnsNeighborOutcome::Busy
-    );
-    assert_eq!(
-        format_mdns_trace_neigh_active(MdnsNeighborOutcome::Busy),
-        "ev=neigh_active fired=false reason=busy"
-    );
-    assert_eq!(
-        sched.on_neighbor_active_outcome(t0, true, &mut boost_until),
-        MdnsNeighborOutcome::Fired
-    );
-    assert_eq!(
-        format_mdns_trace_neigh_active(MdnsNeighborOutcome::Fired),
-        "ev=neigh_active fired=true reason=ok"
-    );
-    assert_eq!(
-        sched.on_neighbor_active_outcome(t0 + Duration::from_millis(500), true, &mut boost_until),
-        MdnsNeighborOutcome::Cooldown
-    );
-    assert_eq!(
-        format_mdns_trace_neigh_active(MdnsNeighborOutcome::Cooldown),
-        "ev=neigh_active fired=false reason=cooldown"
-    );
+    let busy = sched.on_neighbor_active_outcome(t0, false, &mut boost_until);
+    assert_eq!(busy, MdnsNeighborOutcome::Busy);
+    assert!(!busy.fired() && busy.reason() == "busy");
+
+    let fired = sched.on_neighbor_active_outcome(t0, true, &mut boost_until);
+    assert_eq!(fired, MdnsNeighborOutcome::Fired);
+    assert!(fired.fired() && fired.reason() == "ok");
+
+    let cooldown =
+        sched.on_neighbor_active_outcome(t0 + Duration::from_millis(500), true, &mut boost_until);
+    assert_eq!(cooldown, MdnsNeighborOutcome::Cooldown);
+    assert!(!cooldown.fired() && cooldown.reason() == "cooldown");
+
     assert!(sched.on_ctrl_peer_discovered(t0 + Duration::from_secs(1), true, &mut boost_until));
-    assert_eq!(
-        sched.on_neighbor_active_outcome(t0 + Duration::from_secs(5), true, &mut boost_until),
-        MdnsNeighborOutcome::Discovered
-    );
-    assert_eq!(
-        format_mdns_trace_neigh_active(MdnsNeighborOutcome::Discovered),
-        "ev=neigh_active fired=false reason=discovered"
-    );
+    let discovered =
+        sched.on_neighbor_active_outcome(t0 + Duration::from_secs(5), true, &mut boost_until);
+    assert_eq!(discovered, MdnsNeighborOutcome::Discovered);
+    assert!(!discovered.fired() && discovered.reason() == "discovered");
 }
 
 #[test]
@@ -242,27 +227,6 @@ fn mdns_trace_is_strictly_idle_only_capped_at_24_and_resets_per_cycle() {
     assert_eq!(sched.trace_emitted(), 0);
     assert!(sched.allow_trace(true));
 
-    assert_eq!(
-        format_mdns_trace_trigger(true, false),
-        "ev=trigger v4=true v6=false"
-    );
-    assert_eq!(
-        format_mdns_trace_tx(
-            "burst_150",
-            true,
-            true,
-            MdnsSocketFlags { v4: true, v6: true }
-        ),
-        "ev=tx kind=burst_150 announce=true query=true v4=true v6=true"
-    );
-    assert_eq!(
-        format_mdns_trace_rx_query("v6", true),
-        "ev=rx_query ver=v6 uc=true"
-    );
-    assert_eq!(
-        format_mdns_trace_rx_ctrl_peer("v4", 51234, 2, true),
-        "ev=rx_ctrl_peer ver=v4 port=51234 addrs=2 announced=true"
-    );
     assert_eq!(
         MdnsPeriodicKind::Burst150.as_trace_kind(),
         Some("burst_150")
@@ -368,22 +332,74 @@ fn mdns_peer_query_and_neighbor_arm_burst_and_enforce_cooldown() {
 }
 
 #[test]
-fn mdns_poll_and_refresh_cadence_avoid_ipv4_only_spin_while_preserving_no_ipv4_and_boosted_idle() {
-    // IPv4-only interface (cur_ipv4=Some, cur_ipv6=None): steady 100 ms poll & 1 s refresh;
-    // active session never spins at 25 ms even if a boost window is still set.
-    assert_eq!(mdns_poll_timeout_ms(true, false, true), 100);
-    assert_eq!(mdns_poll_timeout_ms(true, false, false), 100);
-    assert_eq!(mdns_poll_timeout_ms(true, true, false), 100);
-    assert_eq!(mdns_addr_refresh_interval(true), Duration::from_secs(1));
+fn mdns_event_driven_poll_timeout_tracks_exact_deadlines_without_idle_spinning() {
+    let t0 = Instant::now();
+    let mut sched = MdnsDiscoveryState::new(t0);
 
-    // Boosted idle discovery still polls at 25 ms for responsive burst timing.
-    assert_eq!(mdns_poll_timeout_ms(true, true, true), 25);
+    // Non-idle with IPv4: sleeps full 1,000 ms addr refresh interval (zero 10–40 Hz spinning).
+    assert_eq!(sched.next_periodic_delay(t0, false, false), None);
+    assert_eq!(
+        mdns_next_poll_timeout_ms(None, mdns_addr_refresh_interval(true), None),
+        1000
+    );
 
-    // Missing IPv4 (cur_ipv4=None) polls at 25 ms and refreshes at 50 ms until IPv4 appears.
-    for (boosted, is_idle) in [(false, false), (false, true), (true, false), (true, true)] {
-        assert_eq!(mdns_poll_timeout_ms(false, boosted, is_idle), 25);
-    }
+    // Calm idle with IPv4: periodic steady query at 1,500 ms bounded cleanly by 1,000 ms refresh.
+    assert_eq!(
+        sched.next_periodic_delay(t0, true, false),
+        Some(MDNS_STEADY_QUERY_INTERVAL)
+    );
+    assert_eq!(
+        mdns_next_poll_timeout_ms(
+            sched.next_periodic_delay(t0, true, false),
+            mdns_addr_refresh_interval(true),
+            Some(Duration::from_secs(30)),
+        ),
+        1000
+    );
+
+    // Explicit trigger arms Burst150 at +150 ms -> exact 150 ms wait (no 25 ms polling).
+    assert!(sched.on_trigger(t0, true));
+    assert_eq!(
+        mdns_next_poll_timeout_ms(
+            sched.next_periodic_delay(t0, true, true),
+            mdns_addr_refresh_interval(true),
+            Some(Duration::from_secs(30)),
+        ),
+        150
+    );
+
+    // Missing IPv4 caps refresh at 50 ms until IPv4 appears.
     assert_eq!(mdns_addr_refresh_interval(false), Duration::from_millis(50));
+    assert_eq!(
+        mdns_next_poll_timeout_ms(
+            sched.next_periodic_delay(t0, true, true),
+            mdns_addr_refresh_interval(false),
+            Some(Duration::from_secs(30)),
+        ),
+        50
+    );
+
+    // Sub-millisecond remainders ceiling-round so poll(2) never wakes 1 ms early.
+    assert_eq!(
+        mdns_next_poll_timeout_ms(Some(Duration::ZERO), Duration::from_secs(1), None),
+        0
+    );
+    assert_eq!(
+        mdns_next_poll_timeout_ms(
+            Some(Duration::from_micros(400)),
+            Duration::from_secs(1),
+            None
+        ),
+        1
+    );
+    assert_eq!(
+        mdns_next_poll_timeout_ms(
+            Some(Duration::from_micros(1_200)),
+            Duration::from_secs(1),
+            None,
+        ),
+        2
+    );
 }
 
 #[test]

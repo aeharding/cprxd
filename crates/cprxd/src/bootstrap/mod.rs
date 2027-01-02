@@ -326,7 +326,7 @@ pub(crate) fn run_daemon(
 
     let stop = Arc::new(AtomicBool::new(false));
     let session_ctl = ActiveSessionControl::new();
-    let state = SharedRuntimeState::new(RuntimeInit {
+    let state = match SharedRuntimeState::new(RuntimeInit {
         cfg: cfg.clone(),
         stop: Arc::clone(&stop),
         wifi_mac_upper: wifi_mac_upper.clone(),
@@ -335,7 +335,13 @@ pub(crate) fn run_daemon(
         bt_mac_bytes,
         store: Arc::clone(&store),
         session_ctl: session_ctl.clone(),
-    });
+    }) {
+        Ok(s) => s,
+        Err(e) => {
+            cprx_err!("Runtime wakeup notifier init failed: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     // 1. Start Direct-RFCOMM cold-boot fast path + BlueZ D-Bus manager FIRST.
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
@@ -394,7 +400,7 @@ pub(crate) fn run_daemon(
     );
 
     // Pre-warm GET /info bplist AFTER BlueZ/mDNS/RTSP are already running.
-    state.prewarm_info_cache();
+    state.warm_info_cache();
 
     while !shutdown.load(Ordering::Relaxed) {
         if dump_diag.swap(false, Ordering::SeqCst) {

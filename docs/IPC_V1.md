@@ -41,10 +41,10 @@
    - Display presentation, touch/knob hardware capture, and platform power/camera switching remain owned by the host compositor/supervisor.
    - `cprxd` **never** writes radio sysfs directly; instead it emits `RadioPriority { wifi_priority: true | false }` over `/run/cprxd/control.sock` so a single platform supervisor owns hardware Wi-Fi/BT TDM coexistence (deprecated `--bt-coex-path` is accepted as a compatibility no-op).
 3. **Walk-away / graceful disconnect hygiene:** Whenever a phone disconnects (`TEARDOWN`, TCP EOF, timing timeout, `DisconnectSession`, `ForgetDevice` targeting the active peer / unqualified / last remaining controller, or `ClearPairings`; forgetting an unrelated peer leaves an active session uninterrupted), `cprxd`:
-   - Emits `TimeObservation { source, valid: false, observed_mono_ms }` for every previously active phone-time source, `SessionState { connected: false, wireless: true, session_id }`, `AltAudioState { active: false }` (if active), and `RadioPriority { wifi_priority: false }` (if prioritized).
+   - Emits `SessionState { connected: false, wireless: true, session_id }`, `AltAudioState { active: false }` (if active), and `RadioPriority { wifi_priority: false }` (if prioritized).
    - Immediately closes its `--vpu-sock` connection (sending EOF to the video decoder).
    - Silences and releases ALSA rings, resets the touch tracker, synthetic pulse queue, and knob coalescer, and stays ready for the next phone without exiting.
-4. **Crash-restart idempotency:** Host clients detect EOF on `control.sock` and `vpu-stream.sock`, clear CarPlay overlays/audio/radio priority/phone time, and reconnect to `/run/cprxd/control.sock` once `cprxd` restarts. On accept, `cprxd` immediately sends `Hello` followed by current `RadioPriority`, plus `SessionState`, active `LocationControl`, and any active `TimeObservation` snapshots if a session is live.
+4. **Crash-restart idempotency:** Host clients detect EOF on `control.sock` and `vpu-stream.sock`, clear CarPlay overlays/audio/radio priority/phone time, and reconnect to `/run/cprxd/control.sock` once `cprxd` restarts. On accept, `cprxd` immediately sends `Hello` followed by current `RadioPriority`, plus `SessionState` and active `LocationControl` if a session is live.
 5. **Clean shutdown (`SIGTERM` / `SIGINT`):** Tears down any active session, restores balanced radio coex (`RadioPriority { wifi_priority: false }`), removes its bound Unix sockets cleanly, and exits with status `0`.
 
 ---
@@ -309,8 +309,7 @@ Internally tagged by `"kind"` in **`camelCase`** inside `send_hid.action`:
       - `utc_offset_min`: optional `i16` (normalized **total** effective local-minus-UTC offset in minutes, **including DST** when active so `local = utc + utc_offset_min` with zero ambiguity; omitted on UTC-only sources).
       - `dst_offset_min`: optional `i16` (DST component in minutes, e.g. `0` or `60`, when reported by the source).
       - `uncertainty_ms`: optional `u32` (estimated ±half-width uncertainty in milliseconds).
-    - **Replay:** Newly accepted `control.sock` clients receive the latest valid `time_observation` per active source immediately after `Hello`, `RadioPriority`, and `SessionState` whenever a CarPlay session is live.
-    - **Provenance status:** The `v1` NDJSON schema, golden fixtures (`fixtures/ipc_v1_events.ndjson`), multi-source replay, and teardown invalidation are unit-tested; live iAP2 `DeviceTimeUpdate` and RTCP TimeSync wire producers remain gated on live iPhone silicon verification before `"phone_time"` is advertised in `Hello.capabilities`.
+    - **Provenance status:** The `v1` NDJSON schema, golden fixtures (`fixtures/ipc_v1_events.ndjson`), and `--sim time` emitter are live and tested; live iAP2 `DeviceTimeUpdate` and RTCP TimeSync wire producers (and live daemon replay/invalidation) remain gated on live iPhone silicon verification before `"phone_time"` is advertised in `Hello.capabilities`.
 
 #### 3.4.1 `ModeStateSnapshot` Schema
 
@@ -414,7 +413,7 @@ Single-line ASCII datagrams (`<= 128` bytes, reject control characters other tha
 | Socket | WMM Access Category | `IP_TOS` / `IPV6_TCLASS` | Buffer & TCP Tuning |
 |---|---|---|---|
 | **Reverse Events TCP** (`hidSendReport` / commands) | **`AC_BE`** (default; opt-in `AC_VO` via `CPRX_EV_AC_VO=1`) | `0x00` (`0xC0` if `CPRX_EV_AC_VO=1`) | Pre-`listen()` `TCP_NODELAY=1`, per-chunk `TCP_QUICKACK`, `nice -10` on Linux, bounded pipelining (`max_inflight=6`, strict FIFO TCP order), 1-in-flight pacing + in-place coalescing for mid-drag touch (`CPRX_TOUCH_DRAG_INFLIGHT=1`) and pure rotary knob turns |
-| **RTCP TimeSync / KeepAlive UDP** (`timingPort` / `keepAlivePort`) | **`AC_VO`** | `0xC0` (DSCP CS6) | Dual-stack UDP, adaptive keep-awake cadence (`5×40 ms` lock burst, `80 ms` 4 s startup & 3 s transition boosts, `120 ms` active-screen and duplex speech, `500 ms` steady, `2000 ms` stalled; backs off to `250 ms` / `500 ms` on `1` / `>=2` unacked probes) |
+| **RTCP TimeSync / KeepAlive UDP** (`timingPort` / `keepAlivePort`) | **`AC_VO`** | `0xC0` (DSCP CS6) | Dual-stack non-blocking UDP driven by event-driven `poll(2)` + `WakeNotifier` (`0 Hz` idle keepalive), adaptive keep-awake cadence (`5×40 ms` lock burst, `80 ms` 4 s startup & 3 s transition boosts, `120 ms` active-screen and duplex speech, `500 ms` steady, `2000 ms` stalled; backs off to `250 ms` / `500 ms` on `1` / `>=2` unacked probes) |
 | **Screen Video TCP** (H.264 RX) | **`AC_VI`** | `0x80` (DSCP CS4) | Pre-`listen()` `TCP_NODELAY=1` + `AC_VI` QoS (`SO_PRIORITY=5`), `SO_RCVBUF` unlocked (Linux TCP DRS unless `CPRX_SCREEN_RCVBUF > 0`), per-frame one-shot trailing `TCP_QUICKACK` flush (`1` then `0`) |
 | **Uplink Mic Audio UDP** (Siri / Call TX) | **`AC_BE`** | `0x00` | Cloned `dataPort` UDP fd, `SO_SNDBUF = 32768`, drop frames `> 160 ms` old |
 | **RTSP Control TCP** | **`AC_VO`** (`0xC0` pre-`listen()`) | `0xC0` (DSCP CS6) | Pre-`listen()` `TCP_NODELAY=1` + `AC_VO` QoS (`SO_PRIORITY=6`), `SO_KEEPALIVE` (`10 s` idle + `5×3 s` probes), `TCP_USER_TIMEOUT = 20 s` |
