@@ -114,7 +114,7 @@ Every message is a single UTF-8 JSON object terminated by `\n`:
 
 1. **`set_night_mode`:** Required field: `enabled` (`bool`).  
    `{"v":1,"ts_ms":1001,"cmd":{"type":"set_night_mode","enabled":true}}`  
-   Caches `nightMode` for `/info`, forwards AirPlay `/command setNightMode` if live, and replies with `night_mode_ack`.
+   Caches `nightMode` for `/info`, forwards AirPlay `/command setNightMode` if live, and replies with `night_mode_ack` (suppressing `night_mode_ack` and logging `SET_NIGHT_MODE_DROP` if sending over an active Reverse Event channel fails).
 2. **`change_modes`:** Required field: `request` (`ModeChangeRequest`, schema in [§3.3.1](#331-modechangerequest--resourcetransfer-schema)).  
    Forwards AirPlay `/command changeModes` for MainScreen, MainAudio, Turn-by-Turn, PhoneCall, and Speech ownership transfers.  
    - Borrow screen (reverse camera) + take main audio (matches `fixtures/ipc_v1_commands.ndjson`):  
@@ -272,7 +272,7 @@ Internally tagged by `"kind"` in **`camelCase`** inside `send_hid.action`:
    - Disconnected: `{"v":1,"ts_ms":201,"event":{"type":"session_state","connected":false,"wireless":true,"session_id":1}}`
 3. **`modes_changed`:** `{ "snapshot": ModeStateSnapshot }` (full schema in [§3.4.1](#341-modestatesnapshot-schema)).  
    `{"v":1,"ts_ms":300,"event":{"type":"modes_changed","snapshot":{"carplay_connected":true,"screen_owner":"controller","screen_permanent_owner":"controller","screen_borrowed":false,"main_audio_owner":"controller","main_audio_permanent_owner":"controller","main_audio_borrowed":false,"turn_by_turn":null,"phone_call":null,"speech":null,"reverse_active":false}}}`  
-   On OEM Return Icon tap in hot-screen mode (`CPRX_OEM_RETURN_TAKE_SCREEN=0`), overrides only `screen_owner` to `"accessory"` while preserving active `phone_call`, `turn_by_turn`, `speech`, and `main_audio`.
+   On OEM Return Icon tap in hot-screen mode (`CPRX_OEM_RETURN_TAKE_SCREEN=0`), overrides `screen_owner` to `"accessory"`, `screen_permanent_owner` to `"accessory"`, and `screen_borrowed` to `false` while preserving active `phone_call`, `turn_by_turn`, `speech`, and `main_audio`.
 4. **`route_guidance`:** `{ "guidance": CarPlayRouteGuidance }` (from Wi-Fi iAP2 `0x5200..0x5203`; full schema & all 21 maneuver kinds in [§3.4.2](#342-carplayrouteguidance-schema)).  
    `{"v":1,"ts_ms":400,"event":{"type":"route_guidance","guidance":{"route_state":"active","maneuver":{"kind":"roundabout_exit","exit_number":2},"distance_to_maneuver_m":250,"distance_units":"meters","road_name":"Main St","current_road_name":"Oak Ave","destination_name":"Downtown","speed_limit_kph":50,"eta_seconds":420}}}`
 5. **`call_state`:** `{ "call": CarPlayCallState }` (from Wi-Fi iAP2 `0x4154..0x4156`; full schema in [§3.4.3](#343-carplaycallstate--callstatus-schema)).  
@@ -370,7 +370,7 @@ Optional fields marked **Omitted if `None`** use `skip_serializing_if = "Option:
 
 ## 4. Channel 3: Low-Latency Unix `SOCK_DGRAM` HID Bridge (`/run/cprxd/hid.sock`)
 
-`cprxd` binds a Unix `SOCK_DGRAM` socket at `--hid-sock` (default `/run/cprxd/hid.sock`, mode `0660`, symlink-safe unlink) driven by `50 µs` Linux timer slack (`PR_SET_TIMERSLACK` + `ppoll`) paired with a Linux `eventfd` wakeup signaled on every Reverse Event `200 OK` HID ACK, session reset, and shutdown (sub-ms knob coalescer drain, zero idle polling wakeups).
+`cprxd` binds a Unix `SOCK_DGRAM` socket at `--hid-sock` (default `/run/cprxd/hid.sock`, mode `0660`, symlink-safe unlink) driven by `50 µs` Linux timer slack (`PR_SET_TIMERSLACK` + `ppoll`) paired with a `WakeNotifier` (`eventfd` on Linux / pipe fallback) signaled on synthetic HID pulse enqueue, session reset, and shutdown (zero idle polling wakeups; rotary knob coalescing runs in `cprx-rtsp::events`).
 
 Single-line ASCII datagrams (`<= 128` bytes, reject control characters other than trailing `\r`/`\n`):
 

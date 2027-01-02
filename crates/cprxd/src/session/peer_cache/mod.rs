@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unified `PairingStore`-backed implementation of `cprx_iap2::bluez::BtPeerCache`.
 //!
-//! Eliminates fragmented `bt-last.txt` and `bt-rfcomm-channels.txt` writes by storing
-//! `last_bt_mac` and learned outbound RFCOMM channels atomically inside `PairingStore`.
+//! Stores `last_bt_mac` and learned outbound RFCOMM channels atomically inside `PairingStore`.
 
 use crate::{cprx_err, cprx_life};
 use cprx_hap::HapError;
