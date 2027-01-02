@@ -356,15 +356,16 @@ pub(super) fn send_invite_on_stream(
         });
     }
 
-    let first_line = std::str::from_utf8(&resp)
+    let line_end = resp.iter().position(|&b| b == b'\n').unwrap_or(resp.len());
+    let raw_first_line = resp[..line_end]
+        .strip_suffix(b"\r")
+        .unwrap_or(&resp[..line_end]);
+    let first_line = std::str::from_utf8(raw_first_line)
         .map_err(|_| InviteErr {
             message: format!("non-utf8 invite response {addr}"),
             unreachable: false,
             refused: false,
         })?
-        .lines()
-        .next()
-        .unwrap_or("")
         .trim()
         .to_string();
     if first_line.is_empty() {

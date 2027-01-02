@@ -41,7 +41,7 @@ where
     let control = BluezControl::new(Arc::clone(&shared));
 
     // Kick off zero-D-Bus Direct-RFCOMM fast connect FIRST (fires within ~5–15 ms of DAEMON_START
-    // when `bt-last.txt` + `bt-rfcomm-channels.txt` + BlueZ `[LinkKey]` are present).
+    // when unified `PairingStore` cached peer/channel + BlueZ `[LinkKey]` are present).
     #[cfg(target_os = "linux")]
     {
         let shared_direct = Arc::clone(&shared);

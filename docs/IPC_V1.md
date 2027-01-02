@@ -20,7 +20,7 @@
 3. [Channel 2: Control & Metadata NDJSON IPC (`/run/cprxd/control.sock`)](#3-channel-2-control--metadata-ndjson-ipc-runcprxdcontrolsock)
 4. [Channel 3: Low-Latency Unix `SOCK_DGRAM` HID Bridge (`/run/cprxd/hid.sock`)](#4-channel-3-low-latency-unix-sock_dgram-hid-bridge-runcprxdhidsock)
 5. [Zero-Latency Touch Passthrough & Ordered Synthetic HID Pulse Queue](#5-zero-latency-touch-passthrough--ordered-synthetic-hid-pulse-queue)
-6. [Commander Knob Coalescer & Socket QoS Rules](#6-commander-knob-coalescer--socket-qos-rules)
+6. [Rotary Knob Coalescer & Socket QoS Rules](#6-rotary-knob-coalescer--socket-qos-rules)
 7. [CLI Options, Environment Variables & Persistent Key Files](#7-cli-options-environment-variables--persistent-key-files)
 8. [Lifecycle Logging (`LIFE`), `BOOT_STAGE` Markers & 64 KiB Flight Recorder](#8-lifecycle-logging-life-boot_stage-markers--64-kib-flight-recorder)
 9. [Embedded ARMv7 Build, Dynamic ABI & Conformance Gate](#9-embedded-armv7-build-dynamic-abi--conformance-gate)
@@ -402,12 +402,12 @@ Single-line ASCII datagrams (`<= 128` bytes, reject control characters other tha
 
 ---
 
-## 6. Commander Knob Coalescer & Socket QoS Rules
+## 6. Rotary Knob Coalescer & Socket QoS Rules
 
 ### 6.1 Rotary Knob Dispatch & Coalescer
 
 - **Neutral no-op suppression:** `K` datagrams with no button/D-pad change and `wheel == 0` are dropped immediately so redundant neutral frames never consume Reverse Event RTT.
-- **Pipelined dispatch with 1-in-flight rotary pacing & coalescing:** `cprx-hid` expands non-zero `wheel` into discrete `±1` detent ticks (capped at `32` steps/datagram) carrying the previous button state strictly before any button/D-pad edge. On the Reverse Event channel, pure rotary turns (non-zero `wheel` with unchanged button/D-pad state) are paced to at most `1` unacknowledged rotary report in flight while queued turns coalesce their signed relative `Wheel` delta in-place within the HID descriptor's `[-127, +127]` range (splitting overflows losslessly and dropping opposite-direction sums that cancel to `0`), preventing 6-deep serial peer-handler queue buildup under rapid spins. Any knob button or D-pad edge (`Select`, `Back`, `Home`, directional tilt, or IPC `AcBack`) immediately unlocks queued rotary turns in strict spin-before-button FIFO order and bypasses rotary pacing.
+- **Pipelined dispatch with 1-in-flight rotary pacing & coalescing:** `cprx-hid` emits a single clamped signed relative `Wheel` report (`[-127, +127]`) carrying the previous button state strictly before any button/D-pad edge. On the Reverse Event channel, pure rotary turns (non-zero `wheel` with unchanged button/D-pad state) are paced to at most `1` unacknowledged rotary report in flight while queued turns coalesce their signed relative `Wheel` delta in-place within the HID descriptor's `[-127, +127]` range (splitting overflows losslessly and dropping opposite-direction sums that cancel to `0`), preventing 6-deep serial peer-handler queue buildup under rapid spins. Any knob button or D-pad edge (`Select`, `Back`, `Home`, directional tilt, or IPC `AcBack`) immediately unlocks queued rotary turns in strict spin-before-button FIFO order and bypasses rotary pacing.
 
 ### 6.2 Network Socket QoS
 

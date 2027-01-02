@@ -590,4 +590,25 @@ fn send_invite_on_stream_fails_loud_on_empty_eof_instead_of_returning_ok_empty()
         err.message
     );
     let _ = srv.join();
+
+    // Valid UTF-8 HTTP status line followed by non-UTF-8 binary body bytes still succeeds.
+    let bin_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bin_addr = bin_listener.local_addr().unwrap();
+    let bin_srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = bin_listener.accept() {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\xFF\xFE");
+        }
+    });
+    let bin_stream = std::net::TcpStream::connect(bin_addr).unwrap();
+    let status = send_invite_on_stream(
+        bin_stream,
+        bin_addr,
+        bin_addr.port(),
+        [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+    )
+    .expect("non-UTF-8 body after valid UTF-8 status line must still succeed");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let _ = bin_srv.join();
 }

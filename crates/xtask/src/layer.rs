@@ -14,7 +14,7 @@ const PRIMARY: &str = "usr/bin/cprxd";
 
 pub fn package(bin: &Path, out: &Path) -> Result<String> {
     if !fs::symlink_metadata(bin)?.file_type().is_file() {
-        bail!("--bin must be a regular file: {}", bin.display());
+        bail!("binary path must be a regular file: {}", bin.display());
     }
     let bin_bytes = fs::read(bin)?;
 

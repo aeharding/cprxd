@@ -13,6 +13,7 @@ mod cli;
 #[cfg(test)]
 mod tests;
 
+use crate::cprx_err;
 use cprx_rtsp::events::{EVENT_PIPELINE_MAX_INFLIGHT, EVENT_TOUCH_DRAG_DEFAULT_INFLIGHT};
 use cprx_rtsp::info::DISPLAY_FEATURES_DEFAULT;
 use cprx_rtsp::timesync::TimeSyncConfig;
@@ -83,10 +84,14 @@ impl DisplayConfig {
             .and_then(|s| parse_dimension(&s, MIN_HEIGHT, MAX_HEIGHT, "CPRX_HEIGHT").ok())
             .unwrap_or(DEFAULT_HEIGHT);
         let width_mm = env_var("CPRX_WIDTH_MM").and_then(|s| {
-            parse_dimension(&s, MIN_PHYSICAL_MM, MAX_PHYSICAL_MM, "CPRX_WIDTH_MM").ok()
+            parse_dimension(&s, MIN_PHYSICAL_MM, MAX_PHYSICAL_MM, "CPRX_WIDTH_MM")
+                .inspect_err(|e| cprx_err!("CONFIG_ENV_IGNORED: {e}"))
+                .ok()
         });
         let height_mm = env_var("CPRX_HEIGHT_MM").and_then(|s| {
-            parse_dimension(&s, MIN_PHYSICAL_MM, MAX_PHYSICAL_MM, "CPRX_HEIGHT_MM").ok()
+            parse_dimension(&s, MIN_PHYSICAL_MM, MAX_PHYSICAL_MM, "CPRX_HEIGHT_MM")
+                .inspect_err(|e| cprx_err!("CONFIG_ENV_IGNORED: {e}"))
+                .ok()
         });
         let features = env_var("CPRX_DISPLAY_FEATURES")
             .and_then(|s| parse_display_features(&s))
@@ -355,7 +360,11 @@ impl EnvConfig {
             env_var("CPRX_HOMEKIT").unwrap_or_else(|| "/var/lib/cprxd/homekit.bin".into()),
         );
         let mfi_reset_gpio = env_var("CPRX_MFI_RESET_GPIO")
-            .and_then(|s| parse_optional_gpio(&s, "CPRX_MFI_RESET_GPIO").ok())
+            .and_then(|s| {
+                parse_optional_gpio(&s, "CPRX_MFI_RESET_GPIO")
+                    .inspect_err(|e| cprx_err!("CONFIG_ENV_IGNORED: {e}"))
+                    .ok()
+            })
             .flatten();
 
         Self {

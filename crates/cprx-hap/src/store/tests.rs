@@ -16,7 +16,7 @@ fn atomic_save_reload_corrupt_backup_and_debug_redaction() {
     let dir = fresh_test_dir("json");
     let path = dir.join("homekit.bin");
 
-    // Cold init MUST write UTF-8 JSON v1 even for `.bin` paths (required by mzd-net).
+    // Cold init MUST write UTF-8 JSON v1 regardless of filename extension (including `.bin`).
     let mut store = PairingStore::load_or_init(&path).unwrap();
     let raw_init = fs::read(&path).unwrap();
     assert_eq!(raw_init.first(), Some(&b'{'));

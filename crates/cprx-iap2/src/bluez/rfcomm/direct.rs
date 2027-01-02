@@ -87,7 +87,7 @@ fn handle_boot_direct_rfcomm_outcome(
     match outcome {
         DirectRfcommOutcome::Connected(fd) => {
             finish_boot_page_no_backoff(shared, launched_gen);
-            // `peer_mac` was just read verbatim from `bt-last.txt` above: skip redundant disk I/O.
+            // `peer_mac` was just read verbatim from `BtPeerCache::last_bt_mac()` above: skip redundant write.
             accept_direct_rfcomm_fd(
                 fd,
                 peer_mac,
