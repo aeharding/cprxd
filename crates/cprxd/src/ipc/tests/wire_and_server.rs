@@ -203,12 +203,12 @@ fn control_server_binds_symlink_safe_0660_sends_hello_and_roundtrips_commands() 
 }
 
 #[test]
-fn golden_ipc_v1_commands_fixture_parses_all_17_variants() {
+fn golden_ipc_v1_commands_fixture_parses_all_18_variants() {
     let fixture = include_str!(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../fixtures/ipc_v1_commands.ndjson"
     ));
-    let mut seen = [false; 17];
+    let mut seen = [false; 18];
     let mut count = 0usize;
     for (idx, line) in fixture.lines().enumerate() {
         if line.trim().is_empty() {
@@ -238,27 +238,31 @@ fn golden_ipc_v1_commands_fixture_parses_all_17_variants() {
             ContinuityCommand::SetNavSplit { .. } => 14,
             ContinuityCommand::SetAudioOutputReady { .. } => 15,
             ContinuityCommand::SetMediaMuted { .. } => 16,
+            ContinuityCommand::SetSuspended { .. } => 17,
         };
         seen[slot] = true;
         count += 1;
     }
-    assert_eq!(count, 30);
+    assert_eq!(count, 32);
     assert!(
         seen.iter().all(|&b| b),
-        "every one of the 17 v1 command variants must be covered in golden fixture: {seen:?}"
+        "every one of the 18 v1 command variants must be covered in golden fixture: {seen:?}"
     );
 
-    // Verify optional `hold` defaults cleanly to `false` for backward-compatible senders.
-    let omitted = ContinuityEnvelope::from_ndjson_line(
-        r#"{"v":1,"ts_ms":1027,"cmd":{"type":"set_nav_split","enabled":true}}"#,
-    )
-    .expect("set_nav_split without hold must parse");
-    assert_eq!(
-        omitted.body,
-        ContinuityMessage::Command(ContinuityCommand::SetNavSplit {
-            enabled: true,
-            hold: false,
-        })
+    // Latest-only lockstep ABI: omitting required `hold` or `clear_bt_last` must fail closed.
+    assert!(
+        ContinuityEnvelope::from_ndjson_line(
+            r#"{"v":1,"ts_ms":1027,"cmd":{"type":"set_nav_split","enabled":true}}"#
+        )
+        .is_err(),
+        "set_nav_split missing required hold must fail closed"
+    );
+    assert!(
+        ContinuityEnvelope::from_ndjson_line(
+            r#"{"v":1,"ts_ms":1028,"cmd":{"type":"disconnect_session"}}"#
+        )
+        .is_err(),
+        "disconnect_session missing required clear_bt_last must fail closed"
     );
 }
 
@@ -342,12 +346,6 @@ fn golden_session_and_hud_events() -> Vec<(u64, ContinuityEvent)> {
                     direction: Some(CallDirection::Incoming),
                     muted: false,
                 },
-            },
-        ),
-        (
-            600,
-            ContinuityEvent::OemIconRequested {
-                sizes_px: vec![120, 180, 256],
             },
         ),
     ]
@@ -539,25 +537,13 @@ fn golden_ipc_v1_invalid_fixture_fails_closed() {
 }
 
 #[test]
-fn send_location_accepts_optional_fix_and_bounds_batch_size() {
-    let with_fix = r#"{"v":1,"ts_ms":1,"cmd":{"type":"send_location","fix":{"timestamp_utc_ms":1700000000000,"latitude_deg":37.3349,"longitude_deg":-122.0090,"altitude_m":20.0,"geoid_separation_m":-32.0,"speed_kph":48.0,"heading_deg":90.0,"satellites":9,"hdop":0.9,"fix_quality":"GpsFix"},"nmea_sentences":["$GPGGA,120000.00,3720.0940,N,12200.5400,W,1,09,0.9,20.0,M,-32.0,M,,*64\r\n"]}}"#;
-    let parsed_with = ContinuityEnvelope::from_ndjson_line(with_fix).unwrap();
+fn send_location_parses_nmea_sentences_and_bounds_batch_size() {
+    let valid = r#"{"v":1,"ts_ms":2,"cmd":{"type":"send_location","nmea_sentences":["$GNGGA,120000.00,3720.0940,N,12200.5400,W,1,09,0.9,20.0,M,-32.0,M,,*7A\r\n"]}}"#;
+    let parsed = ContinuityEnvelope::from_ndjson_line(valid).unwrap();
     assert!(matches!(
-        parsed_with.body,
-        ContinuityMessage::Command(ContinuityCommand::SendLocation {
-            fix: Some(_),
-            ref nmea_sentences
-        }) if nmea_sentences.len() == 1
-    ));
-
-    let without_fix = r#"{"v":1,"ts_ms":2,"cmd":{"type":"send_location","nmea_sentences":["$GNGGA,120000.00,3720.0940,N,12200.5400,W,1,09,0.9,20.0,M,-32.0,M,,*7A\r\n"]}}"#;
-    let parsed_without = ContinuityEnvelope::from_ndjson_line(without_fix).unwrap();
-    assert!(matches!(
-        parsed_without.body,
-        ContinuityMessage::Command(ContinuityCommand::SendLocation {
-            fix: None,
-            ref nmea_sentences
-        }) if nmea_sentences.len() == 1
+        parsed.body,
+        ContinuityMessage::Command(ContinuityCommand::SendLocation { ref nmea_sentences })
+            if nmea_sentences.len() == 1
     ));
 
     let too_many: Vec<String> = (0..17).map(|_| "$GPHDT,180.5,T*39".into()).collect();
@@ -569,7 +555,7 @@ fn send_location_accepts_optional_fix_and_bounds_batch_size() {
 }
 
 #[test]
-fn diag_dump_omits_zero_alsa_xruns_and_emits_nonzero() {
+fn diag_dump_always_serializes_and_requires_alsa_xruns() {
     let zero = ContinuityEnvelope::event(
         10,
         ContinuityEvent::DiagDump {
@@ -586,7 +572,7 @@ fn diag_dump_omits_zero_alsa_xruns_and_emits_nonzero() {
     )
     .to_ndjson_line()
     .unwrap();
-    assert!(!zero.contains("alsa_xruns"));
+    assert!(zero.contains(r#""alsa_xruns":0"#));
 
     let nonzero = ContinuityEnvelope::event(
         11,
@@ -605,6 +591,13 @@ fn diag_dump_omits_zero_alsa_xruns_and_emits_nonzero() {
     .to_ndjson_line()
     .unwrap();
     assert!(nonzero.contains(r#""alsa_xruns":7"#));
+
+    // Latest-only lockstep ABI: DiagDump missing required `alsa_xruns` must fail closed.
+    let missing_xruns = r#"{"type":"diag_dump","uptime_ms":10,"errors":0,"audio_trims":0,"coex_watchdogs":0,"sessions_connected":1,"ring_bytes":0,"truncated":false,"lines":[]}"#;
+    assert!(
+        serde_json::from_str::<ContinuityEvent>(missing_xruns).is_err(),
+        "diag_dump missing required alsa_xruns must be rejected"
+    );
 }
 
 #[test]
@@ -682,7 +675,7 @@ fn command_and_hid_deserializers_handle_field_order_nulls_and_rejections() {
 
     // Explicit null optional fields parse identically to omitted
     let env_null = ContinuityEnvelope::from_ndjson_line(
-        r#"{"v":1,"ts_ms":44,"cmd":{"type":"disconnect_session","bt_mac":null}}"#,
+        r#"{"v":1,"ts_ms":44,"cmd":{"type":"disconnect_session","clear_bt_last":false,"bt_mac":null}}"#,
     )
     .expect("explicit null bt_mac must parse");
     assert_eq!(
@@ -691,6 +684,25 @@ fn command_and_hid_deserializers_handle_field_order_nulls_and_rejections() {
             clear_bt_last: false,
             bt_mac: None,
         })
+    );
+    let env_omitted_mac = ContinuityEnvelope::from_ndjson_line(
+        r#"{"v":1,"ts_ms":45,"cmd":{"type":"disconnect_session","clear_bt_last":true}}"#,
+    )
+    .expect("omitted optional bt_mac must parse");
+    assert_eq!(
+        env_omitted_mac.body,
+        ContinuityMessage::Command(ContinuityCommand::DisconnectSession {
+            clear_bt_last: true,
+            bt_mac: None,
+        })
+    );
+    let env_susp = ContinuityEnvelope::from_ndjson_line(
+        r#"{"v":1,"ts_ms":46,"cmd":{"type":"set_suspended","suspended":true}}"#,
+    )
+    .expect("set_suspended must parse");
+    assert_eq!(
+        env_susp.body,
+        ContinuityMessage::Command(ContinuityCommand::SetSuspended { suspended: true })
     );
 
     // Missing required fields, duplicate tags/payload fields, and unknown variants fail closed
@@ -702,15 +714,20 @@ fn command_and_hid_deserializers_handle_field_order_nulls_and_rejections() {
         r#"{"v":1,"ts_ms":5,"cmd":{"type":"dump_diag","type":"clear_pairings"}}"#,
         r#"{"v":1,"ts_ms":6,"cmd":{"type":"set_audio_output_ready","ready":false,"ready":true}}"#,
         r#"{"v":1,"ts_ms":7,"cmd":{"type":"set_night_mode","enabled":false,"enabled":true}}"#,
-        r#"{"v":1,"ts_ms":8,"cmd":{"type":"disconnect_session","bt_mac":null,"bt_mac":null}}"#,
-        r#"{"v":1,"ts_ms":9,"cmd":{"type":"disconnect_session","bt_mac":null,"bt_mac":"AA:BB:CC:DD:EE:01"}}"#,
+        r#"{"v":1,"ts_ms":8,"cmd":{"type":"disconnect_session","clear_bt_last":false,"bt_mac":null,"bt_mac":null}}"#,
+        r#"{"v":1,"ts_ms":9,"cmd":{"type":"disconnect_session","clear_bt_last":false,"bt_mac":null,"bt_mac":"AA:BB:CC:DD:EE:01"}}"#,
         r#"{"v":1,"ts_ms":10,"cmd":{"type":"forget_device","controller_id":null,"controller_id":"cid-1"}}"#,
-        r#"{"v":1,"ts_ms":11,"cmd":{"type":"send_location","fix":null,"fix":null,"nmea_sentences":[]}}"#,
+        r#"{"v":1,"ts_ms":11,"cmd":{"type":"disconnect_session","bt_mac":null}}"#,
         r#"{"v":1,"ts_ms":12,"cmd":{"type":"send_hid","action":{"kind":"acBack","pressed":true,"pressed":false}}}"#,
         r#"{"v":1,"ts_ms":13,"cmd":{"type":"set_media_muted"}}"#,
         r#"{"v":1,"ts_ms":14,"cmd":{"type":"set_media_muted","muted":null}}"#,
         r#"{"v":1,"ts_ms":15,"cmd":{"type":"set_media_muted","muted":true,"muted":false}}"#,
         r#"{"v":1,"ts_ms":16,"cmd":{"type":"set_media_muted","enabled":true}}"#,
+        r#"{"v":1,"ts_ms":17,"cmd":{"type":"set_nav_split","enabled":true}}"#,
+        r#"{"v":1,"ts_ms":18,"cmd":{"type":"set_suspended"}}"#,
+        r#"{"v":1,"ts_ms":19,"cmd":{"type":"set_suspended","suspended":null}}"#,
+        r#"{"v":1,"ts_ms":20,"cmd":{"type":"set_suspended","active":true}}"#,
+        r#"{"v":1,"ts_ms":21,"cmd":{"type":"set_suspended","suspended":true,"suspended":false}}"#,
     ] {
         assert!(
             ContinuityEnvelope::from_ndjson_line(bad).is_err(),

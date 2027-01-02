@@ -39,6 +39,9 @@ impl ConnectionPolicyInner {
         now: Instant,
         external_pairing_active: bool,
     ) -> bool {
+        if self.is_suspended() {
+            return false;
+        }
         let in_pairing = self.is_explicit_pairing_active(now) || external_pairing_active;
         let Some(up) = peer_mac.and_then(normalize_mac) else {
             return !self.is_paging_suppressed(now)
@@ -86,6 +89,9 @@ impl ConnectionPolicyInner {
         now: Instant,
         external_pairing_active: bool,
     ) -> bool {
+        if self.is_suspended() {
+            return false;
+        }
         let in_pairing = self.is_explicit_pairing_active(now) || external_pairing_active;
         let Some(up) = peer_mac.and_then(normalize_mac) else {
             return in_pairing
@@ -152,6 +158,9 @@ impl BtTransportPolicy for ConnectionPolicy {
 
     fn filter_paging_candidates(&self, mut candidates: Vec<String>, now: Instant) -> Vec<String> {
         let st = self.lock();
+        if st.is_suspended() {
+            return Vec::new();
+        }
         if let HoldMode::TargetedConnect { ref target_mac, .. } = st.hold {
             return vec![target_mac.clone()];
         }

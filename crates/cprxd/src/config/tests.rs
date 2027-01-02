@@ -60,7 +60,6 @@ fn cli_flags_configure_sidecar_sockets_geometry_and_reject_unknown_options() {
         "--run-dir",
         "/tmp/test-cprxd",
         "--vpu-sock=/run/host/vpu-stream.sock",
-        "--bt-coex-path=none",
         "--width",
         "1280",
         "--height=720",
@@ -117,6 +116,8 @@ fn cli_flags_configure_sidecar_sockets_geometry_and_reject_unknown_options() {
         vec!["--decoder".into(), "/bin/true".into()],
         vec!["--mfi-cert-cache".into(), "/tmp/x".into()],
         vec!["--bt-cache".into(), "/tmp/x".into()],
+        vec!["--bt-coex-path".into(), "none".into()],
+        vec!["--bt-coex-path=none".into()],
         vec!["--bose-split".into()],
         vec!["--bogus-flag".into()],
     ] {

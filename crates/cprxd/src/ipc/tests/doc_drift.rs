@@ -94,7 +94,7 @@ fn verify_command_fixtures_in_doc(doc: &str, cmd_fixture: &str) -> BTreeSet<Stri
         collect_keys(&orig_val["cmd"], &mut cmd_keys);
         collect_keys(&rt_cmd_val, &mut cmd_keys);
     }
-    assert_eq!(cmd_types.len(), 17, "expected all 17 v1 command types");
+    assert_eq!(cmd_types.len(), 18, "expected all 18 v1 command types");
     for ct in &cmd_types {
         assert_doc_token(doc, ct, "command type");
     }
@@ -137,7 +137,7 @@ fn verify_event_fixtures_in_doc(doc: &str, evt_fixture: &str) -> BTreeSet<String
         evt_types.insert(etype.to_string());
         collect_keys(&orig_val["event"], &mut evt_keys);
     }
-    assert_eq!(evt_types.len(), 14, "expected all 14 v1 event types");
+    assert_eq!(evt_types.len(), 13, "expected all 13 v1 event types");
     for et in &evt_types {
         assert_doc_token(doc, et, "event type");
     }
@@ -192,18 +192,6 @@ fn verify_exhaustive_commands_in_doc(doc: &str) {
             }],
         },
         ContinuityCommand::SendLocation {
-            fix: Some(GnssFix {
-                timestamp_utc_ms: 1_700_000_000_000,
-                latitude_deg: 37.334_6,
-                longitude_deg: -122.009_0,
-                altitude_m: 15.0,
-                geoid_separation_m: -32.0,
-                speed_kph: 42.0,
-                heading_deg: 90.0,
-                satellites: 10,
-                hdop: 0.9,
-                fix_quality: GnssFixQuality::GpsFix,
-            }),
             nmea_sentences: vec![
                 "$GPGGA,123519,4807.038,N,01131.000,E,1,08,0.9,545.4,M,46.9,M,,*47".into(),
             ],
@@ -223,6 +211,7 @@ fn verify_exhaustive_commands_in_doc(doc: &str) {
             bt_mac: Some("02:00:00:00:00:01".into()),
         },
         ContinuityCommand::SetPairingMode { active: true },
+        ContinuityCommand::SetSuspended { suspended: true },
         ContinuityCommand::ForgetDevice {
             bt_mac: Some("02:00:00:00:00:01".into()),
             controller_id: Some("02:00:00:00:00:01".into()),
@@ -247,6 +236,7 @@ fn verify_exhaustive_commands_in_doc(doc: &str) {
             | ContinuityCommand::DisconnectSession { .. }
             | ContinuityCommand::ConnectSession { .. }
             | ContinuityCommand::SetPairingMode { .. }
+            | ContinuityCommand::SetSuspended { .. }
             | ContinuityCommand::ForgetDevice { .. }
             | ContinuityCommand::ClearPairings
             | ContinuityCommand::DumpDiag => {}
@@ -260,7 +250,7 @@ fn verify_exhaustive_commands_in_doc(doc: &str) {
     }
 }
 
-fn build_all_rich_events() -> [ContinuityEvent; 14] {
+fn build_all_rich_events() -> [ContinuityEvent; 13] {
     [
         hello_event(),
         ContinuityEvent::SessionState {
@@ -321,9 +311,6 @@ fn build_all_rich_events() -> [ContinuityEvent; 14] {
                 direction: Some(CallDirection::Outgoing),
                 muted: true,
             },
-        },
-        ContinuityEvent::OemIconRequested {
-            sizes_px: vec![120],
         },
         ContinuityEvent::LocationControl {
             active: true,
@@ -387,7 +374,6 @@ fn verify_exhaustive_events_in_doc(doc: &str) {
             | ContinuityEvent::ModesChanged { .. }
             | ContinuityEvent::RouteGuidance { .. }
             | ContinuityEvent::CallState { .. }
-            | ContinuityEvent::OemIconRequested { .. }
             | ContinuityEvent::LocationControl { .. }
             | ContinuityEvent::NightModeAck { .. }
             | ContinuityEvent::HidSetInputMode { .. }
@@ -482,16 +468,6 @@ fn verify_mode_and_input_enums_in_doc(doc: &str) {
             | CarPlayHidAction::CallHangupPulse => {}
         }
         assert_doc_token(doc, kind, "CarPlayHidAction");
-    }
-    for q in ["Invalid", "GpsFix", "DgpsFix", "DeadReckoning"] {
-        let parsed: GnssFixQuality = serde_json::from_str(&format!("\"{q}\"")).unwrap();
-        match parsed {
-            GnssFixQuality::Invalid
-            | GnssFixQuality::GpsFix
-            | GnssFixQuality::DgpsFix
-            | GnssFixQuality::DeadReckoning => {}
-        }
-        assert_doc_token(doc, q, "GnssFixQuality");
     }
 }
 
@@ -721,12 +697,12 @@ fn verify_doc_ndjson_examples(
         "docs/IPC_V1.md concrete event examples must cover every v1 event type"
     );
     assert!(
-        validated_doc_cmds >= 17,
-        "expected >= 17 live-validated command examples in docs/IPC_V1.md, found {validated_doc_cmds}"
+        validated_doc_cmds >= 18,
+        "expected >= 18 live-validated command examples in docs/IPC_V1.md, found {validated_doc_cmds}"
     );
     assert!(
-        validated_doc_evts >= 14,
-        "expected >= 14 live-validated event examples in docs/IPC_V1.md, found {validated_doc_evts}"
+        validated_doc_evts >= 13,
+        "expected >= 13 live-validated event examples in docs/IPC_V1.md, found {validated_doc_evts}"
     );
 }
 

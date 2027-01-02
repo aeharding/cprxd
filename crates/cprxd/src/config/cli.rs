@@ -118,10 +118,6 @@ impl EnvConfig {
                 self.vpu_stream_sock = PathBuf::from(cursor.next_val(inline_val, "--vpu-sock")?);
                 ov.sockets |= CliOverrides::VPU_SOCK;
             }
-            "--bt-coex-path" => {
-                // Deprecated compatibility no-op: radio coex is strictly delegated via IPC.
-                let _ = cursor.next_val(inline_val, "--bt-coex-path")?;
-            }
             "--mfi-bus" => {
                 self.mfi_bus = cursor.next_val(inline_val, "--mfi-bus")?;
             }

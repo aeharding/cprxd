@@ -50,8 +50,8 @@ impl ConnectionPolicy {
         let now = Instant::now();
         let mut st = self.lock();
         st.adapter_pairing = active;
-        let pairing_active = st.is_bt_pairing(now);
-        st.coex.on_pairing_changed(pairing_active, active, stop)
+        let coex_suppressed = st.is_coex_suppressed(now);
+        st.coex.on_pairing_changed(coex_suppressed, active, stop)
     }
 
     pub fn on_bt_bootstrap_complete(
@@ -72,10 +72,10 @@ impl ConnectionPolicy {
             edge: CallHijackEdge::from_flags(was_deferred, false),
         };
         let pending_gen = st.coex.take_pending_bootstrap();
-        let pairing_active = st.is_bt_pairing(now);
+        let coex_suppressed = st.is_coex_suppressed(now);
         let (run_wd, transitioned) = if wifi_creds_sent && let Some(my_gen) = pending_gen {
             st.coex
-                .set_off_for_handoff(my_gen, "post_wifi_creds", pairing_active, stop, is_active)
+                .set_off_for_handoff(my_gen, "post_wifi_creds", coex_suppressed, stop, is_active)
         } else {
             (false, false)
         };
@@ -97,10 +97,10 @@ impl ConnectionPolicy {
         if st.coex.is_bootstrap_in_flight() {
             return CoexEnterOutcome::DeferredForBootstrap;
         }
-        let pairing_active = st.is_bt_pairing(now);
+        let coex_suppressed = st.is_coex_suppressed(now);
         let (wd_gen, transitioned) =
             st.coex
-                .enter_off_if_needed(reason, pairing_active, stop, is_active);
+                .enter_off_if_needed(reason, coex_suppressed, stop, is_active);
         if transitioned {
             CoexEnterOutcome::Entered {
                 watchdog_gen: wd_gen,

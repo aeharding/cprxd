@@ -22,7 +22,7 @@ pub use schema::{
     SpeechMode, SpeechState,
 };
 #[cfg(test)]
-pub use schema::{GnssFix, GnssFixQuality, KinematicsSentenceMask, PositionSentenceMask};
+pub use schema::{KinematicsSentenceMask, PositionSentenceMask};
 pub use server::{
     ControlServer, GpsDgramServer, clear_carplay_incoming, ensure_run_dir, touch_carplay_incoming,
 };

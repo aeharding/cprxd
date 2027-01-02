@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Local adapter identity, active peer tracking, PairingStore lookups, and transport control handles.
 
+use super::policy::{BtAclRejectReason, VerifiedRejectReason};
 use super::{ActiveSessionPeer, SharedRuntimeState};
 use crate::cprx_life;
 use cprx_iap2::bt_cache::normalize_mac;
@@ -93,21 +94,33 @@ impl SharedRuntimeState {
 
     /// Handles Bluetooth iAP2 `AclConnected` policy tracking (releases the connecting peer if
     /// allowed and extends its `TargetedConnect` guard) WITHOUT arming `POST /pair-setup` or
-    /// writing any ambient global BT recency heuristic.
+    /// writing any ambient global BT recency heuristic. Returns `false` when rejected by suspend
+    /// or target-pinning policy.
     #[allow(dead_code)]
-    pub fn on_bt_acl_connected(&self, peer_mac: &str) {
+    pub fn on_bt_acl_connected(&self, peer_mac: &str) -> bool {
         let Some(norm) = normalize_mac(peer_mac) else {
-            return;
+            return false;
         };
         let mapped_cid = self.lookup_controller_for_mac(&norm);
-        if let Err(target_mac) =
-            self.policy
-                .on_bt_acl_connected(Instant::now(), &norm, mapped_cid.as_deref())
+        match self
+            .policy
+            .on_bt_acl_connected(Instant::now(), &norm, mapped_cid.as_deref())
         {
-            cprx_life!(
-                "BT_PEER_MISMATCH_IGNORED",
-                "peer_mac={norm} target_mac={target_mac} source=acl_connected"
-            );
+            Ok(()) => true,
+            Err(BtAclRejectReason::Suspended) => {
+                cprx_life!(
+                    "BT_HANDOFF_SUPPRESSED",
+                    "peer_mac={norm} reason=suspended source=acl_connected"
+                );
+                false
+            }
+            Err(BtAclRejectReason::TargetMismatch(target_mac)) => {
+                cprx_life!(
+                    "BT_PEER_MISMATCH_IGNORED",
+                    "peer_mac={norm} target_mac={target_mac} source=acl_connected"
+                );
+                false
+            }
         }
     }
 
@@ -245,17 +258,32 @@ impl SharedRuntimeState {
             mapped_mac.as_deref(),
             peer_ip,
         ) {
-            cprx_life!(
-                "PEER_RECONNECT_REJECTED",
-                "controller_id={controller_id} peer_ip={norm_ip} mapped_mac={mapped_mac:?} target_mac={:?} mismatch_target={} suppressed_cid={} suppressed_mac={}",
-                rej.target_mac,
-                rej.mismatch_target,
-                rej.suppressed_cid,
-                rej.suppressed_mac
-            );
+            let suspended = match rej {
+                VerifiedRejectReason::Suspended => {
+                    cprx_life!(
+                        "PEER_RECONNECT_REJECTED",
+                        "controller_id={controller_id} peer_ip={norm_ip} mapped_mac={mapped_mac:?} suspended=true"
+                    );
+                    true
+                }
+                VerifiedRejectReason::PeerSuppressed {
+                    target_mac,
+                    mismatch_target,
+                    suppressed_cid,
+                    suppressed_mac,
+                } => {
+                    cprx_life!(
+                        "PEER_RECONNECT_REJECTED",
+                        "controller_id={controller_id} peer_ip={norm_ip} mapped_mac={mapped_mac:?} target_mac={target_mac:?} mismatch_target={mismatch_target} suppressed_cid={suppressed_cid} suppressed_mac={suppressed_mac}"
+                    );
+                    false
+                }
+            };
             if !self.session_ctl.is_active() {
                 self.restore_bt_coex("peer_suppressed");
-                self.clear_bt_paging_pause();
+                if !suspended {
+                    self.clear_bt_paging_pause();
+                }
             }
             return false;
         }

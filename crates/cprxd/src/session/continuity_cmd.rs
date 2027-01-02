@@ -2,7 +2,9 @@
 //! Inbound `ContinuityCommand` handlers for `control.sock`.
 
 use super::hid_sink::dispatch_continuity_hid;
-use super::policy::{DisplacedPeer, ForgetSessionRelation, resolve_disconnect_targets};
+use super::policy::{
+    DisplacedPeer, ForgetSessionRelation, SetSuspendedOutcome, resolve_disconnect_targets,
+};
 use super::telemetry::format_mode_change_request_summary;
 use super::{DEFAULT_PAIRING_MODE_TIMEOUT, SharedRuntimeState};
 use crate::ipc::{
@@ -212,7 +214,6 @@ fn handle_disconnect_session(state: &SharedRuntimeState, clear_flag: bool, bt_ma
 }
 
 fn handle_connect_session(state: &SharedRuntimeState, bt_mac: Option<String>) {
-    cprx_life!("CONNECT_SESSION", "bt_mac={bt_mac:?}");
     let norm_target = bt_mac.as_deref().and_then(normalize_mac);
     let mapped_cid = norm_target
         .as_deref()
@@ -223,6 +224,14 @@ fn handle_connect_session(state: &SharedRuntimeState, bt_mac: Option<String>) {
         mapped_cid.as_deref(),
         &state.stop,
     );
+    if !connect_out.accepted {
+        cprx_life!(
+            "CONNECT_SESSION_IGNORED",
+            "reason=suspended bt_mac={bt_mac:?}"
+        );
+        return;
+    }
+    cprx_life!("CONNECT_SESSION", "bt_mac={bt_mac:?}");
     state.drain_revoked_provisional_controllers("connect_session");
     if let Some(wifi_priority) = connect_out.wifi_priority_transition {
         state.emit_radio_priority(wifi_priority);
@@ -243,6 +252,68 @@ fn handle_connect_session(state: &SharedRuntimeState, bt_mac: Option<String>) {
     #[cfg(target_os = "linux")]
     if !state.session_ctl.is_active() {
         state.boost_mdns_discovery();
+    }
+}
+
+fn handle_set_suspended(state: &SharedRuntimeState, suspended: bool) {
+    let session_active = state.is_session_active();
+    let active_bt_mac = suspended
+        .then(|| {
+            state.active_session_peer().and_then(|p| {
+                p.bt_mac
+                    .or_else(|| state.lookup_mac_for_controller(&p.controller_id))
+            })
+        })
+        .flatten();
+    let out = state
+        .policy
+        .set_suspended(Instant::now(), suspended, session_active);
+    state.drain_revoked_provisional_controllers("set_suspended");
+    match out {
+        SetSuspendedOutcome::Suspended {
+            changed,
+            wifi_priority_restored,
+        } => {
+            cprx_life!(
+                "SET_SUSPENDED",
+                "suspended=true changed={changed} session_active={session_active} wifi_priority_restored={wifi_priority_restored} user_disconnected={}",
+                state.policy.is_user_disconnected()
+            );
+            if changed || session_active || wifi_priority_restored {
+                state.cancel_coex_watchdog();
+                if wifi_priority_restored {
+                    state.emit_radio_priority(false);
+                }
+                state.teardown_wifi_discovery(None);
+                #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+                if let Some(ctl) = state.bt_ctl() {
+                    ctl.on_suspended(active_bt_mac);
+                }
+                #[cfg(not(all(target_os = "linux", feature = "bluez-dbus")))]
+                let _ = active_bt_mac;
+                state.disconnect_active_session();
+            }
+        }
+        SetSuspendedOutcome::Resumed {
+            changed,
+            can_resume_autoconnect,
+        } => {
+            cprx_life!(
+                "SET_SUSPENDED",
+                "suspended=false changed={changed} can_resume_autoconnect={can_resume_autoconnect} user_disconnected={}",
+                state.policy.is_user_disconnected()
+            );
+            if changed && can_resume_autoconnect {
+                state.clear_ctrl_inviter_pause();
+                if !state.is_session_active() {
+                    state.boost_mdns_discovery();
+                }
+                #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
+                if let Some(ctl) = state.bt_ctl() {
+                    ctl.resume_from_suspend();
+                }
+            }
+        }
     }
 }
 
@@ -457,7 +528,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
         ContinuityCommand::SetOemIcons { label, icons } => {
             state.apply_oem_icons_from_ipc(label, icons);
         }
-        ContinuityCommand::SendLocation { nmea_sentences, .. } => {
+        ContinuityCommand::SendLocation { nmea_sentences } => {
             state.forward_nmea_sentences("ipc", &nmea_sentences);
         }
         ContinuityCommand::SetNavGain { gain_db } => {
@@ -482,6 +553,7 @@ pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: Co
         ContinuityCommand::SetPairingMode { active } => {
             state.set_pairing_mode_for(active, DEFAULT_PAIRING_MODE_TIMEOUT);
         }
+        ContinuityCommand::SetSuspended { suspended } => handle_set_suspended(state, suspended),
         ContinuityCommand::ForgetDevice {
             bt_mac,
             controller_id,

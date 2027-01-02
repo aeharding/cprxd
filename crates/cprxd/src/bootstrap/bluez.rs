@@ -114,10 +114,11 @@ fn handle_bt_status_event(state_bt: &Arc<SharedRuntimeState>, ev: BtStatusEvent)
             );
         }
         BtStatusEvent::AclConnected { peer_mac, source } => {
-            state_bt.on_bt_acl_connected(&peer_mac);
-            // iOS `wifid` begins scanning/joining the CarPlay Wi-Fi AP immediately on BT iAP2
-            // connection; boost mDNS right away so `_airplay._tcp` is already cached!
-            state_bt.boost_mdns_discovery();
+            if state_bt.on_bt_acl_connected(&peer_mac) {
+                // iOS `wifid` begins scanning/joining the CarPlay Wi-Fi AP immediately on BT iAP2
+                // connection; boost mDNS right away so `_airplay._tcp` is already cached!
+                state_bt.boost_mdns_discovery();
+            }
             log::emit_boot_stage("iap2_connected", Some(&peer_mac));
             log::emit_boot_stage("bt_acl_connected", Some(&peer_mac));
             cprx_life!(
