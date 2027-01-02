@@ -8,7 +8,7 @@ publish = false
 
 [dependencies]
 anyhow = "1"
-clap = { version = "4", features = ["derive", "env"] }
+clap = { version = "4", features = ["derive"] }
 goblin = { version = "0.10", default-features = false, features = ["elf32", "elf64", "std", "endian_fd"] }
 sha2 = { workspace = true, features = ["std"] }
 tar = "0.4"

@@ -66,7 +66,7 @@ pub fn single_touch_descriptor() -> Vec<u8> {
     single_touch_descriptor_sized(DISPLAY_WIDTH, DISPLAY_HEIGHT)
 }
 
-/// 72-byte byte-aligned Rotary Commander Knob descriptor (4-byte input report).
+/// 72-byte byte-aligned Rotary Knob descriptor (4-byte input report).
 pub fn knob_descriptor() -> [u8; 72] {
     [
         0x05, 0x01, 0x09, 0x08, 0xA1, 0x01, 0x05, 0x09, 0x09, 0x01, 0x15, 0x00, 0x25, 0x01, 0x75,

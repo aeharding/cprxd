@@ -564,3 +564,82 @@ fn outcome_tag(outcome: &RaceConnectOutcome) -> &'static str {
         RaceConnectOutcome::Aborted { .. } => "Aborted",
     }
 }
+
+#[test]
+fn send_invite_on_stream_fails_loud_on_empty_eof_instead_of_returning_ok_empty() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+            // Close immediately with zero response bytes.
+        }
+    });
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    let err = send_invite_on_stream(
+        stream,
+        addr,
+        addr.port(),
+        [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+    )
+    .expect_err("zero-byte EOF must fail loud, not Ok(\"(empty)\")");
+    assert!(
+        err.message.contains("empty invite response") || err.message.contains("read invite"),
+        "unexpected error message: {}",
+        err.message
+    );
+    let _ = srv.join();
+
+    // Valid UTF-8 HTTP status line followed by non-UTF-8 binary body bytes still succeeds.
+    let bin_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let bin_addr = bin_listener.local_addr().unwrap();
+    let bin_srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = bin_listener.accept() {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n\xFF\xFE");
+        }
+    });
+    let bin_stream = std::net::TcpStream::connect(bin_addr).unwrap();
+    let status = send_invite_on_stream(
+        bin_stream,
+        bin_addr,
+        bin_addr.port(),
+        [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+    )
+    .expect("non-UTF-8 body after valid UTF-8 status line must still succeed");
+    assert_eq!(status, "HTTP/1.1 200 OK");
+    let _ = bin_srv.join();
+
+    // Invalid UTF-8 or blank first status line fails loud.
+    for (bad_bytes, expected_sub) in [
+        (&b"\xFF\xFE\r\n\r\n"[..], "non-utf8 invite response"),
+        (&b"\r\n\r\n"[..], "blank invite response"),
+    ] {
+        let bad_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bad_addr = bad_listener.local_addr().unwrap();
+        let payload = bad_bytes.to_vec();
+        let bad_srv = thread::spawn(move || {
+            if let Ok((mut s, _)) = bad_listener.accept() {
+                let mut buf = [0u8; 256];
+                let _ = s.read(&mut buf);
+                let _ = s.write_all(&payload);
+            }
+        });
+        let bad_stream = std::net::TcpStream::connect(bad_addr).unwrap();
+        let err = send_invite_on_stream(
+            bad_stream,
+            bad_addr,
+            bad_addr.port(),
+            [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+        )
+        .expect_err("malformed status line must fail loud");
+        assert!(
+            err.message.contains(expected_sub),
+            "expected {expected_sub:?}, got {}",
+            err.message
+        );
+        let _ = bad_srv.join();
+    }
+}

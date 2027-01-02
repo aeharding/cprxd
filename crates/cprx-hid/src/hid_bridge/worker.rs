@@ -167,7 +167,7 @@ impl<S: HidOutputSink> HidWorker<S> {
     fn handle_knob(&mut self, buttons: KnobButtons, wheel: i8) {
         for rep in self.knob.feed(buttons, wheel) {
             if !self.sink.send_knob_report(&rep) {
-                self.knob.on_send_failed();
+                self.knob.reset();
                 break;
             }
         }

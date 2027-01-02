@@ -84,6 +84,8 @@ impl RtspCallbacks for MockCallbacks {
             right_hand_drive: false,
             display_width: 800,
             display_height: 480,
+            display_width_mm: None,
+            display_height_mm: None,
             display_features: DISPLAY_FEATURES_DEFAULT,
             max_fps: 60,
             primary_input_device: 3,

@@ -194,7 +194,7 @@ fn run_rfcomm_worker_with_hold(
 }
 
 /// Spawns the `cprx-iap2-bt` RFCOMM worker thread, transferring exclusive ownership of `fd` and
-/// `active_guard` before invoking `AclConnected` callbacks or persisting `bt-last.txt`.
+/// `active_guard` before invoking `AclConnected` callbacks or persisting `last_bt_mac`.
 pub(super) fn spawn_rfcomm_worker(
     fd: RawFd,
     peer_mac: String,
@@ -227,7 +227,7 @@ pub(super) fn spawn_rfcomm_worker_with_hold(
     let peer_mac_post_spawn = peer_mac.clone();
     let shared_t = Arc::clone(shared);
 
-    // Spawn `cprx-iap2-bt` BEFORE `on_status(AclConnected)` and any persistent `bt-last.txt`
+    // Spawn `cprx-iap2-bt` BEFORE `on_status(AclConnected)` and any persistent `last_bt_mac`
     // disk I/O so `iAP2_DETECT #1` hits the wire in < 1 ms regardless of callback or storage
     // work, and `AclConnected` is skipped if thread spawn fails.
     if let Err(e) = thread::Builder::new()

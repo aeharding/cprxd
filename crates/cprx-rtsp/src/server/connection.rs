@@ -70,18 +70,30 @@ pub(super) struct RtspConnection {
 
 impl RtspConnection {
     pub(super) fn new(stream: TcpStream, peer_addr: SocketAddr, ctx: &RtspAcceptContext) -> Self {
-        let _ = stream.set_nonblocking(false);
-        let _ = stream.set_nodelay(true);
+        let warn_sockopt = |opt: &str, res: io::Result<()>| {
+            if let Err(e) = res {
+                ctx.cb
+                    .on_log_warn(&format!("RTSP_SOCKOPT_FAILED: opt={opt} err={e}"));
+            }
+        };
+        warn_sockopt("nonblocking", stream.set_nonblocking(false));
+        warn_sockopt("nodelay", stream.set_nodelay(true));
         // Generous read/write timeouts so transient 2.4 GHz congestion never splits HAP records.
-        let _ = stream.set_read_timeout(Some(RTSP_READ_TIMEOUT));
-        let _ = stream.set_write_timeout(Some(RTSP_WRITE_TIMEOUT));
-        set_tcp_keepalive(stream.as_raw_fd());
-        set_tcp_quickack(stream.as_raw_fd());
+        warn_sockopt(
+            "read_timeout",
+            stream.set_read_timeout(Some(RTSP_READ_TIMEOUT)),
+        );
+        warn_sockopt(
+            "write_timeout",
+            stream.set_write_timeout(Some(RTSP_WRITE_TIMEOUT)),
+        );
+        warn_sockopt("keepalive", set_tcp_keepalive(stream.as_raw_fd()));
+        warn_sockopt("quickack", set_tcp_quickack(stream.as_raw_fd()));
         // Linux `accept(2)` inherits `IP_TOS`/`IPV6_TCLASS` (`0xC0`) from the listener but resets
         // `SO_PRIORITY` to `0` on child sockets (and `ip_tos2prio` maps DSCP CS6 `0xC0` to
         // `TC_PRIO_BESTEFFORT`). Always apply `AC_VO` (`0xC0`, `SO_PRIORITY=6`) on RTSP Control
         // regardless of `CPRX_EV_AC_VO` (which only controls Reverse Event TCP).
-        set_socket_qos(stream.as_raw_fd(), 0xC0);
+        warn_sockopt("qos_ac_vo", set_socket_qos(stream.as_raw_fd(), 0xC0));
 
         let (peer_ip, peer_scope) = resolve_peer_ip_scope(peer_addr, ctx.iface_index);
         let wifi_iap2_ctrl = ctx.cb.wifi_iap2_config().map(Iap2ControlSession::new);
@@ -211,10 +223,21 @@ impl RtspConnection {
             liveness: &self.liveness,
             cb: &self.cb,
         };
-        let resp_pl = handle_setup(&req_pl, &mut ctx);
-        let body = bplist::encode(&resp_pl).unwrap_or_default();
-        let resp = RtspResponse::ok(cseq, Some("application/x-apple-binary-plist"), body);
-        self.write_bytes(&resp.encode())
+        match handle_setup(&req_pl, &mut ctx) {
+            Ok(resp_pl) => {
+                let body = bplist::encode(&resp_pl).unwrap_or_default();
+                let resp = RtspResponse::ok(cseq, Some("application/x-apple-binary-plist"), body);
+                self.write_bytes(&resp.encode())
+            }
+            Err(e) => {
+                self.cb
+                    .on_log_warn(&format!("RTSP_SETUP_FAILED: cseq={cseq} err={e}"));
+                let _ = self.conn.write_all_rtsp(
+                    &RtspResponse::status(500, "Internal Server Error", cseq).encode(),
+                );
+                DispatchAction::Break(Some("setup_failed"))
+            }
+        }
     }
 
     fn handle_record(&mut self, cseq: &str) -> DispatchAction {

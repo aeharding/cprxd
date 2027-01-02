@@ -7,10 +7,9 @@ use super::super::{
 };
 use super::abi::{
     HW_PARAM_BUFFER_SIZE, HW_PARAM_CHANNELS, HW_PARAM_PERIOD_SIZE, HW_PARAM_RATE,
-    SNDRV_PCM_IOCTL_DELAY, SNDRV_PCM_IOCTL_DROP, SNDRV_PCM_IOCTL_HW_PARAMS,
-    SNDRV_PCM_IOCTL_HW_REFINE, SNDRV_PCM_IOCTL_PREPARE, SNDRV_PCM_IOCTL_READI_FRAMES,
-    SNDRV_PCM_IOCTL_SW_PARAMS, SNDRV_PCM_IOCTL_WRITEI_FRAMES, SndPcmHwParams, SndPcmSwParams,
-    SndXferi, calc_boundary, negotiate_hw_params_with,
+    SNDRV_PCM_IOCTL_DELAY, SNDRV_PCM_IOCTL_DROP, SNDRV_PCM_IOCTL_PREPARE,
+    SNDRV_PCM_IOCTL_READI_FRAMES, SNDRV_PCM_IOCTL_SW_PARAMS, SNDRV_PCM_IOCTL_WRITEI_FRAMES,
+    SndPcmHwParams, SndPcmSwParams, SndXferi, calc_boundary, negotiate_hw_params,
 };
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
@@ -105,30 +104,7 @@ impl KernelAlsaPcm {
         let mut chosen: Option<SndPcmHwParams> = None;
 
         for &ch in chan_candidates {
-            match negotiate_hw_params_with(
-                target_rate,
-                ch,
-                period_frames,
-                periods,
-                |hw| {
-                    // SAFETY: `fd` is an open ALSA PCM character device and `hw` points to a
-                    // valid initialized `SndPcmHwParams` struct matching `<sound/asound.h>`.
-                    if unsafe { libc::ioctl(fd, SNDRV_PCM_IOCTL_HW_REFINE as _, hw) == 0 } {
-                        Ok(())
-                    } else {
-                        Err(io::Error::last_os_error())
-                    }
-                },
-                |hw| {
-                    // SAFETY: `fd` is an open ALSA PCM character device and `hw` points to a
-                    // valid initialized `SndPcmHwParams` struct matching `<sound/asound.h>`.
-                    if unsafe { libc::ioctl(fd, SNDRV_PCM_IOCTL_HW_PARAMS as _, hw) == 0 } {
-                        Ok(())
-                    } else {
-                        Err(io::Error::last_os_error())
-                    }
-                },
-            ) {
+            match negotiate_hw_params(fd, target_rate, ch, period_frames, periods) {
                 Ok(hw) => {
                     chosen = Some(hw);
                     break;

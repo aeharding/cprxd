@@ -120,7 +120,7 @@ pub fn collect_paging_candidates(
 
 /// Bounded in-memory guard recording `(peer_mac, rfcomm_channel)` pairs that returned
 /// `ECONNREFUSED` (`ChannelRefused`) during direct `BTPROTO_RFCOMM` dial.
-/// Prevents re-dialing a stale cached channel if `bt-rfcomm-channels.txt` could not be pruned
+/// Prevents re-dialing a stale cached channel if `PairingStore` could not be pruned
 /// on disk yet (e.g., early read-only boot `EROFS`); cleared for `peer_mac` as soon as BlueZ
 /// `Profile1.NewConnection` learns a fresh channel or on `ClearPairings` / `ForgetDevice`.
 #[derive(Debug, Default)]

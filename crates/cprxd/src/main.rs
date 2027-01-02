@@ -93,7 +93,9 @@ fn print_help() {
            --vpu-sock <path>              H.264 Annex-B video sink socket (default <run-dir>/vpu-stream.sock)\n\
            --width <px>                   Display width in pixels (320..=3840, default 800)\n\
            --height <px>                  Display height in pixels (240..=2160, default 480)\n\
-           --bose-split / --no-bose-split Enable/disable 20 ms L-nav / R-media split (default off)\n\
+           --width-mm <mm>                Display physical width in mm (50..=600, optional)\n\
+           --height-mm <mm>               Display physical height in mm (50..=600, optional)\n\
+           --nav-split / --no-nav-split   Enable/disable 20 ms L-nav / R-media split (default off)\n\
            --start-audio-output-unready   Start with audio_output_ready=false until IPC set_audio_output_ready(true)\n\
            --telephony-aec <on|off>       Enable/disable pure-Rust telephony echo canceller (default on)\n\
            --no-telephony-aec             Disable telephony echo canceller\n\
@@ -105,9 +107,8 @@ fn print_help() {
            --alsa-dev <dev>               ALSA playback/capture device (default hw:0,0)\n\
            --rtsp-port <port>             AirPlay RTSP control TCP port (default 7000)\n\
            --mfi-bus <path>               MFi 2.0C I2C device path (default /dev/i2c-2)\n\
-           --mfi-cert-cache <path|none>   Verified factory MFi DER cert cache (default <homekit-dir>/mfi-cert.bin)\n\
-           --homekit <path>               Persistent HAP identity store (.bin or .json)\n\
-           --bt-cache <path>              Cached last-paired BT MAC file\n\
+           --mfi-reset-gpio <num|none>    Optional Linux sysfs GPIO number to pulse active-low for MFi wake (default none)\n\
+           --homekit <path>               Persistent JSON HAP identity & Bluetooth peer store\n\
            --bt-lib-dir <dir>             BlueZ persistent state dir for direct-MGMT [LinkKey] reads (default /var/lib/bluetooth)\n\
            --oem-icon-dir <dir>           Directory of validated square OEM return icon PNGs\n\
            --oem-icon-label <label>       Label under OEM return icon (default Car)\n\

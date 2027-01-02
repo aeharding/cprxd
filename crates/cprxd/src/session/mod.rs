@@ -31,7 +31,7 @@ pub use hid_sink::{DaemonMixerCallbacks, HidBridgeSink};
 pub use outbox::ContinuityOutbox;
 #[cfg(any(feature = "bluez-dbus", test))]
 pub use peer_cache::PairingStoreBtPeerCache;
-pub use peer_cache::load_and_migrate_pairing_store;
+pub use peer_cache::load_pairing_store;
 #[cfg(test)]
 pub(in crate::session) use policy::CoexEnterOutcome;
 pub use policy::ConnectionPolicy;
@@ -127,7 +127,6 @@ pub struct SharedRuntimeState {
     pub(in crate::session) active_session: Mutex<ActiveSessionTracker>,
     pub(in crate::session) timers: Mutex<SessionTimers>,
     phone_time: Mutex<PhoneTimeTracker>,
-    mfi_provider: Mutex<Option<Arc<dyn cprx_mfi::MfiProvider>>>,
     pub(in crate::session) ctrl_inviter: Mutex<Option<CarPlayCtrlInviter>>,
     #[cfg(target_os = "linux")]
     pub(in crate::session) mdns_ctl: Mutex<Option<cprx_rtsp::mdns::MdnsControl>>,
@@ -154,7 +153,7 @@ pub struct SharedRuntimeState {
 impl SharedRuntimeState {
     pub fn new(init: RuntimeInit) -> Arc<Self> {
         let oem_label = init.cfg.oem_icon_label.clone();
-        let init_nav_split = init.cfg.audio.bose_nav_split;
+        let init_nav_split = init.cfg.audio.nav_split;
         let init_audio_output_ready = !init.cfg.audio.start_audio_output_unready;
         let _ = init
             .session_ctl
@@ -182,7 +181,6 @@ impl SharedRuntimeState {
             active_session: Mutex::new(ActiveSessionTracker::default()),
             timers: Mutex::new(SessionTimers::default()),
             phone_time: Mutex::new(PhoneTimeTracker::default()),
-            mfi_provider: Mutex::new(None),
             ctrl_inviter: Mutex::new(None),
             #[cfg(target_os = "linux")]
             mdns_ctl: Mutex::new(None),
@@ -207,25 +205,8 @@ impl SharedRuntimeState {
         })
     }
 
-    pub fn set_mfi_provider(&self, mfi: Arc<dyn cprx_mfi::MfiProvider>) {
-        if let Ok(mut g) = self.mfi_provider.lock() {
-            *g = Some(mfi);
-        }
-    }
-
-    /// Lock-free fast-path retry to persist `mfi-cert.bin` once storage transitions from
-    /// early-boot read-only (`EROFS`) to read-write. No-op once already persisted or cached.
-    pub fn try_persist_mfi_cert_cache(&self) {
-        let mfi = self.mfi_provider.lock().ok().and_then(|g| g.clone());
-        if let Some(mfi) = mfi
-            && mfi.try_persist_cert_cache()
-        {
-            cprx_life!("MFI_CERT_CACHE_SAVED", "path={:?}", self.cfg.mfi_cert_cache);
-        }
-    }
-
-    /// Best-effort flush of deferred early-boot `EROFS` pairing store writes or legacy sidecar
-    /// migration once persistent storage remounts read-write. Zero disk I/O when nothing pending.
+    /// Best-effort flush of deferred early-boot `EROFS` pairing store writes once persistent
+    /// storage remounts read-write. Zero disk I/O when nothing is pending.
     pub fn try_flush_pending_store(&self) {
         if let Ok(mut s) = self.store.lock() {
             match s.try_flush_pending() {

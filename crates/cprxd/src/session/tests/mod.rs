@@ -36,7 +36,6 @@ pub(super) fn make_test_state_with(
     let mut cfg = EnvConfig::from_env();
     cfg.run_dir = dir.clone();
     cfg.homekit_path = dir.join("homekit.bin");
-    cfg.bt_cache_path = dir.join("bt-last.txt");
     cfg.control_sock = dir.join("control.sock");
     cfg.gps_sock = dir.join("gps.sock");
     let mut store = PairingStore::generate_fresh(cfg.homekit_path.clone()).unwrap();

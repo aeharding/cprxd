@@ -24,8 +24,6 @@ struct Cli {
 enum Task {
     /// Cross-compile cprxd for ARMv7-A in Docker, verify ELF ABI, and optionally pack a layer.
     BuildArmhf(armhf::BuildArmhfArgs),
-    /// Pack a deterministic USTAR + zstd (.tar.zst) sidecar layer archive.
-    PackageLayer(layer::PackageLayerArgs),
 }
 
 fn main() -> ExitCode {
@@ -46,7 +44,6 @@ fn run() -> Result<()> {
         .context("resolve workspace root")?;
     match Cli::parse().command {
         Task::BuildArmhf(args) => armhf::run(&root, &args),
-        Task::PackageLayer(args) => layer::run(&args),
     }
 }
 

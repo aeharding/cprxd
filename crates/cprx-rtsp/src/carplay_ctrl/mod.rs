@@ -16,7 +16,6 @@ mod tests;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-pub use connect::send_connect_invite;
 pub use health::{PeerIpHealth, ordered_peer_addrs, prioritized_peer_addrs};
 pub use inviter::{CarPlayCtrlInviter, CtrlInviteEvent};
 

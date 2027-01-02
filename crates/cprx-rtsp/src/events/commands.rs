@@ -45,7 +45,7 @@ impl ReverseEventSender {
         )
     }
 
-    /// Queues a rotary Commander knob `hidSendReport` onto the open reverse event channel with
+    /// Queues a rotary knob `hidSendReport` onto the open reverse event channel with
     /// 1-in-flight pacing and signed relative delta coalescing for pure rotary turns.
     #[must_use]
     pub fn send_knob_hid_report(&self, uuid: &str, report: &[u8]) -> bool {

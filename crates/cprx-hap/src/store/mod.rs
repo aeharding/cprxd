@@ -1,38 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Atomic persistent HAP identity, paired-controllers, and Bluetooth peer metadata store.
-//!
-//! Reads BOTH:
-//! - Unified UTF-8 JSON v1 (`homekit.bin` / `homekit.json` / `/tmp/cprxd-bench-keys.json`)
-//! - Legacy 102 + 49*N-byte binary `homekit.bin` (`docs/IPC_V1.md` §7.3)
-//!
-//! And transparently migrates legacy fragmented BT sidecar files (`bt-controller-map.txt`,
-//! `bt-last.txt`, `bt-rfcomm-channels.txt`) into ONE single atomic persisted file.
+//! Atomic persistent JSON v1 HAP identity, paired-controllers, and Bluetooth peer metadata store.
 
 mod forget;
 mod format;
 #[cfg(test)]
 mod identity_tests;
-mod migrate;
 mod peers;
 #[cfg(test)]
 mod tests;
 
 pub use forget::{ForgetMatchSource, ForgetPeerOutcome};
-pub use format::{
-    format_uuid_bytes, from_hex_32, generate_uuid_v4, is_valid_controller_id, normalize_bt_mac,
-    parse_uuid_bytes, to_hex,
-};
-pub use migrate::MigrationReport;
+pub use format::{is_valid_controller_id, normalize_bt_mac, to_hex};
 pub use peers::{
     AuthoritativeBtProof, BindControllerMacOutcome, BtPeerRecord, ReconcileControllerMacOutcome,
 };
 
 use crate::HapError;
 use ed25519_dalek::{SigningKey, VerifyingKey};
-use format::{
-    ParsedStoreData, parse_raw_store, serialize_homekit_bin, serialize_json, sha256_bytes,
-};
-use migrate::unlink_legacy_regular_file;
+use format::{ParsedStoreData, generate_uuid_v4, parse_json, serialize_json, sha256_bytes};
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::fs::{self, OpenOptions};
@@ -44,17 +29,10 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use std::os::unix::fs::OpenOptionsExt;
 
 pub const KEY_FILE_VERSION: u32 = 1;
-pub const DEFAULT_BENCH_KEYS_PATH: &str = "/tmp/cprxd-bench-keys.json";
 pub const MAX_KEY_FILE_BYTES: usize = 64 * 1024;
 pub const MAX_PAIRED_CONTROLLERS: usize = 32;
 pub const MIN_RFCOMM_CHANNEL: u8 = 1;
 pub const MAX_RFCOMM_CHANNEL: u8 = 30;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum StoreFormat {
-    Json,
-    BinaryHomekitBin,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairedController {
@@ -65,11 +43,10 @@ pub struct PairedController {
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub(super) struct SecretSeed(pub(super) [u8; 32]);
 
-/// Persistent HAP identity, paired iOS controllers, and Bluetooth peer metadata with
-/// automatic secret zeroization and single-file atomic persistence.
+/// Persistent unified JSON v1 HAP identity, paired iOS controllers, and Bluetooth peer metadata
+/// with automatic secret zeroization and single-file atomic persistence.
 pub struct PairingStore {
     path: PathBuf,
-    format: StoreFormat,
     device_id: String,
     pub(super) seed: SecretSeed,
     public_key: [u8; 32],
@@ -77,9 +54,6 @@ pub struct PairingStore {
     last_bt_mac: Option<String>,
     bt_peers: Vec<BtPeerRecord>,
     dirty: bool,
-    migration_pending: bool,
-    pending_legacy_cleanup: Vec<PathBuf>,
-    last_cleanup_removed: usize,
     last_disk_sha256: Option<[u8; 32]>,
 }
 
@@ -87,7 +61,6 @@ impl fmt::Debug for PairingStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PairingStore")
             .field("path", &self.path)
-            .field("format", &self.format)
             .field("device_id", &self.device_id)
             .field("ed25519_seed", &"[REDACTED]")
             .field("ed25519_public_hex", &to_hex(&self.public_key))
@@ -95,13 +68,6 @@ impl fmt::Debug for PairingStore {
             .field("bt_peer_count", &self.bt_peers.len())
             .field("has_last_bt_mac", &self.last_bt_mac.is_some())
             .finish()
-    }
-}
-
-fn default_format_for_path(path: &Path) -> StoreFormat {
-    match path.extension().and_then(|e| e.to_str()) {
-        Some("bin") => StoreFormat::BinaryHomekitBin,
-        _ => StoreFormat::Json,
     }
 }
 
@@ -159,7 +125,6 @@ impl PairingStore {
     fn from_parsed(path: &Path, parsed: ParsedStoreData, disk_sha256: [u8; 32]) -> Self {
         Self {
             path: path.to_path_buf(),
-            format: parsed.format,
             device_id: parsed.device_id,
             seed: parsed.seed,
             public_key: parsed.public_key,
@@ -167,24 +132,8 @@ impl PairingStore {
             last_bt_mac: parsed.last_bt_mac,
             bt_peers: parsed.bt_peers,
             dirty: false,
-            migration_pending: false,
-            pending_legacy_cleanup: Vec::new(),
-            last_cleanup_removed: 0,
             last_disk_sha256: Some(disk_sha256),
         }
-    }
-
-    /// Loads bench override (`/tmp/cprxd-bench-keys.json`) ONLY when fail-closed opt-in
-    /// `CPRX_BENCH_KEYS=1` is set and the file exists; otherwise loads or initializes
-    /// `primary_path` (auto-detecting JSON `'{'` vs binary `0x53`).
-    pub fn load_with_bench_override(primary_path: &Path) -> Result<Self, HapError> {
-        if std::env::var("CPRX_BENCH_KEYS").ok().as_deref() == Some("1") {
-            let bench = Path::new(DEFAULT_BENCH_KEYS_PATH);
-            if bench.is_file() {
-                return Self::load_existing(bench);
-            }
-        }
-        Self::load_or_init(primary_path)
     }
 
     pub fn load_or_init(path: &Path) -> Result<Self, HapError> {
@@ -212,11 +161,11 @@ impl PairingStore {
         }
     }
 
-    /// Auto-detects format by peeking first byte: `'{'` -> JSON, `0x53` -> binary `homekit.bin`.
+    /// Loads an existing unified JSON v1 pairing store (regardless of filename extension).
     pub fn load_existing(path: &Path) -> Result<Self, HapError> {
         let mut raw = read_store_bytes(path)?;
         let disk_sha256 = sha256_bytes(&raw);
-        let parsed = parse_raw_store(&raw);
+        let parsed = parse_json(&raw);
         raw.zeroize();
         parsed.map(|data| Self::from_parsed(path, data, disk_sha256))
     }
@@ -227,12 +176,10 @@ impl PairingStore {
         let signing = SigningKey::from_bytes(&seed);
         let public_key = signing.verifying_key().to_bytes();
         let device_id = generate_uuid_v4()?;
-        let format = default_format_for_path(&path);
         let secret = SecretSeed(seed);
         seed.zeroize();
         Ok(Self {
             path,
-            format,
             device_id,
             seed: secret,
             public_key,
@@ -240,19 +187,12 @@ impl PairingStore {
             last_bt_mac: None,
             bt_peers: Vec::new(),
             dirty: false,
-            migration_pending: false,
-            pending_legacy_cleanup: Vec::new(),
-            last_cleanup_removed: 0,
             last_disk_sha256: None,
         })
     }
 
     pub fn path(&self) -> &Path {
         &self.path
-    }
-
-    pub fn format(&self) -> StoreFormat {
-        self.format
     }
 
     pub fn device_id(&self) -> &str {
@@ -276,7 +216,7 @@ impl PairingStore {
     }
 
     pub fn has_pending_flush(&self) -> bool {
-        self.dirty || self.migration_pending || !self.pending_legacy_cleanup.is_empty()
+        self.dirty
     }
 
     /// Returns all paired controller IDs currently in the store.
@@ -334,30 +274,28 @@ impl PairingStore {
         Ok(false)
     }
 
-    pub fn clear_controllers(&mut self) -> Result<(), HapError> {
+    #[cfg(test)]
+    pub(crate) fn clear_controllers(&mut self) -> Result<(), HapError> {
         self.controllers.clear();
         self.clear_all_peer_controller_bindings();
         self.save_and_finalize()
     }
 
     /// Re-synchronizes in-memory pairing state with disk so an external `ClearAllPairings`
-    /// (removing `homekit.bin` on disk) or external file edit takes effect immediately without
+    /// (removing the store file on disk) or external file edit takes effect immediately without
     /// restarting `cprxd` and never resurrects externally deleted controllers.
     ///
     /// Skips reloading whenever on-disk raw bytes still match our last loaded/saved SHA-256
-    /// fingerprint, preserving unflushed early-boot `EROFS` mutations (`dirty`,
-    /// `migration_pending`) and remaining `pending_legacy_cleanup` entries.
+    /// fingerprint, preserving unflushed early-boot `EROFS` mutations (`dirty`).
     pub fn sync_from_disk(&mut self) {
         let mut raw = match read_store_bytes(&self.path) {
             Ok(bytes) => bytes,
             Err(HapError::Io(e)) if e.kind() == io::ErrorKind::NotFound => {
-                if self.last_disk_sha256.is_some() || (!self.dirty && !self.migration_pending) {
+                if self.last_disk_sha256.is_some() || !self.dirty {
                     self.controllers.clear();
                     self.bt_peers.clear();
                     self.last_bt_mac = None;
                     self.dirty = false;
-                    self.migration_pending = false;
-                    self.pending_legacy_cleanup.clear();
                     self.last_disk_sha256 = None;
                 }
                 return;
@@ -369,10 +307,9 @@ impl PairingStore {
             raw.zeroize();
             return;
         }
-        let parsed = parse_raw_store(&raw);
+        let parsed = parse_json(&raw);
         raw.zeroize();
         if let Ok(disk) = parsed {
-            self.format = disk.format;
             self.device_id = disk.device_id;
             self.seed = disk.seed;
             self.public_key = disk.public_key;
@@ -380,40 +317,18 @@ impl PairingStore {
             self.last_bt_mac = disk.last_bt_mac;
             self.bt_peers = disk.bt_peers;
             self.dirty = false;
-            self.migration_pending = false;
-            self.pending_legacy_cleanup.clear();
             self.last_disk_sha256 = Some(disk_sha256);
         }
     }
 
-    /// Flushes deferred read-only early-boot migration or BT cache mutations once storage becomes
-    /// writable, removing legacy sidecar files ONLY after the unified store write succeeds.
-    /// Returns `Ok(false)` with zero disk I/O when nothing is pending; when only legacy sidecar
-    /// cleanup remains, retries unlinking without rewriting `homekit.bin`.
+    /// Flushes deferred read-only early-boot mutations once storage becomes writable.
+    /// Returns `Ok(false)` with zero disk I/O when nothing is pending.
     pub fn try_flush_pending(&mut self) -> Result<bool, HapError> {
-        if !self.has_pending_flush() {
+        if !self.dirty {
             return Ok(false);
-        }
-        if !self.dirty && !self.migration_pending {
-            return Ok(self.cleanup_pending_legacy_files() > 0);
         }
         self.save_and_finalize()?;
         Ok(true)
-    }
-
-    pub(super) fn cleanup_pending_legacy_files(&mut self) -> usize {
-        self.last_cleanup_removed = 0;
-        if !self.pending_legacy_cleanup.is_empty() {
-            let paths = std::mem::take(&mut self.pending_legacy_cleanup);
-            for path in paths {
-                match unlink_legacy_regular_file(&path) {
-                    Ok(true) => self.last_cleanup_removed += 1,
-                    Ok(false) => {}
-                    Err(_) => self.pending_legacy_cleanup.push(path),
-                }
-            }
-        }
-        self.last_cleanup_removed
     }
 
     pub(super) fn save_and_finalize(&mut self) -> Result<(), HapError> {
@@ -426,14 +341,7 @@ impl PairingStore {
         };
         self.last_disk_sha256 = Some(saved_sha256);
         self.dirty = false;
-        self.migration_pending = false;
-        let _ = self.cleanup_pending_legacy_files();
         Ok(())
-    }
-
-    /// Atomic durable persistence preserving format: serialize -> `.tmp` (`0600`) -> `fsync` -> `rename` -> dir `fsync`.
-    pub fn save(&self) -> Result<(), HapError> {
-        self.save_returning_sha256().map(|_| ())
     }
 
     fn save_returning_sha256(&self) -> Result<[u8; 32], HapError> {
@@ -444,22 +352,14 @@ impl PairingStore {
             fs::create_dir_all(parent)?;
         }
 
-        let mut payload: Vec<u8> = match self.format {
-            StoreFormat::BinaryHomekitBin => serialize_homekit_bin(
-                &self.device_id,
-                &self.seed.0,
-                &self.public_key,
-                &self.controllers,
-            )?,
-            StoreFormat::Json => serialize_json(
-                &self.device_id,
-                &self.seed.0,
-                &self.public_key,
-                &self.controllers,
-                self.last_bt_mac.as_deref(),
-                &self.bt_peers,
-            )?,
-        };
+        let mut payload = serialize_json(
+            &self.device_id,
+            &self.seed.0,
+            &self.public_key,
+            &self.controllers,
+            self.last_bt_mac.as_deref(),
+            &self.bt_peers,
+        )?;
         let payload_sha256 = sha256_bytes(&payload);
 
         let mut tmp_os = self.path.as_os_str().to_os_string();

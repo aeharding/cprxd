@@ -85,7 +85,6 @@ fn handle_bt_status_event(state_bt: &Arc<SharedRuntimeState>, ev: BtStatusEvent)
             );
         }
         BtStatusEvent::ProfilesReady => {
-            state_bt.try_persist_mfi_cert_cache();
             state_bt.try_flush_pending_store();
             log::emit_boot_stage("bluez_profiles_ready", None);
         }

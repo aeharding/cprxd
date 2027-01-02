@@ -70,7 +70,7 @@ fn install_live_session(
     let modes = Arc::new(Mutex::new(WireModesState::initial()));
     let tx = ReverseEventSender::new();
     let _ = ctl.install_new_session(Arc::clone(&stop), liveness, link, Arc::clone(&modes));
-    ctl.set_event_tx(tx.clone());
+    assert!(ctl.set_event_tx(&stop, tx.clone()));
     (stop, modes, tx)
 }
 
@@ -433,7 +433,7 @@ fn dropped_reverse_command_never_mutates_local_modes_or_arms_borrow_hold() {
     // Once a live ReverseEventSender is available, re-syncing false succeeds because borrow_depth
     // was NOT falsely armed when the prior send dropped.
     let fresh_tx = ReverseEventSender::new();
-    ctl.set_event_tx(fresh_tx);
+    assert!(ctl.set_event_tx(&stop, fresh_tx));
     let retry_tr = ctl.sync_audio_output_ready(false);
     assert_eq!(retry_tr.wire_action, AudioReadyWireAction::BorrowNeverSent);
     assert_eq!(
@@ -561,7 +561,7 @@ fn clamped_host_take_accessory_restores_constraints_on_ready_and_clears_on_expli
         ctl.sync_audio_output_ready(true).wire_action,
         AudioReadyWireAction::UnborrowAndRestoreTakeDropped
     );
-    ctl.set_event_tx(ReverseEventSender::new());
+    assert!(ctl.set_event_tx(&stop, ReverseEventSender::new()));
     assert_eq!(
         ctl.sync_audio_output_ready(true).wire_action,
         AudioReadyWireAction::UnborrowAndRestoreTakeSent

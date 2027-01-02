@@ -87,7 +87,7 @@ fn handle_boot_direct_rfcomm_outcome(
     match outcome {
         DirectRfcommOutcome::Connected(fd) => {
             finish_boot_page_no_backoff(shared, launched_gen);
-            // `peer_mac` was just read verbatim from `bt-last.txt` above: skip redundant disk I/O.
+            // `peer_mac` was just read verbatim from `BtPeerCache::last_bt_mac()` above: skip redundant write.
             accept_direct_rfcomm_fd(
                 fd,
                 peer_mac,
@@ -175,7 +175,7 @@ pub(crate) fn run_direct_rfcomm_boot_fast_path(shared: Arc<BluezShared>) {
         return;
     }
     let Some((active, page_guard)) =
-        shared.try_begin_direct_boot_page(&peer_mac, Instant::now(), launched_abort_epoch)
+        shared.try_begin_direct_boot_page(&peer_mac, launched_abort_epoch)
     else {
         return;
     };
@@ -274,7 +274,7 @@ pub(crate) fn try_direct_rfcomm_page(
         local_mac,
         peer_bytes,
         ch,
-        Duration::from_millis(2_000),
+        DIRECT_RFCOMM_BOOT_TIMEOUT,
         || shared.is_page_worker_aborted(launched_abort_epoch, launch_kind),
     ) {
         DirectRfcommOutcome::Connected(fd) => {
@@ -306,7 +306,14 @@ pub(crate) fn try_direct_rfcomm_page(
             });
             DirectPageResult::Outcome(PageAttemptOutcome::AuthFailed)
         }
-        DirectRfcommOutcome::TimedOut => DirectPageResult::Outcome(PageAttemptOutcome::OtherError),
+        DirectRfcommOutcome::TimedOut => {
+            shared.emit(BtStatusEvent::DirectRfcomm {
+                peer_mac: peer_mac.to_string(),
+                channel: ch,
+                outcome: "timeout".into(),
+            });
+            DirectPageResult::Outcome(PageAttemptOutcome::OtherError)
+        }
         DirectRfcommOutcome::Aborted => DirectPageResult::Aborted,
         DirectRfcommOutcome::Unavailable(_) => DirectPageResult::FallbackToBluez,
     }

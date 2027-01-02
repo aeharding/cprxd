@@ -10,11 +10,10 @@ use super::protocol::{
     encode_timesync_response, mono_ns_to_ntp, now_mono_ns, parse_timesync_response,
 };
 use crate::rtsp_wire::{
-    SessionLiveness, SessionStopSignal, StopReason, normalize_ip, set_socket_qos,
+    SessionLiveness, SessionStopSignal, StopReason, bind_dual_stack_udp_qos, normalize_ip,
 };
 use std::io;
 use std::net::{IpAddr, SocketAddr, SocketAddrV6, UdpSocket};
-use std::os::unix::io::FromRawFd;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
@@ -41,62 +40,6 @@ impl TimeSyncPeer {
             }
         }
     }
-}
-
-pub(super) fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
-    #[cfg(target_os = "linux")]
-    // SAFETY: `libc::socket` takes primitive integer arguments and returns a new fd or -1.
-    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
-    #[cfg(not(target_os = "linux"))]
-    // SAFETY: `libc::socket` takes primitive integer arguments and returns a new fd or -1.
-    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        // SAFETY: `fd` is an open socket descriptor just created above.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-        }
-    }
-    let zero: libc::c_int = 0;
-    // SAFETY: `fd` is owned exclusively here and `&zero` points to a valid `c_int` matching `len`.
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_IPV6,
-            libc::IPV6_V6ONLY,
-            (&zero as *const libc::c_int).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
-    // Tag RTCP TimeSync UDP packets with WMM AC_VO (DSCP CS6 = 0xC0) so NTP probes are never
-    // starved behind H.264 video bursts on half-duplex 2.4 GHz Wi-Fi.
-    set_socket_qos(fd, 0xC0);
-    // SAFETY: `libc::sockaddr_in6` is a C POD address struct; all-zero selects `[::]:0`.
-    let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-    addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-    addr.sin6_port = 0;
-    // SAFETY: `addr` is an initialized `sockaddr_in6` with matching byte length.
-    let bind_rc = unsafe {
-        libc::bind(
-            fd,
-            (&addr as *const libc::sockaddr_in6).cast::<libc::sockaddr>(),
-            std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-        )
-    };
-    if bind_rc < 0 {
-        let err = io::Error::last_os_error();
-        // SAFETY: `fd` is uniquely owned here and closed once before returning the error.
-        unsafe { libc::close(fd) };
-        return Err(err);
-    }
-    // SAFETY: `fd` is a valid, uniquely owned bound UDP socket descriptor.
-    Ok(unsafe { UdpSocket::from_raw_fd(fd) })
 }
 
 struct TimeSyncWorker<FLog> {
@@ -282,7 +225,9 @@ pub fn spawn_timesync_with_config<FLog>(
 where
     FLog: Fn(&str) + Send + 'static,
 {
-    let sock = bind_dual_stack_udp()?;
+    // Tag RTCP TimeSync UDP packets with WMM AC_VO (DSCP CS6 = 0xC0) so NTP probes are never
+    // starved behind H.264 video bursts on half-duplex 2.4 GHz Wi-Fi.
+    let sock = bind_dual_stack_udp_qos(Some(0xC0))?;
     let local_port = sock.local_addr()?.port();
     let cfg = cfg.sanitized();
     let cur_recv_to = Duration::from_millis(25);
@@ -325,7 +270,7 @@ pub fn spawn_keepalive_sink(
     stop: Arc<SessionStopSignal>,
     liveness: Arc<SessionLiveness>,
 ) -> io::Result<u16> {
-    let sock = bind_dual_stack_udp()?;
+    let sock = bind_dual_stack_udp_qos(None)?;
     let local_port = sock.local_addr()?.port();
     sock.set_read_timeout(Some(Duration::from_millis(250)))?;
     let expected_peer = normalize_ip(peer_ip);

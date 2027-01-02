@@ -421,10 +421,10 @@ fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes(
         .unwrap();
     let peer_sock_cb = Arc::new(Mutex::new(Some(peer_sock)));
 
-    let dir = std::env::temp_dir().join(format!("cprx-spawn-rfcomm-order-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let bt_cache_path = dir.join("bt-last.txt");
+    let peer_cache = Arc::new(CountingPeerCache {
+        last_bt_mac: Mutex::new(None),
+        clear_calls: std::sync::atomic::AtomicUsize::new(0),
+    });
 
     let cfg = dbus_impl::BluezConfig {
         hci: "hci0".into(),
@@ -439,7 +439,7 @@ fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes(
         disconnect_acl_on_bootstrap: true,
         audio_output_ready: Arc::new(AtomicBool::new(true)),
         policy: Arc::new(AllowAllBtPolicy),
-        peer_cache: Arc::new(LegacyFileBtPeerCache::new(bt_cache_path.clone())),
+        peer_cache: Arc::clone(&peer_cache) as Arc<dyn BtPeerCache>,
     };
     let mfi: Arc<dyn cprx_mfi::MfiProvider> = Arc::new(cprx_mfi::MockMfiProvider::new(
         vec![0x30; 128],
@@ -513,7 +513,7 @@ fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes(
         shared.state.lock().unwrap().last_connected_mac(),
         Some(peer_mac)
     );
-    assert!(!bt_cache_path.exists());
+    assert_eq!(peer_cache.last_bt_mac(), None);
     let closed_mac = closed_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("cprx-iap2-bt worker should exit cleanly after peer close");
@@ -524,8 +524,6 @@ fn spawn_rfcomm_worker_sends_iap2_detect_before_acl_connected_callback_finishes(
         wait_for_flag_clear(&shared.active_rfcomm, Duration::from_millis(500)),
         "active_rfcomm must clear promptly after BtBootstrapComplete returns"
     );
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]

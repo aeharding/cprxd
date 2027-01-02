@@ -143,8 +143,11 @@ impl Iap2ControlSession {
 
         match msg.msg_id {
             MSG_REQUEST_AUTH_CERT => {
+                let cert = mfi
+                    .certificate_der()
+                    .map_err(|e| format!("MFi cert unavailable: {e}"))?;
                 let mut reply = CsmMessage::new(MSG_AUTH_CERT);
-                reply.push_raw(0x0000, mfi.certificate_der());
+                reply.push_raw(0x0000, cert);
                 out.push(reply.encode());
             }
             MSG_REQUEST_AUTH_CHALLENGE => {

@@ -420,3 +420,49 @@ fn mark_hid_session_reset_cancels_prior_pulses_synchronously_and_keeps_post_rese
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn spawn_continuity_loop_fails_loud_when_control_socket_bind_fails() {
+    let (dir, st, stop) = super::make_test_state_with("ctl-bind-fail", |_dir, cfg, _| {
+        // Place a regular file at control_sock so symlink-safe bind refuses to unlink it.
+        std::fs::write(&cfg.control_sock, b"blocker").unwrap();
+    });
+    let err = spawn_continuity_loop(Arc::clone(&st), Arc::clone(&stop))
+        .expect_err("control.sock bind error must propagate synchronously");
+    assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn set_night_mode_suppresses_ack_when_reverse_event_channel_is_closed() {
+    use crate::session::continuity_cmd::handle_set_night_mode;
+    use cprx_rtsp::events::ReverseEventSender;
+
+    let (dir, st, _stop) = make_test_state("night-drop");
+
+    // 1) Closed ReverseEventSender drops send_night_mode -> must NOT emit NightModeAck!
+    let closed_tx = ReverseEventSender::new();
+    closed_tx.close();
+    handle_set_night_mode(&st, true, Some(closed_tx));
+    assert!(
+        st.continuity_out.drain_all().is_empty(),
+        "dropped setNightMode must not emit false NightModeAck"
+    );
+
+    // 2) Live ReverseEventSender queues setNightMode -> emits NightModeAck.
+    let live_tx = ReverseEventSender::new();
+    handle_set_night_mode(&st, false, Some(live_tx));
+    assert_eq!(
+        st.continuity_out.drain_all(),
+        vec![ContinuityEvent::NightModeAck { enabled: false }]
+    );
+
+    // 3) No active session -> updates night_mode for next /info and emits NightModeAck.
+    handle_set_night_mode(&st, true, None);
+    assert_eq!(
+        st.continuity_out.drain_all(),
+        vec![ContinuityEvent::NightModeAck { enabled: true }]
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

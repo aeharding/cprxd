@@ -199,12 +199,28 @@ fn build_initial_modes(main_audio_policy: InitialMainAudioPolicy) -> Plist {
 }
 
 fn build_display_entry(cfg: &AccessoryInfoConfig, disp_w: u16, disp_h: u16) -> Plist {
-    let (phys_w, phys_h) = if (disp_w, disp_h) == (DISPLAY_WIDTH, DISPLAY_HEIGHT) {
-        (156u64, 93u64)
-    } else {
-        let ph = 93u64;
-        let pw = ((u64::from(disp_w) * ph) / u64::from(disp_h.max(1))).clamp(50, 400);
-        (pw, ph)
+    let (phys_w, phys_h) = match (
+        cfg.display_width_mm.filter(|&v| v > 0),
+        cfg.display_height_mm.filter(|&v| v > 0),
+    ) {
+        (Some(w), Some(h)) => (u64::from(w).clamp(50, 600), u64::from(h).clamp(50, 600)),
+        (Some(w), None) => {
+            let pw = u64::from(w).clamp(50, 600);
+            let ph = ((pw * u64::from(disp_h)) / u64::from(disp_w.max(1))).clamp(50, 600);
+            (pw, ph)
+        }
+        (None, Some(h)) => {
+            let ph = u64::from(h).clamp(50, 600);
+            let pw = ((ph * u64::from(disp_w)) / u64::from(disp_h.max(1))).clamp(50, 600);
+            (pw, ph)
+        }
+        (None, None) => {
+            // Default ~130 DPI physical dimensions scaled proportionally from pixel resolution
+            // when physical panel dimensions are not explicitly configured.
+            let pw = ((u64::from(disp_w) * 254 + 650) / 1300).clamp(50, 600);
+            let ph = ((u64::from(disp_h) * 254 + 650) / 1300).clamp(50, 600);
+            (pw, ph)
+        }
     };
     let disp_features = if cfg.display_features == 0 {
         DISPLAY_FEATURES_DEFAULT

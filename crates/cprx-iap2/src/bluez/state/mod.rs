@@ -287,7 +287,7 @@ impl BtTransportState {
             return None;
         };
         let gen_id = self.pager.begin_attempt_for(&mac);
-        self.peers.on_page_started(&mac, now);
+        self.peers.on_page_started(&mac);
         let active = ActivePage {
             peer_mac: mac,
             gen_id,
@@ -301,7 +301,6 @@ impl BtTransportState {
     pub fn begin_direct_boot_page(
         &mut self,
         peer_mac: &str,
-        now: Instant,
         abort_epoch: u32,
     ) -> Option<ActivePage> {
         if self.active_page.is_some() {
@@ -309,7 +308,7 @@ impl BtTransportState {
         }
         let mac = normalize_mac(peer_mac)?;
         let gen_id = self.pager.begin_attempt_for(&mac);
-        self.peers.on_page_started(&mac, now);
+        self.peers.on_page_started(&mac);
         let active = ActivePage {
             peer_mac: mac,
             gen_id,
@@ -431,7 +430,7 @@ impl BtTransportState {
         {
             active.bootstrap = mode;
         }
-        self.peers.on_wifi_creds_sent(peer_mac, paired_at_creds);
+        self.peers.on_wifi_creds_sent(peer_mac);
         if paired_at_creds {
             PostWifiClosePolicy::FastClose
         } else {

@@ -76,6 +76,8 @@ pub struct AccessoryInfoConfig {
     pub right_hand_drive: bool,
     pub display_width: u16,
     pub display_height: u16,
+    pub display_width_mm: Option<u16>,
+    pub display_height_mm: Option<u16>,
     pub display_features: u32,
     pub max_fps: u8,
     pub primary_input_device: u8,

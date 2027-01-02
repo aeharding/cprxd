@@ -204,7 +204,7 @@ fn handle_initial_session_setup(
     req_pl: &Plist,
     ts_cfg: TimeSyncConfig,
     ctx: &mut SetupContext<'_>,
-) -> Plist {
+) -> Result<Plist, String> {
     if let Some(name) = req_pl.get("name").and_then(Plist::as_str) {
         *ctx.device_name = Some(name.to_string());
     }
@@ -218,21 +218,19 @@ fn handle_initial_session_setup(
     let cb_ev = Arc::clone(ctx.cb);
     let on_event_log: EventTelemetryCallback =
         Arc::new(move |kind, detail| cb_ev.on_event_telemetry(kind, detail));
-    let event_port = match spawn_reverse_event_channel_with_drag_cap(
+    let (event_port, tx) = spawn_reverse_event_channel_with_drag_cap(
         ctx.secret,
         ctx.cb.ev_ac_vo(),
         ctx.cb.touch_drag_max_inflight(),
         Arc::clone(ctx.sess_stop),
         Arc::clone(ctx.liveness),
         Some(on_event_log),
-    ) {
-        Ok((p, tx)) => {
-            ctx.session_ctl.set_event_tx(tx.clone());
-            *ctx.event_tx = Some(tx);
-            p
-        }
-        Err(_) => 0,
-    };
+    )
+    .map_err(|e| format!("spawn reverse event channel: {e}"))?;
+    if !ctx.session_ctl.set_event_tx(ctx.sess_stop, tx.clone()) {
+        return Err("session superseded before reverse event channel install".into());
+    }
+    *ctx.event_tx = Some(tx);
 
     let cb_ts = Arc::clone(ctx.cb);
     let boost = TimeSyncBoostHandle::new();
@@ -248,30 +246,31 @@ fn handle_initial_session_setup(
         boost.clone(),
         move |msg| cb_ts.on_log_info(msg),
     )
-    .unwrap_or(0);
-    if timing_port > 0 {
-        ctx.cb.on_event_telemetry(
-            EventTelemetryKind::TimeSyncCadence,
-            &ts_cfg.format_summary(),
-        );
-        ctx.session_ctl.set_timesync_boost(boost.clone());
-        *ctx.timesync_boost = Some(boost);
+    .map_err(|e| format!("spawn timesync worker: {e}"))?;
+    if !ctx
+        .session_ctl
+        .set_timesync_boost(ctx.sess_stop, boost.clone())
+    {
+        return Err("session superseded before timesync boost install".into());
     }
+    ctx.cb.on_event_telemetry(
+        EventTelemetryKind::TimeSyncCadence,
+        &ts_cfg.format_summary(),
+    );
+    *ctx.timesync_boost = Some(boost);
 
     let keep_alive_port = spawn_keepalive_sink(
         ctx.peer_ip,
         Arc::clone(ctx.sess_stop),
         Arc::clone(ctx.liveness),
     )
-    .unwrap_or(0);
+    .map_err(|e| format!("spawn keepalive sink: {e}"))?;
 
     let mut resp = vec![
         ("eventPort", Plist::UInt(u64::from(event_port))),
         ("timingPort", Plist::UInt(u64::from(timing_port))),
+        ("keepAlivePort", Plist::UInt(u64::from(keep_alive_port))),
     ];
-    if keep_alive_port > 0 {
-        resp.push(("keepAlivePort", Plist::UInt(u64::from(keep_alive_port))));
-    }
     if let Some(req_feats) = req_pl.get("features").and_then(Plist::as_array) {
         let supported: Vec<Plist> = req_feats
             .iter()
@@ -283,13 +282,13 @@ fn handle_initial_session_setup(
             resp.push(("enabledFeatures", Plist::Array(supported)));
         }
     }
-    Plist::dict(resp)
+    Ok(Plist::dict(resp))
 }
 
-pub(super) fn handle_setup(req_pl: &Plist, ctx: &mut SetupContext<'_>) -> Plist {
+pub(super) fn handle_setup(req_pl: &Plist, ctx: &mut SetupContext<'_>) -> Result<Plist, String> {
     let ts_cfg = ctx.cb.timesync_config().sanitized();
     if let Some(streams) = req_pl.get("streams").and_then(Plist::as_array) {
-        return handle_stream_setup(streams, ts_cfg, ctx);
+        return Ok(handle_stream_setup(streams, ts_cfg, ctx));
     }
     handle_initial_session_setup(req_pl, ts_cfg, ctx)
 }

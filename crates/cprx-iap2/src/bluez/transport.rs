@@ -2,12 +2,7 @@
 //! Clean transport boundary traits separating BlueZ I/O (`cprx-iap2::bluez`) from daemon
 //! connection/pairing policy and unified persistence (`cprxd`).
 
-use crate::bt_cache::{
-    bt_rfcomm_channels_path, clear_bt_last, clear_bt_rfcomm_channels, is_read_only_fs_err,
-    normalize_mac, read_bt_last, read_bt_rfcomm_channel, remove_bt_rfcomm_channel, write_bt_last,
-    write_bt_rfcomm_channel,
-};
-use std::path::PathBuf;
+use crate::bt_cache::normalize_mac;
 use std::time::Instant;
 
 /// Authoritative connection/pairing policy queried by the BlueZ transport layer.
@@ -50,10 +45,12 @@ pub trait BtTransportPolicy: Send + Sync + 'static {
     }
 }
 
-/// Default permissive [`BtTransportPolicy`] for standalone `cprx-iap2` usage and unit tests.
+/// Default permissive [`BtTransportPolicy`] for unit tests.
+#[cfg(test)]
 #[derive(Debug, Default, Clone, Copy)]
 pub struct AllowAllBtPolicy;
 
+#[cfg(test)]
 impl BtTransportPolicy for AllowAllBtPolicy {
     fn is_explicit_pairing_active(&self, _now: Instant) -> bool {
         false
@@ -86,10 +83,8 @@ impl BtTransportPolicy for AllowAllBtPolicy {
     }
 }
 
-/// Persistent cache abstraction for `last_bt_mac` and learned outbound iAP2 RFCOMM channels.
-///
-/// `cprxd` backs this directly with its unified `PairingStore`; standalone callers can use
-/// [`LegacyFileBtPeerCache`].
+/// Persistent cache abstraction for `last_bt_mac` and learned outbound iAP2 RFCOMM channels,
+/// backed in production by `cprxd`'s unified JSON `PairingStore`.
 pub trait BtPeerCache: Send + Sync + 'static {
     fn last_bt_mac(&self) -> Option<String>;
 
@@ -122,69 +117,10 @@ pub trait BtPeerCache: Send + Sync + 'static {
     fn clear_rfcomm_channels(&self);
 
     /// Returns `true` when `peer_mac` is already associated with a persisted HAP controller
-    /// pairing (fast reconnect path). Standalone/legacy caches default to `true`; `cprxd`'s
-    /// unified `PairingStore` overrides this per peer so first-time unpaired phones keep RFCOMM
-    /// and the BR/EDR ACL alive while the user completes iOS's `"Use CarPlay?"` prompts.
+    /// pairing (fast reconnect path). `cprxd`'s unified `PairingStore` overrides this per peer so
+    /// first-time unpaired phones keep RFCOMM and the BR/EDR ACL alive while the user completes
+    /// iOS's `"Use CarPlay?"` prompts.
     fn is_peer_hap_paired(&self, _peer_mac: &str) -> bool {
         true
-    }
-}
-
-/// Standalone file-backed [`BtPeerCache`] (`bt-last.txt` + sibling `bt-rfcomm-channels.txt`)
-/// for unit tests and non-daemon callers.
-#[derive(Debug, Clone)]
-pub struct LegacyFileBtPeerCache {
-    bt_cache_path: PathBuf,
-}
-
-impl LegacyFileBtPeerCache {
-    pub fn new(bt_cache_path: PathBuf) -> Self {
-        Self { bt_cache_path }
-    }
-}
-
-impl BtPeerCache for LegacyFileBtPeerCache {
-    fn last_bt_mac(&self) -> Option<String> {
-        read_bt_last(&self.bt_cache_path)
-    }
-
-    fn set_last_bt_mac(&self, peer_mac: &str) -> Result<(), String> {
-        match write_bt_last(&self.bt_cache_path, peer_mac) {
-            Ok(()) => Ok(()),
-            Err(e) if is_read_only_fs_err(&e) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    fn clear_last_bt_mac(&self) {
-        clear_bt_last(&self.bt_cache_path);
-    }
-
-    fn rfcomm_channel(&self, peer_mac: &str) -> Option<u8> {
-        let ch_path = bt_rfcomm_channels_path(&self.bt_cache_path);
-        read_bt_rfcomm_channel(&ch_path, peer_mac)
-    }
-
-    fn set_rfcomm_channel(&self, peer_mac: &str, channel: u8) -> Result<(), String> {
-        let ch_path = bt_rfcomm_channels_path(&self.bt_cache_path);
-        match write_bt_rfcomm_channel(&ch_path, peer_mac, channel) {
-            Ok(_) => Ok(()),
-            Err(e) if is_read_only_fs_err(&e) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    fn remove_rfcomm_channel(&self, peer_mac: &str) -> Result<(), String> {
-        let ch_path = bt_rfcomm_channels_path(&self.bt_cache_path);
-        match remove_bt_rfcomm_channel(&ch_path, peer_mac) {
-            Ok(_) => Ok(()),
-            Err(e) if is_read_only_fs_err(&e) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    fn clear_rfcomm_channels(&self) {
-        let ch_path = bt_rfcomm_channels_path(&self.bt_cache_path);
-        clear_bt_rfcomm_channels(&ch_path);
     }
 }

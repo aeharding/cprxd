@@ -44,7 +44,7 @@ pub struct MixerCore {
 }
 
 impl MixerCore {
-    pub fn new(bose_nav_split: bool) -> Self {
+    pub fn new(nav_split: bool) -> Self {
         let default_profile = MediaLaneProfile::MainLowLatency;
         Self {
             media: LaneRing::new(MEDIA_MAX_RING_FRAMES, default_profile.prefill_frames()),
@@ -56,7 +56,7 @@ impl MixerCore {
             nav_gain_linear: 1.0,
             duck: DuckController::new(),
             media_mute: MediaMuteController::new(),
-            nav_split: NavSplitController::new(bose_nav_split),
+            nav_split: NavSplitController::new(nav_split),
             modes_siri_or_call: false,
             preempt_drop_pending: false,
             effective_alt: false,

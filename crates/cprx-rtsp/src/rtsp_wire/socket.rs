@@ -3,8 +3,8 @@
 //! and Linux `TCP_INFO` diagnostics.
 
 use std::io;
-use std::net::TcpListener;
-use std::os::unix::io::{FromRawFd, RawFd};
+use std::net::{TcpListener, UdpSocket};
+use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
 /// Resilient 2.4 GHz wireless TCP keepalive parameters (`10 s` idle + `5 × 3 s` probes = `25 s`,
 /// with `TCP_USER_TIMEOUT = 20 s` so transient combo-radio interference bursts never kill healthy
@@ -69,65 +69,53 @@ pub fn query_event_tcp_info(_fd: RawFd) -> Option<EventTcpInfo> {
     None
 }
 
-fn create_cloexec_stream_v6() -> io::Result<RawFd> {
+fn setsockopt_val<T>(fd: RawFd, level: libc::c_int, name: libc::c_int, val: &T) -> io::Result<()> {
+    // SAFETY: `val` is a valid initialized value of `size_of::<T>()` bytes and `setsockopt`
+    // reads at most `socklen_t` bytes without retaining the pointer.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            level,
+            name,
+            (val as *const T).cast::<libc::c_void>(),
+            std::mem::size_of::<T>() as libc::socklen_t,
+        )
+    };
+    if rc < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+fn create_cloexec_v6_socket(sock_type: libc::c_int) -> io::Result<OwnedFd> {
     #[cfg(target_os = "linux")]
     // SAFETY: `libc::socket` takes primitive integer arguments and returns a new fd or -1.
-    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0) };
+    let raw = unsafe { libc::socket(libc::AF_INET6, sock_type | libc::SOCK_CLOEXEC, 0) };
     #[cfg(not(target_os = "linux"))]
     // SAFETY: `libc::socket` takes primitive integer arguments and returns a new fd or -1.
-    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_STREAM, 0) };
-    if fd < 0 {
+    let raw = unsafe { libc::socket(libc::AF_INET6, sock_type, 0) };
+    if raw < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: `raw` is a freshly created, uniquely owned socket descriptor.
+    let fd = unsafe { OwnedFd::from_raw_fd(raw) };
     #[cfg(not(target_os = "linux"))]
     {
-        // SAFETY: `fd` is a valid open socket descriptor just created above.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
+        // SAFETY: `fd` is a valid open socket descriptor owned by this function.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `fd` is a valid open socket descriptor owned by this function.
+        if unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC) } < 0 {
+            return Err(io::Error::last_os_error());
         }
     }
     Ok(fd)
 }
 
-/// Binds a dual-stack IPv6+IPv4 TCP listener (`[::]:port` with `IPV6_V6ONLY = 0`), setting
-/// `TCP_NODELAY = 1` and optional WMM QoS (`IP_TOS` / `IPV6_TCLASS` / Linux `SO_PRIORITY`)
-/// strictly BEFORE `listen()` so kernel-generated `SYN-ACK` packets inherit QoS on frame 0.
-pub fn bind_dual_stack_tcp_qos(port: u16, tos: Option<i32>) -> io::Result<TcpListener> {
-    let fd = create_cloexec_stream_v6()?;
-    let one: libc::c_int = 1;
-    let zero: libc::c_int = 0;
-    // SAFETY: `fd` is an open socket owned by this function and `&one`/`&zero` point to valid
-    // `c_int` values matching the passed `socklen_t`.
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_REUSEADDR,
-            (&one as *const libc::c_int).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_IPV6,
-            libc::IPV6_V6ONLY,
-            (&zero as *const libc::c_int).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_TCP,
-            libc::TCP_NODELAY,
-            (&one as *const libc::c_int).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-    }
-    if let Some(t) = tos {
-        set_socket_qos(fd, t);
-    }
-
+fn bind_wildcard_v6(fd: RawFd, port: u16) -> io::Result<()> {
     // SAFETY: `libc::sockaddr_in6` is a C POD address struct; all-zero selects `[::]` wildcard.
     let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
     addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
@@ -141,138 +129,109 @@ pub fn bind_dual_stack_tcp_qos(port: u16, tos: Option<i32>) -> io::Result<TcpLis
         )
     };
     if rc < 0 {
-        let err = io::Error::last_os_error();
-        // SAFETY: `fd` is owned exclusively here and closed once on error before returning.
-        unsafe { libc::close(fd) };
-        return Err(err);
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
     }
-    // SAFETY: `fd` is an open, bound TCP socket owned exclusively by this function.
-    let listen_rc = unsafe { libc::listen(fd, 8) };
-    if listen_rc < 0 {
-        let err = io::Error::last_os_error();
-        // SAFETY: `fd` is owned exclusively here and closed once on error before returning.
-        unsafe { libc::close(fd) };
-        return Err(err);
-    }
-    // SAFETY: `fd` is a valid, uniquely owned listening TCP socket descriptor.
-    Ok(unsafe { TcpListener::from_raw_fd(fd) })
 }
 
-/// Binds a dual-stack IPv6+IPv4 TCP listener (`[::]:port` with `IPV6_V6ONLY = 0`).
-pub fn bind_dual_stack_tcp(port: u16) -> io::Result<TcpListener> {
-    bind_dual_stack_tcp_qos(port, None)
+/// Binds a dual-stack IPv6+IPv4 TCP listener (`[::]:port` with `IPV6_V6ONLY = 0`), setting
+/// `TCP_NODELAY = 1` and optional WMM QoS (`IP_TOS` / `IPV6_TCLASS` / Linux `SO_PRIORITY`)
+/// strictly BEFORE `listen()` so kernel-generated `SYN-ACK` packets inherit QoS on frame 0.
+pub fn bind_dual_stack_tcp_qos(port: u16, tos: Option<i32>) -> io::Result<TcpListener> {
+    let fd = create_cloexec_v6_socket(libc::SOCK_STREAM)?;
+    let raw = fd.as_raw_fd();
+    let one: libc::c_int = 1;
+    let zero: libc::c_int = 0;
+    setsockopt_val(raw, libc::SOL_SOCKET, libc::SO_REUSEADDR, &one)?;
+    setsockopt_val(raw, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, &zero)?;
+    setsockopt_val(raw, libc::IPPROTO_TCP, libc::TCP_NODELAY, &one)?;
+    if let Some(t) = tos {
+        set_socket_qos(raw, t)?;
+    }
+    bind_wildcard_v6(raw, port)?;
+    // SAFETY: `raw` is an open, bound TCP socket owned exclusively by `fd`.
+    if unsafe { libc::listen(raw, 8) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(TcpListener::from(fd))
+}
+
+/// Binds a dual-stack IPv6+IPv4 UDP socket (`[::]:0` with `IPV6_V6ONLY = 0`) and optional
+/// WMM QoS (`IP_TOS` / `IPV6_TCLASS` / Linux `SO_PRIORITY`).
+pub(crate) fn bind_dual_stack_udp_qos(tos: Option<i32>) -> io::Result<UdpSocket> {
+    let fd = create_cloexec_v6_socket(libc::SOCK_DGRAM)?;
+    let raw = fd.as_raw_fd();
+    let zero: libc::c_int = 0;
+    setsockopt_val(raw, libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, &zero)?;
+    if let Some(t) = tos {
+        set_socket_qos(raw, t)?;
+    }
+    bind_wildcard_v6(raw, 0)?;
+    Ok(UdpSocket::from(fd))
+}
+
+fn is_family_mismatch_errno(err: &io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(libc::EINVAL | libc::ENOPROTOOPT | libc::EAFNOSUPPORT)
+    )
 }
 
 /// Applies `IP_TOS` and/or `IPV6_TCLASS` WMM DSCP marking (`0xC0` AC_VO, `0x80` AC_VI, `0x00` AC_BE),
-/// plus best-effort Linux `SO_PRIORITY` (`6` for `AC_VO` `0xC0`, `5` for `AC_VI` `0x80`) so wireless
+/// plus Linux `SO_PRIORITY` (`6` for `AC_VO` `0xC0`, `5` for `AC_VI` `0x80`) so wireless
 /// qdisc/driver queues classify IPv4 and IPv6 sockets reliably even if DSCP mapping varies.
-pub fn set_socket_qos(fd: RawFd, tos: i32) {
+pub fn set_socket_qos(fd: RawFd, tos: i32) -> io::Result<()> {
     let val: libc::c_int = tos;
-    // SAFETY: `&val` (and `&prio` on Linux) point to valid `c_int` values of `size_of::<c_int>()`
-    // bytes; `setsockopt` returns an error cleanly if an option is unsupported for `fd`'s family.
-    unsafe {
-        // Set both IPV6_TCLASS (for IPv6/dual-stack) and IP_TOS (for IPv4/v4-mapped)
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_IPV6,
-            libc::IPV6_TCLASS,
-            (&val as *const libc::c_int).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        libc::setsockopt(
-            fd,
-            libc::IPPROTO_IP,
-            libc::IP_TOS,
-            (&val as *const libc::c_int).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        #[cfg(target_os = "linux")]
-        if let Some(prio) = match tos {
-            0xC0 => Some(6 as libc::c_int),
-            0x80 => Some(5 as libc::c_int),
-            _ => None,
-        } {
-            let _ = libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_PRIORITY,
-                (&prio as *const libc::c_int).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+    // Set both IPV6_TCLASS (for IPv6/dual-stack) and IP_TOS (for IPv4/v4-mapped).
+    let v6_res = setsockopt_val(fd, libc::IPPROTO_IPV6, libc::IPV6_TCLASS, &val);
+    let v4_res = setsockopt_val(fd, libc::IPPROTO_IP, libc::IP_TOS, &val);
+    match (v6_res, v4_res) {
+        (Ok(()), Ok(())) => {}
+        (Ok(()), Err(e)) | (Err(e), Ok(())) if is_family_mismatch_errno(&e) => {}
+        (Err(e), _) | (Ok(()), Err(e)) => return Err(e),
     }
+    #[cfg(target_os = "linux")]
+    if let Some(prio) = match tos {
+        0xC0 => Some(6 as libc::c_int),
+        0x80 => Some(5 as libc::c_int),
+        _ => None,
+    } {
+        setsockopt_val(fd, libc::SOL_SOCKET, libc::SO_PRIORITY, &prio)?;
+    }
+    Ok(())
 }
 
 /// Re-arms Linux one-shot `TCP_QUICKACK` to avoid 40 ms delayed-ACK stalls.
-pub fn set_tcp_quickack(fd: RawFd) {
+pub fn set_tcp_quickack(fd: RawFd) -> io::Result<()> {
     #[cfg(target_os = "linux")]
     {
         let one: libc::c_int = 1;
-        // SAFETY: `&one` points to a valid `c_int` with matching `socklen_t`; `setsockopt` handles
-        // non-TCP or invalid descriptors safely by returning `-1`.
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_QUICKACK,
-                (&one as *const libc::c_int).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-        }
+        setsockopt_val(fd, libc::IPPROTO_TCP, libc::TCP_QUICKACK, &one)
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = fd;
+    {
+        let _ = fd;
+        Ok(())
+    }
 }
 
 /// Enables kernel TCP keepalive (`10 s` idle + `5 x 3 s` probes = `25 s`) and Linux
 /// `TCP_USER_TIMEOUT = 20 s` so transient 2.4 GHz Wi-Fi congestion bursts never drop live
 /// sessions while genuinely dead half-open Wi-Fi blackholes still tear down cleanly.
-pub fn set_tcp_keepalive(fd: RawFd) {
+pub fn set_tcp_keepalive(fd: RawFd) -> io::Result<()> {
     let one: libc::c_int = 1;
-    // SAFETY: Each option value pointer refers to a stack `c_int`/`c_uint` matching its exact
-    // `socklen_t`; `setsockopt` fails cleanly if unsupported on `fd`.
-    unsafe {
-        libc::setsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_KEEPALIVE,
-            (&one as *const libc::c_int).cast::<libc::c_void>(),
-            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-        );
-        #[cfg(target_os = "linux")]
-        {
-            let idle: libc::c_int = TCP_KEEPIDLE_SECS;
-            let intvl: libc::c_int = TCP_KEEPINTVL_SECS;
-            let cnt: libc::c_int = TCP_KEEPCNT_PROBES;
-            let user_to_ms: libc::c_uint = TCP_USER_TIMEOUT_MS;
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_KEEPIDLE,
-                (&idle as *const libc::c_int).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_KEEPINTVL,
-                (&intvl as *const libc::c_int).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_KEEPCNT,
-                (&cnt as *const libc::c_int).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_TCP,
-                libc::TCP_USER_TIMEOUT,
-                (&user_to_ms as *const libc::c_uint).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
-            );
-        }
+    setsockopt_val(fd, libc::SOL_SOCKET, libc::SO_KEEPALIVE, &one)?;
+    #[cfg(target_os = "linux")]
+    {
+        let idle: libc::c_int = TCP_KEEPIDLE_SECS;
+        let intvl: libc::c_int = TCP_KEEPINTVL_SECS;
+        let cnt: libc::c_int = TCP_KEEPCNT_PROBES;
+        let user_to_ms: libc::c_uint = TCP_USER_TIMEOUT_MS;
+        setsockopt_val(fd, libc::IPPROTO_TCP, libc::TCP_KEEPIDLE, &idle)?;
+        setsockopt_val(fd, libc::IPPROTO_TCP, libc::TCP_KEEPINTVL, &intvl)?;
+        setsockopt_val(fd, libc::IPPROTO_TCP, libc::TCP_KEEPCNT, &cnt)?;
+        setsockopt_val(fd, libc::IPPROTO_TCP, libc::TCP_USER_TIMEOUT, &user_to_ms)?;
     }
+    Ok(())
 }

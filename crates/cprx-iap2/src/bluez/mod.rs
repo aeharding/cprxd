@@ -46,7 +46,9 @@ pub use state::{
     ActivePage, BtTransportState, PageCompletionInput, PeerAclState, PeerLinkMap,
     PendingDisconnect, RequestDisconnectPlan, RfcommClosePlan,
 };
-pub use transport::{AllowAllBtPolicy, BtPeerCache, BtTransportPolicy, LegacyFileBtPeerCache};
+#[cfg(test)]
+pub(crate) use transport::AllowAllBtPolicy;
+pub use transport::{BtPeerCache, BtTransportPolicy};
 
 /// Origin of an established Bluetooth iAP2 RFCOMM connection.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

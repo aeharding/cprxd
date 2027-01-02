@@ -46,42 +46,32 @@ fn init_mfi_provider_async(cfg: &EnvConfig) -> Option<Arc<dyn MfiProvider>> {
     {
         let bus = cfg.mfi_bus.clone();
         let bus_done = cfg.mfi_bus.clone();
-        let cert_cache = cfg.mfi_cert_cache.clone();
-        let from_cache = Arc::new(AtomicBool::new(false));
-        let from_cache_init = Arc::clone(&from_cache);
+        let reset_gpio = cfg.mfi_reset_gpio;
         let lazy = cprx_mfi::LazyMfiProvider::spawn(
             move || {
-                cprx_mfi::linux::LinuxMfiI2c::open_cached_with_cert_cache(
-                    &bus,
-                    Some(cprx_mfi::MFI_RESET_GPIO),
-                    cert_cache.as_deref(),
-                )
-                .map(|m| {
-                    from_cache_init.store(m.cert_from_disk_cache(), Ordering::Release);
-                    m.into_shared()
-                })
-                .map_err(|e| format!("{e}"))
+                cprx_mfi::linux::LinuxMfiI2c::open_cached(&bus, cprx_mfi::MFI_I2C_ADDR, reset_gpio)
+                    .map(|m| m.into_shared())
+                    .map_err(|e| format!("{e}"))
             },
             move |res| match res {
-                Ok(m) => {
-                    let info = m.chip_info();
-                    let cache_status = if from_cache.load(Ordering::Acquire) {
-                        "hit"
-                    } else {
-                        "miss"
-                    };
-                    log::emit_boot_stage("mfi_ready", Some(&bus_done));
-                    cprx_life!(
-                        "MFI_READY",
-                        "bus={} ver=0x{:02x} proto={}.{} cert_len={} cert_cache={}",
-                        bus_done,
-                        info.device_version,
-                        info.proto_major,
-                        info.proto_minor,
-                        m.certificate_der().len(),
-                        cache_status
-                    );
-                }
+                Ok(m) => match (m.chip_info(), m.certificate_der()) {
+                    (Ok(info), Ok(cert)) => {
+                        log::emit_boot_stage("mfi_ready", Some(&bus_done));
+                        cprx_life!(
+                            "MFI_READY",
+                            "bus={} reset_gpio={:?} ver=0x{:02x} proto={}.{} cert_len={}",
+                            bus_done,
+                            reset_gpio,
+                            info.device_version,
+                            info.proto_major,
+                            info.proto_minor,
+                            cert.len()
+                        );
+                    }
+                    (Err(e), _) | (_, Err(e)) => {
+                        cprx_life!("CARPLAY_MFI_ERROR", "bus={} err={e}", bus_done);
+                    }
+                },
                 Err(e) => {
                     cprx_life!("CARPLAY_MFI_ERROR", "bus={} err={e}", bus_done);
                 }
@@ -99,7 +89,7 @@ fn init_mfi_provider_async(cfg: &EnvConfig) -> Option<Arc<dyn MfiProvider>> {
 fn spawn_audio_mixer(cfg: &EnvConfig, state: &Arc<SharedRuntimeState>, stop: &Arc<AtomicBool>) {
     #[cfg(target_os = "linux")]
     let mixer = AudioMixerHandle::spawn(
-        cfg.audio.bose_nav_split,
+        cfg.audio.nav_split,
         cprx_media::alsa::linux::LazyAlsaPlayback::new(&cfg.audio.alsa_dev),
         Arc::new(DaemonMixerCallbacks {
             state: Arc::clone(state),
@@ -126,7 +116,7 @@ fn spawn_audio_mixer(cfg: &EnvConfig, state: &Arc<SharedRuntimeState>, stop: &Ar
             fn close(&mut self) {}
         }
         AudioMixerHandle::spawn(
-            cfg.audio.bose_nav_split,
+            cfg.audio.nav_split,
             NullSink,
             Arc::new(DaemonMixerCallbacks {
                 state: Arc::clone(state),
@@ -292,7 +282,7 @@ fn log_daemon_start(cfg: &EnvConfig) {
         cfg.vpu_stream_sock.display(),
         cfg.display.primary_input,
         cfg.audio.alsa_dev,
-        cfg.audio.bose_nav_split,
+        cfg.audio.nav_split,
         !cfg.audio.start_audio_output_unready,
         cfg.audio.telephony_aec
     );
@@ -313,8 +303,7 @@ pub(crate) fn run_daemon(
         cprx_err!("AEAD self-test failed: {e}");
         return ExitCode::FAILURE;
     }
-    let store = match session::load_and_migrate_pairing_store(&cfg.homekit_path, &cfg.bt_cache_path)
-    {
+    let store = match session::load_pairing_store(&cfg.homekit_path) {
         Ok(s) => s,
         Err(e) => {
             cprx_err!("PairingStore failed: {e}");
@@ -322,7 +311,7 @@ pub(crate) fn run_daemon(
         }
     };
 
-    // Start MFi 2.0C GPIO wake + I2C cert read IN PARALLEL with BT, RTSP, and mDNS.
+    // Start MFi 2.0C I2C init IN PARALLEL with BT, RTSP, and mDNS.
     let mfi = init_mfi_provider_async(&cfg);
     // Resolve interface MAC lock-free from sysfs (zero `ioctl(SIOCGIFADDR)` / `rtnl_lock()` stall).
     let iface_mac = read_iface_mac_sysfs(&cfg.iface).unwrap_or(DEFAULT_FALLBACK_MAC);
@@ -347,9 +336,6 @@ pub(crate) fn run_daemon(
         store: Arc::clone(&store),
         session_ctl: session_ctl.clone(),
     });
-    if let Some(ref mfi_arc) = mfi {
-        state.set_mfi_provider(Arc::clone(mfi_arc));
-    }
 
     // 1. Start Direct-RFCOMM cold-boot fast path + BlueZ D-Bus manager FIRST.
     #[cfg(all(target_os = "linux", feature = "bluez-dbus"))]
@@ -358,7 +344,15 @@ pub(crate) fn run_daemon(
     // 2. Start ALSA mixer before Control NDJSON IPC server (defense-in-depth alongside atomic
     //    `MediaRuntimeState` routing+mixer locking), then HID bridge, RTSP server, and mDNS.
     spawn_audio_mixer(&cfg, &state, &stop);
-    let control_handle = spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop));
+    let control_handle = match spawn_continuity_loop(Arc::clone(&state), Arc::clone(&stop)) {
+        Ok(h) => h,
+        Err(e) => {
+            cprx_err!("Control IPC server startup failed: {e}");
+            stop.store(true, Ordering::SeqCst);
+            state.signal_shutdown_wakes();
+            return ExitCode::FAILURE;
+        }
+    };
     let hid_handle = spawn_hid_subsystem(&cfg, &state, &stop);
 
     let iface_index = read_iface_index_sysfs(&cfg.iface);
@@ -375,6 +369,12 @@ pub(crate) fn run_daemon(
         Arc::clone(&stop),
     ) {
         cprx_err!("RTSP server bind failed on port {}: {e}", cfg.rtsp_port);
+        stop.store(true, Ordering::SeqCst);
+        state.signal_shutdown_wakes();
+        let _ = control_handle.join();
+        if let Some(h) = hid_handle {
+            let _ = h.join();
+        }
         return ExitCode::FAILURE;
     }
     cprx_life!("RTSP_LISTENING", "port={}", cfg.rtsp_port);
@@ -412,8 +412,6 @@ pub(crate) fn run_daemon(
     if let Some(h) = hid_handle {
         let _ = h.join();
     }
-    if let Some(h) = control_handle {
-        let _ = h.join();
-    }
+    let _ = control_handle.join();
     ExitCode::SUCCESS
 }

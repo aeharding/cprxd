@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Atomic single-peer forget and clear-all-pairings operations on [`PairingStore`].
 
+use super::PairingStore;
 use super::format::normalize_bt_mac;
-use super::{PairingStore, StoreFormat};
 use crate::HapError;
 
 /// How `forget_peer()` resolved the target HAP controller to delete.
@@ -191,22 +191,12 @@ impl PairingStore {
             cleared_last_bt_mac = true;
         }
 
-        let persist_err = if removed_controller
-            || removed_peer_metadata
-            || cleared_last_bt_mac
-            || self.dirty
-            || self.migration_pending
-        {
-            if !self.bt_peers.is_empty() || self.last_bt_mac.is_some() {
-                self.format = StoreFormat::Json;
-            }
-            self.save_and_finalize().err()
-        } else {
-            if !self.pending_legacy_cleanup.is_empty() {
-                let _ = self.cleanup_pending_legacy_files();
-            }
-            None
-        };
+        let persist_err =
+            if removed_controller || removed_peer_metadata || cleared_last_bt_mac || self.dirty {
+                self.save_and_finalize().err()
+            } else {
+                None
+            };
 
         (
             ForgetPeerOutcome {
@@ -230,10 +220,8 @@ impl PairingStore {
         self.controllers.clear();
         self.bt_peers.clear();
         self.last_bt_mac = None;
-        if changed || self.dirty || self.migration_pending {
+        if changed || self.dirty {
             self.save_and_finalize()?;
-        } else if !self.pending_legacy_cleanup.is_empty() {
-            let _ = self.cleanup_pending_legacy_files();
         }
         Ok(changed)
     }

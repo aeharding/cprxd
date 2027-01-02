@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unified `PairingStore`-backed implementation of `cprx_iap2::bluez::BtPeerCache`.
 //!
-//! Eliminates fragmented `bt-last.txt` and `bt-rfcomm-channels.txt` writes by storing
-//! `last_bt_mac` and learned outbound RFCOMM channels atomically inside `PairingStore`.
+//! Stores `last_bt_mac` and learned outbound RFCOMM channels atomically inside `PairingStore`.
 
 use crate::{cprx_err, cprx_life};
 use cprx_hap::HapError;
@@ -11,42 +10,12 @@ use cprx_iap2::bluez::BtPeerCache;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-/// Loads the persistent [`PairingStore`] (respecting opt-in `CPRX_BENCH_KEYS=1` override),
-/// runs one-time migration of legacy fragmented BT sidecar files when using the primary path,
-/// and logs lifecycle readiness.
-pub fn load_and_migrate_pairing_store(
-    homekit_path: &Path,
-    bt_cache_path: &Path,
-) -> Result<Arc<Mutex<PairingStore>>, HapError> {
-    let mut store = PairingStore::load_with_bench_override(homekit_path)?;
-    if store.path() == homekit_path {
-        let report = store.migrate_legacy_bt_files(bt_cache_path);
-        if report.migrated {
-            cprx_life!(
-                "PAIRING_STORE_MIGRATED",
-                "persisted={} maps={} channels={} last_mac={} removed_files={} deferred_err={:?}",
-                report.persisted,
-                report.imported_controller_mappings,
-                report.imported_rfcomm_channels,
-                report.imported_last_bt_mac,
-                report.removed_legacy_files,
-                report.deferred_err
-            );
-        }
-        for link in &report.skipped_symlinks {
-            cprx_err!(
-                "PAIRING_STORE_MIGRATE_SYMLINK_SKIPPED: refusing symlink {}",
-                link.display()
-            );
-        }
-        for err in &report.read_errors {
-            cprx_err!("PAIRING_STORE_MIGRATE_READ_ERR: {err}");
-        }
-    }
+/// Loads or initializes the persistent JSON [`PairingStore`] and logs lifecycle readiness.
+pub fn load_pairing_store(homekit_path: &Path) -> Result<Arc<Mutex<PairingStore>>, HapError> {
+    let store = PairingStore::load_or_init(homekit_path)?;
     cprx_life!(
         "PAIRING_STORE_READY",
-        "format={:?} device_id={} paired_controllers={} bt_peers={}",
-        store.format(),
+        "device_id={} paired_controllers={} bt_peers={}",
         store.device_id(),
         store.paired_count(),
         store.bt_peers().len()
@@ -87,14 +56,20 @@ impl BtPeerCache for PairingStoreBtPeerCache {
     }
 
     fn clear_last_bt_mac(&self) {
-        if let Ok(mut s) = self.store.lock() {
-            let _ = s.clear_last_bt_mac();
+        if let Ok(mut s) = self.store.lock()
+            && let Err(e) = s.clear_last_bt_mac()
+            && !is_read_only_fs_error(&e)
+        {
+            cprx_err!("PairingStore clear_last_bt_mac failed: {e}");
         }
     }
 
     fn clear_last_bt_mac_if_matches(&self, target_mac: Option<&str>) {
-        if let Ok(mut s) = self.store.lock() {
-            let _ = s.clear_last_bt_mac_if_matches(target_mac);
+        if let Ok(mut s) = self.store.lock()
+            && let Err(e) = s.clear_last_bt_mac_if_matches(target_mac)
+            && !is_read_only_fs_error(&e)
+        {
+            cprx_err!("PairingStore clear_last_bt_mac_if_matches failed: {e}");
         }
     }
 
@@ -127,8 +102,11 @@ impl BtPeerCache for PairingStoreBtPeerCache {
     }
 
     fn clear_rfcomm_channels(&self) {
-        if let Ok(mut s) = self.store.lock() {
-            let _ = s.clear_rfcomm_channels();
+        if let Ok(mut s) = self.store.lock()
+            && let Err(e) = s.clear_rfcomm_channels()
+            && !is_read_only_fs_error(&e)
+        {
+            cprx_err!("PairingStore clear_rfcomm_channels failed: {e}");
         }
     }
 

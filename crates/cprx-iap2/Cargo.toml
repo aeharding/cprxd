@@ -13,5 +13,8 @@ cprx-mfi.workspace = true
 dbus = { workspace = true, optional = true }
 libc.workspace = true
 
+[dev-dependencies]
+cprx-mfi = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

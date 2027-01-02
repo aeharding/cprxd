@@ -430,18 +430,27 @@ fn handle_clear_pairings(state: &SharedRuntimeState) {
     state.restore_bt_coex("clear_pairings");
 }
 
+pub(super) fn handle_set_night_mode(
+    state: &SharedRuntimeState,
+    enabled: bool,
+    tx: Option<cprx_rtsp::events::ReverseEventSender>,
+) {
+    state.night_mode.store(enabled, Ordering::SeqCst);
+    if let Some(tx) = tx
+        && !tx.send_night_mode(enabled)
+    {
+        cprx_err!("SET_NIGHT_MODE_DROP: reverse event channel closed enabled={enabled}");
+        return;
+    }
+    state
+        .continuity_out
+        .push(ContinuityEvent::NightModeAck { enabled });
+}
+
 pub(super) fn handle_continuity_command(state: &Arc<SharedRuntimeState>, cmd: ContinuityCommand) {
     match cmd {
         ContinuityCommand::SetNightMode { enabled } => {
-            state.night_mode.store(enabled, Ordering::SeqCst);
-            if let Some(tx) = state.session_ctl.event_sender()
-                && !tx.send_night_mode(enabled)
-            {
-                cprx_err!("SET_NIGHT_MODE_DROP: reverse event channel closed enabled={enabled}");
-            }
-            state
-                .continuity_out
-                .push(ContinuityEvent::NightModeAck { enabled });
+            handle_set_night_mode(state, enabled, state.session_ctl.event_sender());
         }
         ContinuityCommand::ChangeModes { request } => handle_change_modes(state, request),
         ContinuityCommand::RequestUi { url } => handle_request_ui(state, &url),

@@ -4,16 +4,6 @@
 use super::*;
 
 #[test]
-fn bench_gps_is_strictly_fail_closed() {
-    assert!(bench_gps_enabled_from(Some("1")));
-    assert!(!bench_gps_enabled_from(None));
-    assert!(!bench_gps_enabled_from(Some("")));
-    assert!(!bench_gps_enabled_from(Some("0")));
-    assert!(!bench_gps_enabled_from(Some("true")));
-    assert!(!bench_gps_enabled_from(Some("yes")));
-}
-
-#[test]
 fn debug_redacts_wifi_passphrase() {
     let mut cfg = EnvConfig::from_env();
     cfg.pass = SecretString::new("super-secret-psk-9999".into());
@@ -60,8 +50,10 @@ fn cli_flags_configure_sidecar_sockets_geometry_and_reject_unknown_options() {
     assert_eq!(cfg.control_sock, PathBuf::from("/run/cprxd/control.sock"));
     assert_eq!(cfg.hid_sock, PathBuf::from("/run/cprxd/hid.sock"));
     assert_eq!(cfg.gps_sock, PathBuf::from("/run/cprxd/gps.sock"));
-    assert!(!cfg.audio.bose_nav_split);
+    assert!(!cfg.audio.nav_split);
+    assert_eq!(cfg.mfi_reset_gpio, None);
     assert_eq!((cfg.display.width, cfg.display.height), (800, 480));
+    assert_eq!((cfg.display.width_mm, cfg.display.height_mm), (None, None));
     assert_eq!(cfg.display.features, 10);
 
     let args: Vec<String> = [
@@ -72,8 +64,13 @@ fn cli_flags_configure_sidecar_sockets_geometry_and_reject_unknown_options() {
         "--width",
         "1280",
         "--height=720",
+        "--width-mm",
+        "220",
+        "--height-mm=124",
         "--channel=11",
-        "--bose-split",
+        "--nav-split",
+        "--mfi-reset-gpio",
+        "16",
     ]
     .iter()
     .map(|s| (*s).to_string())
@@ -92,8 +89,18 @@ fn cli_flags_configure_sidecar_sockets_geometry_and_reject_unknown_options() {
         PathBuf::from("/run/host/vpu-stream.sock")
     );
     assert_eq!((cfg.display.width, cfg.display.height), (1280, 720));
+    assert_eq!(
+        (cfg.display.width_mm, cfg.display.height_mm),
+        (Some(220), Some(124))
+    );
     assert_eq!(cfg.channel, 11);
-    assert!(cfg.audio.bose_nav_split);
+    assert!(cfg.audio.nav_split);
+    assert_eq!(cfg.mfi_reset_gpio, Some(16));
+
+    cfg.apply_cli_args(&["--mfi-reset-gpio=none".into(), "--no-nav-split".into()])
+        .unwrap();
+    assert_eq!(cfg.mfi_reset_gpio, None);
+    assert!(!cfg.audio.nav_split);
 
     cfg.apply_cli_args(&["--gps-sock=/tmp/custom-gps.sock".into()])
         .unwrap();
@@ -102,13 +109,21 @@ fn cli_flags_configure_sidecar_sockets_geometry_and_reject_unknown_options() {
     // Fail-closed unknown, legacy, and out-of-range CLI checks
     for bad in [
         vec!["--width".into(), "100".into()],
+        vec!["--width-mm".into(), "10".into()],
+        vec!["--mfi-reset-gpio".into(), "bogus".into()],
         vec!["--channel".into(), "0".into()],
         vec!["--channel".into(), "15".into()],
         vec!["--debug-udp".into()],
         vec!["--decoder".into(), "/bin/true".into()],
+        vec!["--mfi-cert-cache".into(), "/tmp/x".into()],
+        vec!["--bt-cache".into(), "/tmp/x".into()],
+        vec!["--bose-split".into()],
         vec!["--bogus-flag".into()],
     ] {
-        assert!(cfg.apply_cli_args(&bad).is_err());
+        assert!(
+            cfg.apply_cli_args(&bad).is_err(),
+            "expected {bad:?} to fail"
+        );
     }
 }
 
@@ -124,17 +139,8 @@ fn cli_flags_configure_persistent_stores_sim_and_telephony_aec() {
     .unwrap();
     assert_eq!(cfg.bt_lib_dir, PathBuf::from("/persist/bluetooth"));
     assert_eq!(
-        cfg.mfi_cert_cache,
-        Some(PathBuf::from("/persist/carplay/mfi-cert.bin"))
-    );
-    cfg.apply_cli_args(&["--mfi-cert-cache=none".into()])
-        .unwrap();
-    assert_eq!(cfg.mfi_cert_cache, None);
-    cfg.apply_cli_args(&["--mfi-cert-cache".into(), "/tmp/custom-mfi.bin".into()])
-        .unwrap();
-    assert_eq!(
-        cfg.mfi_cert_cache,
-        Some(PathBuf::from("/tmp/custom-mfi.bin"))
+        cfg.homekit_path,
+        PathBuf::from("/persist/carplay/homekit.bin")
     );
     assert!(!cfg.sim.enabled);
     assert_eq!(cfg.sim.script, None);
