@@ -20,6 +20,8 @@ fn sample_info_config() -> AccessoryInfoConfig {
         right_hand_drive: false,
         display_width: 800,
         display_height: 480,
+        display_width_mm: None,
+        display_height_mm: None,
         display_features: DISPLAY_FEATURES_DEFAULT,
         max_fps: 60,
         primary_input_device: 3,
@@ -249,4 +251,43 @@ fn info_bplist_initial_main_audio_policy_withholds_main_audio_without_touching_s
         Some(100)
     );
     assert_eq!(find_initial_perm(unready_modes, 1), Some(1));
+}
+
+#[test]
+fn info_bplist_scales_physical_size_and_honors_explicit_mm_overrides() {
+    let hd = AccessoryInfoConfig {
+        display_width: 1280,
+        display_height: 720,
+        display_width_mm: None,
+        display_height_mm: None,
+        ..sample_info_config()
+    };
+    let hd_pl = build_info_plist(&hd);
+    let hd_disp = &hd_pl.get("displays").and_then(Plist::as_array).unwrap()[0];
+    assert_eq!(
+        hd_disp.get("widthPhysical").and_then(Plist::as_u64),
+        Some(250)
+    );
+    assert_eq!(
+        hd_disp.get("heightPhysical").and_then(Plist::as_u64),
+        Some(141)
+    );
+
+    let custom = AccessoryInfoConfig {
+        display_width: 800,
+        display_height: 480,
+        display_width_mm: Some(156),
+        display_height_mm: Some(93),
+        ..sample_info_config()
+    };
+    let custom_pl = build_info_plist(&custom);
+    let custom_disp = &custom_pl.get("displays").and_then(Plist::as_array).unwrap()[0];
+    assert_eq!(
+        custom_disp.get("widthPhysical").and_then(Plist::as_u64),
+        Some(156)
+    );
+    assert_eq!(
+        custom_disp.get("heightPhysical").and_then(Plist::as_u64),
+        Some(93)
+    );
 }

@@ -19,16 +19,10 @@ pub enum PeerAclState {
     /// Outbound BR/EDR connection attempt (`HCI_OP_CREATE_CONN` up to 5.12 s via direct RFCOMM
     /// or BlueZ `ConnectProfile`) is in flight or recently finished within settlement window.
     /// Disconnects MUST NOT skip this peer and upgrade to `CancelPendingPage`.
-    Paging {
-        started_at: Instant,
-        finished_at: Option<Instant>,
-    },
-    /// BR/EDR ACL is established (`Device1.Connected=true`, `AclConnected`, or active RFCOMM).
+    Paging { finished_at: Option<Instant> },
+    /// BR/EDR ACL is established (`Device1.Connected=true`, `AclConnected`, active RFCOMM, or
+    /// open post-`0x5703` ACL whose credential taint is tracked via `creds_tainted_acl`).
     Connected,
-    /// `0x5703 WiFiConfigurationInformation` was sent over iAP2 on this open BR/EDR ACL.
-    /// On iOS, once `0x5703` is sent on an ACL, the peer closes its iAP2 listener and rejects
-    /// reconnects with `ECONNREFUSED (111)` until the ACL disconnects.
-    CredsSentAclOpen { paired_at_creds: bool },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,8 +42,8 @@ struct PeerLinkEntry {
 /// - In-flight or recent outbound pages are never falsely skipped as `already_disconnected`.
 /// - Stale async disconnect completions (`cprx-bt-disc`) cannot overwrite newer `Paging` or
 ///   `Connected` transitions thanks to per-peer `acl_epoch` guards.
-/// - Post-`0x5703` ACLs remain marked tainted across early `PeerEof` until `Connected=false` or
-///   confirmed ACL teardown clears them.
+/// - Post-`0x5703` ACLs remain marked `Connected` + tainted across early `PeerEof` until
+///   `Connected=false` or confirmed ACL teardown clears them.
 #[derive(Debug, Default, Clone)]
 pub struct PeerLinkMap {
     entries: Vec<PeerLinkEntry>,
@@ -65,6 +59,16 @@ impl PeerLinkMap {
 
     fn find(&self, mac: [u8; 6]) -> Option<&PeerLinkEntry> {
         self.entries.iter().find(|e| e.mac == mac)
+    }
+
+    fn is_state_paging_or_recent(acl: PeerAclState, now: Instant) -> bool {
+        match acl {
+            PeerAclState::Paging { finished_at: None } => true,
+            PeerAclState::Paging {
+                finished_at: Some(t),
+            } => now.saturating_duration_since(t) < SELF_CONNECTED_ECHO_WINDOW,
+            _ => false,
+        }
     }
 
     fn upsert_mut(&mut self, mac: [u8; 6], initial_acl: PeerAclState) -> &mut PeerLinkEntry {
@@ -128,16 +132,8 @@ impl PeerLinkMap {
     /// Returns `true` iff `mac` is actively being paged or finished paging within
     /// [`SELF_CONNECTED_ECHO_WINDOW`] while a `5.12 s` kernel page could still be settling.
     pub fn is_paging_or_recent(&self, mac: &str, now: Instant) -> bool {
-        match self.acl_state(mac) {
-            Some(PeerAclState::Paging {
-                finished_at: None, ..
-            }) => true,
-            Some(PeerAclState::Paging {
-                finished_at: Some(t),
-                ..
-            }) => now.saturating_duration_since(t) < SELF_CONNECTED_ECHO_WINDOW,
-            _ => false,
-        }
+        self.acl_state(mac)
+            .is_some_and(|acl| Self::is_state_paging_or_recent(acl, now))
     }
 
     /// Returns canonical uppercase MACs of all peers currently in `Paging` or within the recent
@@ -145,16 +141,7 @@ impl PeerLinkMap {
     pub fn recent_paging_macs(&self, now: Instant) -> Vec<String> {
         self.entries
             .iter()
-            .filter(|e| match e.acl {
-                PeerAclState::Paging {
-                    finished_at: None, ..
-                } => true,
-                PeerAclState::Paging {
-                    finished_at: Some(t),
-                    ..
-                } => now.saturating_duration_since(t) < SELF_CONNECTED_ECHO_WINDOW,
-                _ => false,
-            })
+            .filter(|e| Self::is_state_paging_or_recent(e.acl, now))
             .map(|e| e.mac_str.clone())
             .collect()
     }
@@ -162,47 +149,34 @@ impl PeerLinkMap {
     /// Records that an outbound BR/EDR page (`direct RFCOMM` or `ConnectProfile`) started for
     /// `mac`, bumping `acl_epoch` while preserving any prior `creds_tainted_acl` flag until the
     /// ACL actually disconnects.
-    pub fn on_page_started(&mut self, mac: &str, now: Instant) -> u32 {
+    pub fn on_page_started(&mut self, mac: &str) -> u32 {
         let Some(norm) = Self::normalize(mac) else {
             return 0;
         };
-        let entry = self.upsert_mut(
-            norm,
-            PeerAclState::Paging {
-                started_at: now,
-                finished_at: None,
-            },
-        );
+        let entry = self.upsert_mut(norm, PeerAclState::Paging { finished_at: None });
         entry.acl_epoch = entry.acl_epoch.wrapping_add(1);
-        entry.acl = PeerAclState::Paging {
-            started_at: now,
-            finished_at: None,
-        };
+        entry.acl = PeerAclState::Paging { finished_at: None };
         entry.acl_epoch
     }
 
     /// Marks an in-flight `Paging` entry finished at `now` without overwriting a peer that
-    /// already transitioned to `Connected` or `CredsSentAclOpen`.
+    /// already transitioned to `Connected`.
     pub fn on_page_finished(&mut self, mac: &str, now: Instant) {
         let Some(norm) = Self::normalize(mac) else {
             return;
         };
         if let Some(entry) = self.entries.iter_mut().find(|e| e.mac == norm)
-            && let PeerAclState::Paging {
-                started_at,
-                finished_at: None,
-            } = entry.acl
+            && matches!(entry.acl, PeerAclState::Paging { finished_at: None })
         {
             entry.acl = PeerAclState::Paging {
-                started_at,
                 finished_at: Some(now),
             };
         }
     }
 
     /// Reverts a `Paging` entry when the worker thread failed to spawn before any Bluetooth page
-    /// hit the wire (preserving `CredsSentAclOpen` if previously tainted, otherwise `Unknown`
-    /// while bumping `acl_epoch` so stale async disconnects cannot clobber the peer).
+    /// hit the wire (preserving `Connected` if the ACL was already open & tainted, otherwise
+    /// `Unknown`, while bumping `acl_epoch` so stale async disconnects cannot clobber the peer).
     pub fn on_page_spawn_failed(&mut self, mac: &str) {
         let Some(norm) = Self::normalize(mac) else {
             return;
@@ -212,9 +186,7 @@ impl PeerLinkMap {
         {
             entry.acl_epoch = entry.acl_epoch.wrapping_add(1);
             entry.acl = if entry.creds_tainted_acl {
-                PeerAclState::CredsSentAclOpen {
-                    paired_at_creds: false,
-                }
+                PeerAclState::Connected
             } else {
                 PeerAclState::Unknown
             };
@@ -222,27 +194,25 @@ impl PeerLinkMap {
     }
 
     /// Records an established ACL (`AclConnected`, `Device1.Connected=true`, or RFCOMM start),
-    /// clearing any `Disconnected` latch and preserving `CredsSentAclOpen` if already tainted.
+    /// clearing any `Disconnected` latch while preserving `creds_tainted_acl`.
     pub fn on_acl_connected(&mut self, mac: &str) -> u32 {
         let Some(norm) = Self::normalize(mac) else {
             return 0;
         };
         let entry = self.upsert_mut(norm, PeerAclState::Connected);
         entry.acl_epoch = entry.acl_epoch.wrapping_add(1);
-        if !matches!(entry.acl, PeerAclState::CredsSentAclOpen { .. }) {
-            entry.acl = PeerAclState::Connected;
-        }
+        entry.acl = PeerAclState::Connected;
         entry.acl_epoch
     }
 
     /// Marks `mac`'s open BR/EDR ACL as having received `0x5703 WiFiConfigurationInformation`.
-    pub fn on_wifi_creds_sent(&mut self, mac: &str, paired_at_creds: bool) -> u32 {
+    pub fn on_wifi_creds_sent(&mut self, mac: &str) -> u32 {
         let Some(norm) = Self::normalize(mac) else {
             return 0;
         };
-        let entry = self.upsert_mut(norm, PeerAclState::CredsSentAclOpen { paired_at_creds });
+        let entry = self.upsert_mut(norm, PeerAclState::Connected);
         entry.acl_epoch = entry.acl_epoch.wrapping_add(1);
-        entry.acl = PeerAclState::CredsSentAclOpen { paired_at_creds };
+        entry.acl = PeerAclState::Connected;
         entry.creds_tainted_acl = true;
         entry.acl_epoch
     }
@@ -313,7 +283,7 @@ impl PeerLinkMap {
     }
 
     /// Clears all `Disconnected` latches across tracked peers while preserving active `Paging`,
-    /// `Connected`, `CredsSentAclOpen`, `creds_tainted_acl`, and monotonic `acl_epoch` guards.
+    /// `Connected`, `creds_tainted_acl`, and monotonic `acl_epoch` guards.
     pub fn clear_all_disconnected_latches(&mut self) {
         for entry in &mut self.entries {
             entry.acl_epoch = entry.acl_epoch.wrapping_add(1);

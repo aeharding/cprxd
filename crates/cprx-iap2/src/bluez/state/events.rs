@@ -150,7 +150,7 @@ impl BtTransportState {
     }
 
     /// Handles `Device1.PropertiesChanged(Connected=false)` for `peer_mac`, clearing stale
-    /// `Connected` / `CredsSentAclOpen` state when no worker currently owns `peer_mac`.
+    /// `Connected` state (including `creds_tainted_acl`) when no worker currently owns `peer_mac`.
     pub fn on_device_disconnected(&mut self, peer_mac: &str) {
         let has_active = self.active_page_matches(peer_mac) || self.active_rfcomm_matches(peer_mac);
         self.peers.on_device_disconnected(peer_mac, has_active);

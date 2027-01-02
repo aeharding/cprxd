@@ -46,13 +46,13 @@ pub struct AudioMixerHandle {
 
 impl AudioMixerHandle {
     pub fn spawn<S: StereoPlaybackSink + 'static>(
-        bose_nav_split: bool,
+        nav_split: bool,
         sink: S,
         cb: Arc<dyn MixerCallbacks>,
         stop: Arc<AtomicBool>,
     ) -> Self {
         let shared = Arc::new(MixerShared {
-            core: Mutex::new(MixerCore::new(bose_nav_split)),
+            core: Mutex::new(MixerCore::new(nav_split)),
             wake: Condvar::new(),
             cb,
             flush_pending: AtomicBool::new(false),

@@ -248,11 +248,10 @@ impl BluezShared {
     pub fn try_begin_direct_boot_page(
         self: &Arc<Self>,
         peer_mac: &str,
-        now: Instant,
         abort_epoch: u32,
     ) -> Option<(ActivePage, PageInFlightGuard)> {
         let active = self.state.lock().ok().and_then(|mut st| {
-            let active = st.begin_direct_boot_page(peer_mac, now, abort_epoch)?;
+            let active = st.begin_direct_boot_page(peer_mac, abort_epoch)?;
             self.page_in_flight.store(true, Ordering::SeqCst);
             Some(active)
         })?;

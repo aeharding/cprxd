@@ -45,7 +45,8 @@ pub(crate) fn run_self_test_mfi(cfg: &EnvConfig) -> ExitCode {
     let t0 = log::mono_us();
     let mfi = match cprx_mfi::linux::LinuxMfiI2c::open_cached(
         &cfg.mfi_bus,
-        Some(cprx_mfi::MFI_RESET_GPIO),
+        cprx_mfi::MFI_I2C_ADDR,
+        cfg.mfi_reset_gpio,
     ) {
         Ok(m) => m,
         Err(e) => {
@@ -57,8 +58,17 @@ pub(crate) fn run_self_test_mfi(cfg: &EnvConfig) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let info = mfi.chip_info();
-    let cert_len = mfi.certificate_der().len();
+    let (info, cert_len) = match (mfi.chip_info(), mfi.certificate_der()) {
+        (Ok(info), Ok(cert)) => (info, cert.len()),
+        (Err(e), _) | (_, Err(e)) => {
+            cprx_life!(
+                "CARPLAY_MFI_ERROR",
+                "stage=read bus={} err={e}",
+                cfg.mfi_bus
+            );
+            return ExitCode::FAILURE;
+        }
+    };
     let t_cert = log::mono_us().saturating_sub(t0);
 
     let challenge = [0x42u8; 20];

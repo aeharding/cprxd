@@ -564,3 +564,30 @@ fn outcome_tag(outcome: &RaceConnectOutcome) -> &'static str {
         RaceConnectOutcome::Aborted { .. } => "Aborted",
     }
 }
+
+#[test]
+fn send_invite_on_stream_fails_loud_on_empty_eof_instead_of_returning_ok_empty() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 256];
+            let _ = s.read(&mut buf);
+            // Close immediately with zero response bytes.
+        }
+    });
+    let stream = std::net::TcpStream::connect(addr).unwrap();
+    let err = send_invite_on_stream(
+        stream,
+        addr,
+        addr.port(),
+        [0x02, 0x11, 0x22, 0x33, 0x44, 0x56],
+    )
+    .expect_err("zero-byte EOF must fail loud, not Ok(\"(empty)\")");
+    assert!(
+        err.message.contains("empty invite response") || err.message.contains("read invite"),
+        "unexpected error message: {}",
+        err.message
+    );
+    let _ = srv.join();
+}

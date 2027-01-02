@@ -59,7 +59,7 @@ fn handle_setup_screen_and_audio_extract_diagnostic_keys_and_buffer_metadata() {
         liveness: &liveness,
         cb: &cb,
     };
-    let resp = handle_setup(&req, &mut ctx);
+    let resp = handle_setup(&req, &mut ctx).expect("stream setup should succeed");
     assert!(
         ts_boost.as_ref().unwrap().is_boosted(Instant::now()),
         "SETUP type=110 must boost TimeSync keep-awake cadence"
@@ -163,7 +163,7 @@ fn handle_setup_logs_audio_failure_and_unknown_stream_type_via_warn_callback() {
         liveness: &liveness,
         cb: &cb,
     };
-    let resp = handle_setup(&req, &mut ctx);
+    let resp = handle_setup(&req, &mut ctx).expect("stream setup should succeed");
     assert!(
         resp.get("streams")
             .and_then(Plist::as_array)
@@ -305,7 +305,7 @@ fn handle_command_and_speech_setup_drive_timesync_boost_and_speech_state() {
         liveness: &liveness,
         cb: &cb,
     };
-    let _ = handle_setup(&speech_setup, &mut setup_ctx);
+    let _ = handle_setup(&speech_setup, &mut setup_ctx).expect("speech setup should succeed");
     assert!(
         ts_boost2.as_ref().unwrap().is_boosted(Instant::now()),
         "duplex speechRecognition SETUP type=100 must trigger TimeSync boost"
@@ -437,4 +437,61 @@ fn install_new_session_allocates_monotonic_ids_and_replaces_prior_atomically() {
     assert!(!ctl.clear_if_same(&stop1));
     assert!(ctl.clear_if_same(&stop2));
     assert_eq!(ctl.active_session_id(), None);
+}
+
+#[test]
+fn stale_session_cannot_clobber_active_event_tx_or_timesync_boost() {
+    use crate::events::ReverseEventSender;
+
+    let ctl = ActiveSessionControl::new();
+    let stop1 = Arc::new(SessionStopSignal::new());
+    let stop2 = Arc::new(SessionStopSignal::new());
+    let _ = ctl.install_new_session(
+        Arc::clone(&stop1),
+        Arc::new(SessionLiveness::new(Instant::now())),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(WireModesState::initial())),
+    );
+    let _ = ctl.install_new_session(
+        Arc::clone(&stop2),
+        Arc::new(SessionLiveness::new(Instant::now())),
+        Arc::new(Mutex::new(None)),
+        Arc::new(Mutex::new(WireModesState::initial())),
+    );
+
+    let active_tx = ReverseEventSender::new();
+    let active_boost = TimeSyncBoostHandle::new();
+    assert!(ctl.set_event_tx(&stop2, active_tx.clone()));
+    assert!(ctl.set_timesync_boost(&stop2, active_boost.clone()));
+
+    let stale_tx = ReverseEventSender::new();
+    let stale_boost = TimeSyncBoostHandle::new();
+    stale_boost.set_screen_active(true);
+    assert!(
+        !ctl.set_event_tx(&stop1, stale_tx.clone()),
+        "superseded session must not install its event_tx into active session"
+    );
+    assert!(
+        !ctl.set_timesync_boost(&stop1, stale_boost.clone()),
+        "superseded session must not install its timesync_boost into active session"
+    );
+    assert!(
+        !stale_tx.send_night_mode(true),
+        "rejected stale ReverseEventSender must be closed"
+    );
+    assert!(
+        !stale_boost.is_screen_active(),
+        "rejected stale TimeSyncBoostHandle must be cleared"
+    );
+    assert!(
+        ctl.event_sender()
+            .expect("active event_tx preserved")
+            .send_night_mode(true),
+        "active session event_tx must remain live and untouched"
+    );
+    ctl.set_timesync_screen_active(true);
+    assert!(
+        active_boost.is_screen_active(),
+        "active session timesync_boost must remain installed"
+    );
 }

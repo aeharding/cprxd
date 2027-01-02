@@ -427,15 +427,13 @@ fn forget_device_prunes_hap_controller_via_unified_store_and_single_controller_f
 }
 
 #[test]
-fn unified_store_migrates_legacy_files_serves_lookups_in_memory_and_syncs_mutations() {
+fn unified_store_serves_lookups_in_memory_and_syncs_mutations() {
     let cid_a = "11111111-1111-4111-8111-111111111111";
     let cid_b = "22222222-2222-4222-8222-222222222222";
     let mac_a = "AA:BB:CC:DD:EE:01";
     let mac_b = "AA:BB:CC:DD:EE:02";
 
-    let (dir, st, _stop) = make_test_state_with("bt-map-cache", |dir, cfg, store| {
-        let map_path = dir.join("bt-controller-map.txt");
-        let channels_path = dir.join("bt-rfcomm-channels.txt");
+    let (dir, st, _stop) = make_test_state_with("bt-map-cache", |dir, _cfg, store| {
         let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
             .unwrap()
             .public_key_bytes();
@@ -444,13 +442,9 @@ fn unified_store_migrates_legacy_files_serves_lookups_in_memory_and_syncs_mutati
             .public_key_bytes();
         store.upsert_controller(cid_a.into(), pk_a).unwrap();
         store.upsert_controller(cid_b.into(), pk_b).unwrap();
-        std::fs::write(&map_path, format!("{mac_a} {cid_a}\n")).unwrap();
-        std::fs::write(&cfg.bt_cache_path, format!("{mac_a}\n")).unwrap();
-        std::fs::write(&channels_path, format!("{mac_a}=19\n")).unwrap();
-
-        let report = store.migrate_legacy_bt_files(&cfg.bt_cache_path);
-        assert!(report.migrated && report.persisted);
-        assert!(!map_path.exists() && !cfg.bt_cache_path.exists() && !channels_path.exists());
+        store.bind_unmapped_controller_mac(mac_a, cid_a).unwrap();
+        store.set_last_bt_mac(mac_a).unwrap();
+        store.set_rfcomm_channel(mac_a, 19).unwrap();
     });
     let homekit_path = st.cfg.homekit_path.clone();
 

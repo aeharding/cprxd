@@ -58,7 +58,7 @@ fn alt_audio_classifier_covers_all_three_patterns_watchdogs_and_siri_preemption(
 fn nav_split_non_split_and_idle_media_emit_alt_audio_state_immediately() {
     let mut out = [0i16; PERIOD_FRAMES * 2];
 
-    // 1) Non-split vehicle (`bose_nav_split = false`): duck-only keeps pure stereo AND emits
+    // 1) Non-split vehicle (`nav_split = false`): duck-only keeps pure stereo AND emits
     //    AltAudioState(true) immediately (100% unchanged legacy behavior).
     let mut m_plain = MixerCore::new(false);
     let stereo_media = stereo_tone(PREFILL_FRAMES * 2, 10_000, -10_000);
@@ -73,7 +73,7 @@ fn nav_split_non_split_and_idle_media_emit_alt_audio_state_immediately() {
     assert!((last_l - 5000).abs() <= 10, "expected +5000, got {last_l}");
     assert!((last_r + 5000).abs() <= 10, "expected -5000, got {last_r}");
 
-    // 2) Idle/paused Media with `bose_nav_split = true`: Ch 0 is already silent, so
+    // 2) Idle/paused Media with `nav_split = true`: Ch 0 is already silent, so
     //    `AltAudioState(true)` fires immediately (0 ms delay, zero pre-split wait!).
     let mut m_idle = MixerCore::new(true);
     let e_idle = m_idle.on_duck_audio(-14.0, 200.0, 500);

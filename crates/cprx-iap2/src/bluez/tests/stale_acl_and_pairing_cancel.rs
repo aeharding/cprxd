@@ -527,7 +527,7 @@ fn bt_transport_state_pairing_started_cancels_pages_deduplicates_and_guards_stal
     st.on_disconnect_finished(phone_a, Some(0), true, false);
     assert!(st.peers().is_confirmed_disconnected(phone_a));
     let boot = st
-        .begin_direct_boot_page(phone_a, t0, 0)
+        .begin_direct_boot_page(phone_a, 0)
         .expect("boot page starts");
     assert!(!st.peers().is_confirmed_disconnected(phone_a));
 

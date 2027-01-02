@@ -6,7 +6,7 @@ use super::socket::{
     PendingConnect, finalize_connected_stream, is_refused_errno, is_refused_io_err,
     is_unreachable_errno, is_unreachable_io_err,
 };
-use super::{CTRL_CONNECT_TIMEOUT, CTRL_HAPPY_EYEBALLS_DELAY, build_connect_invite_http};
+use super::{CTRL_HAPPY_EYEBALLS_DELAY, build_connect_invite_http};
 use crate::rtsp_wire::{set_socket_qos, set_tcp_quickack};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpStream};
@@ -289,27 +289,44 @@ pub(super) fn send_invite_on_stream(
     port: u16,
     receiver_mac: [u8; 6],
 ) -> Result<String, InviteErr> {
-    let _ = stream.set_nodelay(true);
-    set_tcp_quickack(stream.as_raw_fd());
-    set_socket_qos(stream.as_raw_fd(), 0xC0); // WMM AC_VO (DSCP CS6)
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(1500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(1000)));
+    let map_opt_err = |opt: &str, e: std::io::Error| InviteErr {
+        message: format!("sockopt {opt} {addr}: {e}"),
+        unreachable: is_unreachable_io_err(&e),
+        refused: is_refused_io_err(&e),
+    };
+    stream
+        .set_nodelay(true)
+        .map_err(|e| map_opt_err("nodelay", e))?;
+    set_tcp_quickack(stream.as_raw_fd()).map_err(|e| map_opt_err("quickack", e))?;
+    // WMM AC_VO (DSCP CS6)
+    set_socket_qos(stream.as_raw_fd(), 0xC0).map_err(|e| map_opt_err("qos", e))?;
+    stream
+        .set_read_timeout(Some(Duration::from_millis(1500)))
+        .map_err(|e| map_opt_err("read_timeout", e))?;
+    stream
+        .set_write_timeout(Some(Duration::from_millis(1000)))
+        .map_err(|e| map_opt_err("write_timeout", e))?;
 
     let req = build_connect_invite_http(port, receiver_mac);
     stream.write_all(&req).map_err(|e| InviteErr {
         message: format!("write invite {addr}: {e}"),
-        unreachable: false,
-        refused: false,
+        unreachable: is_unreachable_io_err(&e),
+        refused: is_refused_io_err(&e),
     })?;
-    let _ = stream.flush();
+    stream.flush().map_err(|e| InviteErr {
+        message: format!("flush invite {addr}: {e}"),
+        unreachable: is_unreachable_io_err(&e),
+        refused: is_refused_io_err(&e),
+    })?;
 
     let mut resp = Vec::with_capacity(256);
     let mut buf = [0u8; 256];
+    let mut read_err: Option<std::io::Error> = None;
     while resp.len() < 2048 {
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
-                set_tcp_quickack(stream.as_raw_fd());
+                set_tcp_quickack(stream.as_raw_fd()).map_err(|e| map_opt_err("quickack", e))?;
                 resp.extend_from_slice(&buf[..n]);
                 // Return immediately once HTTP response headers finish (never stall waiting for EOF).
                 if resp.windows(4).any(|w| w == b"\r\n\r\n") {
@@ -317,40 +334,45 @@ pub(super) fn send_invite_on_stream(
                 }
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
+            Err(e) => {
+                read_err = Some(e);
+                break;
+            }
         }
     }
 
+    if resp.is_empty() {
+        return Err(match read_err {
+            Some(e) => InviteErr {
+                message: format!("read invite {addr}: {e}"),
+                unreachable: is_unreachable_io_err(&e),
+                refused: is_refused_io_err(&e),
+            },
+            None => InviteErr {
+                message: format!("empty invite response {addr}"),
+                unreachable: false,
+                refused: false,
+            },
+        });
+    }
+
     let first_line = std::str::from_utf8(&resp)
-        .ok()
-        .and_then(|s| s.lines().next())
-        .unwrap_or("(empty)")
+        .map_err(|_| InviteErr {
+            message: format!("non-utf8 invite response {addr}"),
+            unreachable: false,
+            refused: false,
+        })?
+        .lines()
+        .next()
+        .unwrap_or("")
         .trim()
         .to_string();
+    if first_line.is_empty() {
+        return Err(InviteErr {
+            message: format!("blank invite response {addr}"),
+            unreachable: false,
+            refused: false,
+        });
+    }
     Ok(first_line)
-}
-
-fn send_connect_invite_classified(
-    addr: SocketAddr,
-    port: u16,
-    receiver_mac: [u8; 6],
-) -> Result<String, InviteErr> {
-    let stream =
-        TcpStream::connect_timeout(&addr, CTRL_CONNECT_TIMEOUT).map_err(|e| InviteErr {
-            message: format!("connect {addr}: {e}"),
-            unreachable: is_unreachable_io_err(&e),
-            refused: is_refused_io_err(&e),
-        })?;
-    send_invite_on_stream(stream, addr, port, receiver_mac)
-}
-
-/// Performs one synchronous `GET /ctrl-int/1/connect` HTTP invite to `addr` (`CTRL_CONNECT_TIMEOUT`
-/// connect, 1.5 s read timeout, returning immediately once `\r\n\r\n` arrives without waiting for EOF).
-/// Returns the first HTTP status line on success.
-pub fn send_connect_invite(
-    addr: SocketAddr,
-    port: u16,
-    receiver_mac: [u8; 6],
-) -> Result<String, String> {
-    send_connect_invite_classified(addr, port, receiver_mac).map_err(|e| e.message)
 }

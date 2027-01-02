@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit tests for RTCP TimeSync packet codec, adaptive cadence, watchdog, and UDP worker.
 
-use super::worker::bind_dual_stack_udp;
 use super::*;
-use crate::rtsp_wire::{SessionLiveness, SessionStopSignal, StopReason};
+use crate::rtsp_wire::{SessionLiveness, SessionStopSignal, StopReason, bind_dual_stack_udp_qos};
 use std::net::{IpAddr, UdpSocket};
 use std::os::unix::io::AsRawFd;
 use std::sync::Arc;
@@ -187,7 +186,7 @@ fn keepalive_sink_refreshes_liveness_for_matching_peer_only() {
 
 #[test]
 fn timesync_udp_socket_sets_ac_vo_qos() {
-    let sock = bind_dual_stack_udp().expect("bind dual-stack UDP");
+    let sock = bind_dual_stack_udp_qos(Some(0xC0)).expect("bind dual-stack UDP");
     let fd = sock.as_raw_fd();
     let mut tclass: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;

@@ -268,20 +268,36 @@ impl ActiveSessionControl {
         (session_id, replaced)
     }
 
-    pub(super) fn set_event_tx(&self, tx: ReverseEventSender) {
+    pub(super) fn set_event_tx(
+        &self,
+        stop: &Arc<SessionStopSignal>,
+        tx: ReverseEventSender,
+    ) -> bool {
         if let Ok(mut guard) = self.inner.lock()
             && let Some(ref mut active) = guard.active
+            && Arc::ptr_eq(&active.stop, stop)
         {
             active.event_tx = Some(tx);
+            return true;
         }
+        tx.close();
+        false
     }
 
-    pub(super) fn set_timesync_boost(&self, boost: TimeSyncBoostHandle) {
+    pub(super) fn set_timesync_boost(
+        &self,
+        stop: &Arc<SessionStopSignal>,
+        boost: TimeSyncBoostHandle,
+    ) -> bool {
         if let Ok(mut guard) = self.inner.lock()
             && let Some(ref mut active) = guard.active
+            && Arc::ptr_eq(&active.stop, stop)
         {
             active.timesync_boost = Some(boost);
+            return true;
         }
+        boost.clear();
+        false
     }
 
     /// Triggers a bounded TimeSync radio keep-awake boost on the active session.

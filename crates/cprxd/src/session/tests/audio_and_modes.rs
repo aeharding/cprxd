@@ -213,8 +213,7 @@ fn ios_wire_15_18_26_fixture_verifies_duck_db_opus_48k_radio_priority_and_pairin
     verify_fixture_duck_audio_cases(&doc);
     verify_fixture_opus_48k_cases(&doc);
 
-    let (dir, st, stop) = make_test_state_with("ios-fix", |dir, cfg, store| {
-        cprx_iap2::bt_cache::write_bt_last(&cfg.bt_cache_path, "02:11:22:33:44:55").unwrap();
+    let (dir, st, stop) = make_test_state_with("ios-fix", |dir, _cfg, store| {
         let pk1 = PairingStore::generate_fresh(dir.join("k1.bin"))
             .unwrap()
             .public_key_bytes();
@@ -227,8 +226,7 @@ fn ios_wire_15_18_26_fixture_verifies_duck_db_opus_48k_radio_priority_and_pairin
         store
             .upsert_controller("22222222-2222-4222-8222-222222222222".into(), pk2)
             .unwrap();
-        let mig = store.migrate_legacy_bt_files(&cfg.bt_cache_path);
-        assert!(mig.migrated && mig.persisted);
+        store.set_last_bt_mac("02:11:22:33:44:55").unwrap();
         assert_eq!(store.last_bt_mac(), Some("02:11:22:33:44:55"));
         assert_eq!(store.paired_count(), 2);
     });
@@ -240,7 +238,6 @@ fn ios_wire_15_18_26_fixture_verifies_duck_db_opus_48k_radio_priority_and_pairin
         controller_id: Some("11111111-1111-4111-8111-111111111111".into()),
     });
     assert!(st.is_mdns_autoconnect_suppressed());
-    assert!(!st.cfg.bt_cache_path.exists());
     assert_eq!(st.store.lock().unwrap().last_bt_mac(), None);
     assert_eq!(st.store.lock().unwrap().paired_count(), 1);
     assert!(

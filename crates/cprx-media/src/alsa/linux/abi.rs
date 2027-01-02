@@ -5,6 +5,7 @@ use super::super::fallback_period_bounds;
 use std::ffi::c_void;
 use std::io;
 use std::mem::{size_of, zeroed};
+use std::os::unix::io::RawFd;
 
 const SNDRV_PCM_ACCESS_RW_INTERLEAVED: u32 = 3;
 const SNDRV_PCM_FORMAT_S16_LE: u32 = 2;
@@ -119,6 +120,32 @@ pub(super) const SNDRV_PCM_IOCTL_WRITEI_FRAMES: libc::c_ulong =
 pub(super) const SNDRV_PCM_IOCTL_READI_FRAMES: libc::c_ulong =
     ioc(IOC_READ, b'A', 0x51, size_of::<SndXferi>());
 
+// Compile-time `<sound/asound.h>` ABI invariants (verified on every host and ARMv7 cross-build).
+const _: () = {
+    assert!(size_of::<SndMask>() == 32);
+    assert!(size_of::<SndInterval>() == 12);
+    #[cfg(target_pointer_width = "32")]
+    {
+        assert!(size_of::<SndPcmHwParams>() == 604);
+        assert!(size_of::<SndPcmSwParams>() == 104);
+        assert!(size_of::<SndXferi>() == 12);
+        assert!(SNDRV_PCM_IOCTL_HW_REFINE == 0xc25c4110);
+        assert!(SNDRV_PCM_IOCTL_HW_PARAMS == 0xc25c4111);
+        assert!(SNDRV_PCM_IOCTL_SW_PARAMS == 0xc0684113);
+        assert!(SNDRV_PCM_IOCTL_DELAY == 0x80044121);
+        assert!(SNDRV_PCM_IOCTL_PREPARE == 0x00004140);
+        assert!(SNDRV_PCM_IOCTL_DROP == 0x00004143);
+        assert!(SNDRV_PCM_IOCTL_WRITEI_FRAMES == 0x400c4150);
+        assert!(SNDRV_PCM_IOCTL_READI_FRAMES == 0x800c4151);
+    }
+    #[cfg(target_pointer_width = "64")]
+    {
+        assert!(size_of::<SndPcmHwParams>() == 608);
+        assert!(size_of::<SndPcmSwParams>() == 136);
+        assert!(size_of::<SndXferi>() == 24);
+    }
+};
+
 fn init_hw_params_any() -> SndPcmHwParams {
     // SAFETY: `SndPcmHwParams` is a `#[repr(C)]` plain-old-data kernel ABI struct of integers
     // and byte arrays where all-zero bits are a valid representation.
@@ -169,18 +196,25 @@ pub(super) fn calc_boundary(buffer_size: usize) -> usize {
     b
 }
 
-pub(super) fn negotiate_hw_params_with<FRefine, FParams>(
+fn ioctl_hw_params(fd: RawFd, req: libc::c_ulong, hw: &mut SndPcmHwParams) -> io::Result<()> {
+    // SAFETY: `fd` is an open ALSA PCM character device and `hw` points to a valid initialized
+    // `SndPcmHwParams` struct matching `<sound/asound.h>`.
+    if unsafe { libc::ioctl(fd, req as _, hw) == 0 } {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+pub(super) fn negotiate_hw_params(
+    fd: RawFd,
     target_rate: u32,
     ch: u16,
     period_frames: u32,
     periods: u32,
-    mut refine: FRefine,
-    mut apply_params: FParams,
-) -> Result<SndPcmHwParams, (&'static str, io::Error, io::Error)>
-where
-    FRefine: FnMut(&mut SndPcmHwParams) -> io::Result<()>,
-    FParams: FnMut(&mut SndPcmHwParams) -> io::Result<()>,
-{
+) -> Result<SndPcmHwParams, (&'static str, io::Error, io::Error)> {
+    let refine = |hw: &mut SndPcmHwParams| ioctl_hw_params(fd, SNDRV_PCM_IOCTL_HW_REFINE, hw);
+    let apply_params = |hw: &mut SndPcmHwParams| ioctl_hw_params(fd, SNDRV_PCM_IOCTL_HW_PARAMS, hw);
     let mut base_hw = init_hw_params_any();
     set_mask_single(
         &mut base_hw,

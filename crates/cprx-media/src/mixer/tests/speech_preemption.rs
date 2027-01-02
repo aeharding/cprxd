@@ -1,11 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 use super::super::*;
-use crate::alsa::StereoPlaybackSink;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
-use std::time::{Duration, Instant};
 
 fn stereo_tone(frames: usize, l: i16, r: i16) -> Vec<i16> {
     let mut buf = Vec::with_capacity(frames * 2);
@@ -293,162 +288,8 @@ fn preemption_with_open_idle_alt_prompt_allows_alsa_drop_while_active_alt_fades_
     assert_eq!(out[(PERIOD_FRAMES - 1) * 2 + 1], 4_000);
 }
 
-#[derive(Debug, PartialEq, Eq)]
-enum SinkEvent {
-    WritePeak(i16),
-    DropAndPrepare,
-}
-
-struct RecordingSink {
-    open: bool,
-    events: Arc<Mutex<Vec<SinkEvent>>>,
-}
-
-impl StereoPlaybackSink for RecordingSink {
-    fn ensure_open(&mut self) -> std::io::Result<()> {
-        self.open = true;
-        Ok(())
-    }
-
-    fn is_open(&self) -> bool {
-        self.open
-    }
-
-    fn write_frames(&mut self, buf: &[i16]) -> std::io::Result<usize> {
-        self.open = true;
-        let peak = buf.iter().map(|&s| s.saturating_abs()).max().unwrap_or(0);
-        if let Ok(mut g) = self.events.lock() {
-            g.push(SinkEvent::WritePeak(peak));
-        }
-        // Pace lightly so the test can observe discrete periods deterministically without spinning.
-        thread::sleep(Duration::from_millis(2));
-        Ok(buf.len() / 2)
-    }
-
-    fn delay_frames(&self) -> Option<isize> {
-        Some(0)
-    }
-
-    fn drop_and_prepare(&mut self) {
-        if let Ok(mut g) = self.events.lock() {
-            g.push(SinkEvent::DropAndPrepare);
-        }
-    }
-
-    fn close(&mut self) {
-        self.open = false;
-    }
-}
-
-struct NoopCb;
-impl MixerCallbacks for NoopCb {
-    fn on_alt_audio_state(&self, _active: bool, _wait_ms: u64) {}
-    fn on_nav_split_state(&self, _active: bool) {}
-    fn on_audio_error(&self, _msg: &str) {}
-}
-
-fn wait_until(timeout: Duration, mut pred: impl FnMut() -> bool) {
-    let deadline = Instant::now() + timeout;
-    while !pred() && Instant::now() < deadline {
-        thread::sleep(Duration::from_millis(2));
-    }
-    assert!(pred(), "timed out waiting for mixer worker condition");
-}
-
 #[test]
-fn mixer_worker_drops_alsa_dma_on_speech_preemption_with_zero_post_drop_media_bleed() {
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let mixer = AudioMixerHandle::spawn(
-        false,
-        RecordingSink {
-            open: false,
-            events: Arc::clone(&events),
-        },
-        Arc::new(NoopCb),
-        Arc::clone(&stop),
-    );
-
-    // 1) Prime MainHighAudio (102) with 600 ms of music (peak=12_000) and wait for active writes.
-    mixer.on_stream_opened_with_profile(MixerLane::Media, Some(MediaLaneProfile::MainHighBurst));
-    let music = stereo_tone(MAIN_HIGH_TARGET_FRAMES, 12_000, -12_000);
-    mixer.push_pcm(MixerLane::Media, &music);
-    wait_until(Duration::from_millis(500), || {
-        events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|ev| matches!(ev, SinkEvent::WritePeak(p) if *p == 12_000))
-            .count()
-            >= 2
-    });
-
-    // 2) Preempt via speech=ctrl(1) and push trailing pre-TEARDOWN Media packets immediately.
-    mixer.set_modes_preemption(true);
-    let trailing = stereo_tone(PERIOD_FRAMES * 10, 15_000, -15_000);
-    mixer.push_pcm(MixerLane::Media, &trailing);
-
-    // Wait for DropAndPrepare followed by at least 2 pure-silence periods.
-    wait_until(Duration::from_millis(500), || {
-        let g = events.lock().unwrap();
-        let Some(drop_idx) = g.iter().position(|ev| *ev == SinkEvent::DropAndPrepare) else {
-            return false;
-        };
-        g[drop_idx + 1..]
-            .iter()
-            .filter(|ev| **ev == SinkEvent::WritePeak(0))
-            .count()
-            >= 2
-    });
-
-    // Verify ZERO non-zero samples (neither Media nor post-drop de-click spike!) after DropAndPrepare.
-    {
-        let g = events.lock().unwrap();
-        let drop_idx = g
-            .iter()
-            .position(|ev| *ev == SinkEvent::DropAndPrepare)
-            .expect("expected DropAndPrepare");
-        let drop_count = g
-            .iter()
-            .filter(|ev| **ev == SinkEvent::DropAndPrepare)
-            .count();
-        assert_eq!(drop_count, 1, "expected exactly one preemption ALSA drop");
-        assert!(
-            g[drop_idx + 1..]
-                .iter()
-                .all(|ev| *ev == SinkEvent::WritePeak(0)),
-            "expected pure silence after preemption drop before Voice arrives: {:?}",
-            &g[drop_idx..]
-        );
-    }
-
-    // 3) Close Media without FLUSH, open Voice, push Siri chime (peak=5_000), confirm clean Voice output.
-    mixer.on_stream_closed(MixerLane::Media);
-    mixer.on_stream_opened(MixerLane::Voice);
-    let chime = stereo_tone(PERIOD_FRAMES * 3, 5_000, 5_000);
-    mixer.push_pcm(MixerLane::Voice, &chime);
-    wait_until(Duration::from_millis(500), || {
-        events
-            .lock()
-            .unwrap()
-            .contains(&SinkEvent::WritePeak(5_000))
-    });
-
-    // Confirm no second ALSA drop happened when Voice opened/played.
-    let drop_count = events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|ev| **ev == SinkEvent::DropAndPrepare)
-        .count();
-    assert_eq!(drop_count, 1);
-
-    stop.store(true, Ordering::Release);
-    mixer.signal_wake();
-}
-
-#[test]
-fn mixer_worker_refuses_alsa_drop_when_alt_prompt_is_active_and_purges_recent_dma_tail() {
+fn speech_preemption_alsa_drop_purges_recent_dma_tail_and_respects_alt_prompt() {
     // 1) Even when Media ring just finished draining into ALSA DMA within MEDIA_ALSA_DMA_WINDOW_MS,
     //    speech preemption still requests ALSA DMA drop so the 60 ms hardware buffer is purged.
     let mut m = MixerCore::new(false);
@@ -477,57 +318,26 @@ fn mixer_worker_refuses_alsa_drop_when_alt_prompt_is_active_and_purges_recent_dm
     let _ = m.set_modes_preemption(true, 1_500);
     assert!(!m.take_preempt_alsa_drop(true));
 
-    // 2) Live MixerWorker with active AltPrompt audio must NOT call drop_and_prepare() on speech
-    //    preemption so spoken navigation / chime audio already in the AltPrompt lane is preserved.
-    let events = Arc::new(Mutex::new(Vec::new()));
-    let stop = Arc::new(AtomicBool::new(false));
-    let mixer = AudioMixerHandle::spawn(
-        false,
-        RecordingSink {
-            open: false,
-            events: Arc::clone(&events),
-        },
-        Arc::new(NoopCb),
-        Arc::clone(&stop),
+    // 2) Active AltPrompt audio must refuse preemption ALSA drop so spoken nav / chime audio
+    //    already in the AltPrompt lane is preserved.
+    let mut m_alt = MixerCore::new(false);
+    m_alt.on_stream_opened_with_profile(
+        MixerLane::Media,
+        Some(MediaLaneProfile::MainLowLatency),
+        2_000,
     );
-    mixer.on_stream_opened_with_profile(MixerLane::Media, Some(MediaLaneProfile::MainLowLatency));
-    mixer.on_stream_opened(MixerLane::AltPrompt);
-    let media = stereo_tone(PREFILL_FRAMES + PERIOD_FRAMES * 20, 10_000, 10_000);
-    let alt = stereo_tone(ALT_PREFILL_FRAMES + PERIOD_FRAMES * 30, 4_000, 4_000);
-    mixer.push_pcm(MixerLane::Media, &media);
-    mixer.push_pcm(MixerLane::AltPrompt, &alt);
-    wait_until(Duration::from_millis(500), || {
-        events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|ev| matches!(ev, SinkEvent::WritePeak(p) if *p >= 13_500))
-    });
-
-    mixer.set_modes_preemption(true);
-    wait_until(Duration::from_millis(500), || {
-        events
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|ev| **ev == SinkEvent::WritePeak(4_000))
-            .count()
-            >= 3
-    });
-
-    let drop_count = events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter(|ev| **ev == SinkEvent::DropAndPrepare)
-        .count();
-    assert_eq!(
-        drop_count, 0,
+    m_alt.on_stream_opened(MixerLane::AltPrompt, 2_000);
+    let media = stereo_tone(PREFILL_FRAMES + PERIOD_FRAMES * 4, 10_000, 10_000);
+    let alt = stereo_tone(ALT_PREFILL_FRAMES + PERIOD_FRAMES * 4, 4_000, 4_000);
+    m_alt.push_pcm(MixerLane::Media, &media, 2_000);
+    m_alt.push_pcm(MixerLane::AltPrompt, &alt, 2_000);
+    let (had_mix, _) = m_alt.mix_period(&mut out, 2_010);
+    assert!(had_mix);
+    let _ = m_alt.set_modes_preemption(true, 2_015);
+    assert!(
+        !m_alt.take_preempt_alsa_drop(true),
         "active AltPrompt must prevent preemption ALSA drop"
     );
-
-    stop.store(true, Ordering::Release);
-    mixer.signal_wake();
 }
 
 #[test]

@@ -79,16 +79,17 @@ fn accept_event_stream(
     }
 }
 
-fn configure_event_stream(stream: &TcpStream, ac_vo_enabled: bool) {
-    let _ = stream.set_nonblocking(false);
-    let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(EVENT_READ_TIMEOUT));
-    let _ = stream.set_write_timeout(Some(EVENT_WRITE_TIMEOUT));
-    set_tcp_keepalive(stream.as_raw_fd());
-    set_tcp_quickack(stream.as_raw_fd());
+fn configure_event_stream(stream: &TcpStream, ac_vo_enabled: bool) -> io::Result<()> {
+    stream.set_nonblocking(false)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(Some(EVENT_READ_TIMEOUT))?;
+    stream.set_write_timeout(Some(EVENT_WRITE_TIMEOUT))?;
+    set_tcp_keepalive(stream.as_raw_fd())?;
+    set_tcp_quickack(stream.as_raw_fd())?;
     if ac_vo_enabled {
-        set_socket_qos(stream.as_raw_fd(), 0xC0); // WMM AC_VO (DSCP CS6)
+        set_socket_qos(stream.as_raw_fd(), 0xC0)?; // WMM AC_VO (DSCP CS6)
     }
+    Ok(())
 }
 
 enum ReaderWait {
@@ -360,7 +361,17 @@ pub fn spawn_reverse_event_channel_with_drag_cap(
             let Some(stream) = accept_event_stream(&listener, &stop, &sender_t) else {
                 return;
             };
-            configure_event_stream(&stream, ac_vo_enabled);
+            if let Err(e) = configure_event_stream(&stream, ac_vo_enabled) {
+                if let Some(ref log_cb) = on_event_log {
+                    log_cb(
+                        EventTelemetryKind::ReverseCmdError,
+                        &format!("event_sockopt_failed err={e}"),
+                    );
+                }
+                sender_t.close();
+                stop.trigger(StopReason::EventAcceptError);
+                return;
+            }
 
             let Ok(read_stream) = stream.try_clone() else {
                 sender_t.close();

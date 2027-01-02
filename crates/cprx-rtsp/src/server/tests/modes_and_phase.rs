@@ -98,8 +98,8 @@ fn send_wifi_iap2_csm_enforces_unacked_window_without_tx_seq_gaps() {
     let liveness = Arc::new(SessionLiveness::new(Instant::now()));
     let tx = ReverseEventSender::new();
     let modes = Arc::new(Mutex::new(WireModesState::initial()));
-    let _ = ctl.install_new_session(stop, liveness, Arc::clone(&link_arc), modes);
-    ctl.set_event_tx(tx);
+    let _ = ctl.install_new_session(Arc::clone(&stop), liveness, Arc::clone(&link_arc), modes);
+    assert!(ctl.set_event_tx(&stop, tx));
 
     let csm =
         Iap2ControlSession::encode_location_information(&["$GPHDT,180.5,T*39\r\n".to_string()]);

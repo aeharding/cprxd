@@ -14,20 +14,7 @@ const TARGET: &str = "armv7-unknown-linux-gnueabihf";
 const FEATURES: &str = "bluez-dbus,arm-neon";
 
 #[derive(Args)]
-pub struct CacheArgs {
-    /// Pass --offline to Cargo inside the build container.
-    #[arg(
-        long,
-        env = "CPRXD_OFFLINE",
-        value_parser = clap::builder::BoolishValueParser::new()
-    )]
-    pub offline: bool,
-    /// Optional host directory holding registry/, git/, and target/ caches.
-    #[arg(long)]
-    pub cache_dir: Option<PathBuf>,
-}
-
-#[derive(Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct BuildArmhfArgs {
     /// Output directory for cprxd-armhf, SHA256SUMS.armhf, and optional layer archive.
     #[arg(long, default_value = "dist")]
@@ -38,17 +25,18 @@ pub struct BuildArmhfArgs {
     /// Layer version string (defaults to workspace package version).
     #[arg(long, default_value = env!("CARGO_PKG_VERSION"))]
     pub version: String,
-    /// Optional extra regular file to embed inside --layer (<dest>:<mode>=<src>).
-    #[arg(long = "extra")]
-    pub extras: Vec<String>,
     /// Run two independent clean builds from distinct paths and assert bit-exact equality.
     #[arg(long)]
     pub repro: bool,
     /// Also run strict ARMv7 clippy (default + --no-default-features, -D warnings).
     #[arg(long)]
     pub clippy: bool,
-    #[command(flatten)]
-    pub cache: CacheArgs,
+    /// Pass --offline to Cargo inside the build container.
+    #[arg(long)]
+    pub offline: bool,
+    /// Optional host directory holding registry/, git/, and target/ caches.
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
 }
 
 struct ContainerGuard(String);
@@ -96,22 +84,18 @@ impl Ctx {
 }
 
 pub fn run(root: &Path, args: &BuildArmhfArgs) -> Result<()> {
-    if !args.extras.is_empty() && !args.layer {
-        bail!("--extra requires --layer");
-    }
     if args.version.is_empty() || args.version.contains(['/', '\\']) || args.version.contains("..")
     {
         bail!("invalid --version '{}'", args.version);
     }
-    let extras = layer::parse_extras(&args.extras)?;
     let root = fs::canonicalize(root)?;
-    let (reg, git, tgt) = resolve_caches(&args.cache, args.repro)?;
+    let (reg, git, tgt) = resolve_caches(args.cache_dir.as_deref(), args.repro)?;
     let ctx = Ctx {
         image: ensure_image(&root)?,
         reg,
         git,
         tgt,
-        offline: args.cache.offline,
+        offline: args.offline,
         root,
     };
     let out_dir = if args.out_dir.is_absolute() {
@@ -173,7 +157,7 @@ pub fn run(root: &Path, args: &BuildArmhfArgs) -> Result<()> {
 
             if out_layer.is_some() {
                 let lpath = tmp.join(format!("layer-{idx}.tar.zst"));
-                let lsha = layer::package(&bin, &lpath, &extras, true)?;
+                let lsha = layer::package(&bin, &lpath)?;
                 if layer_sha.as_deref().is_some_and(|prev| prev != lsha) {
                     bail!("reproducibility failure: layer archives differ across passes");
                 }
@@ -229,16 +213,19 @@ fn ensure_image(root: &Path) -> Result<String> {
     Ok(image)
 }
 
-fn resolve_caches(cache: &CacheArgs, repro: bool) -> Result<(String, String, Option<String>)> {
-    let Some(dir) = &cache.cache_dir else {
+fn resolve_caches(
+    cache_dir: Option<&Path>,
+    repro: bool,
+) -> Result<(String, String, Option<String>)> {
+    let Some(dir) = cache_dir else {
         return Ok((
-            "mzd-cargo-registry".into(),
-            "mzd-cargo-git".into(),
+            "cprxd-cargo-registry".into(),
+            "cprxd-cargo-git".into(),
             (!repro).then(|| "cprxd-cargo-target-armhf".into()),
         ));
     };
     let abs = if dir.is_absolute() {
-        dir.clone()
+        dir.to_path_buf()
     } else {
         std::env::current_dir()?.join(dir)
     };
@@ -308,39 +295,4 @@ fn build_pass(
     #[cfg(unix)]
     fs::set_permissions(out_bin, fs::Permissions::from_mode(0o755))?;
     abi::verify_armhf_abi(out_bin)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use clap::{CommandFactory, Parser};
-
-    #[derive(Parser)]
-    struct TestCli {
-        #[command(flatten)]
-        args: BuildArmhfArgs,
-    }
-
-    #[test]
-    fn offline_flag_and_boolish_env_values_parse_cleanly() -> Result<()> {
-        let cli_flag = TestCli::try_parse_from(["test", "--offline"])?;
-        assert!(cli_flag.args.cache.offline);
-        let cli_default = TestCli::try_parse_from(["test"])?;
-        assert!(!cli_default.args.cache.offline);
-
-        // Exercise the exact value_parser wired onto `CacheArgs.offline` with 1/0/true/false.
-        let cmd =
-            TestCli::command().mut_arg("offline", |a| a.action(clap::ArgAction::Set).num_args(1));
-        for (raw, expected) in [("1", true), ("0", false), ("true", true), ("false", false)] {
-            let matches = cmd
-                .clone()
-                .try_get_matches_from(["test", "--offline", raw])?;
-            assert_eq!(matches.get_one::<bool>("offline"), Some(&expected));
-        }
-        assert!(
-            cmd.try_get_matches_from(["test", "--offline", "maybe"])
-                .is_err()
-        );
-        Ok(())
-    }
 }

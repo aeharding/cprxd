@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Pipelined rotary commander knob encoder preserving strict spin-before-select ordering
+//! Zero-allocation rotary knob HID encoder preserving strict spin-before-button ordering
 //! (`docs/IPC_V1.md` §6.1).
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -18,17 +18,45 @@ impl KnobButtons {
     }
 }
 
-/// Maximum discrete `±1` wheel reports emitted from a single pipelined `K` datagram so a
-/// malformed extreme delta (e.g. `±127`) cannot flood the Reverse Event HID queue.
-pub const MAX_PIPELINED_WHEEL_STEPS: usize = 32;
+/// Stack-allocated batch of 0..=2 rotary knob HID reports emitted by [`KnobCoalescer::feed`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct KnobReports {
+    items: [[u8; 4]; 2],
+    len: usize,
+}
 
-/// Pipelined Commander Knob HID state tracker.
+impl KnobReports {
+    pub fn as_slice(&self) -> &[[u8; 4]] {
+        &self.items[..self.len]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    fn push(&mut self, report: [u8; 4]) {
+        self.items[self.len] = report;
+        self.len += 1;
+    }
+}
+
+impl IntoIterator for KnobReports {
+    type Item = [u8; 4];
+    type IntoIter = std::iter::Take<std::array::IntoIter<[u8; 4], 2>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter().take(self.len)
+    }
+}
+
+/// Rotary knob HID state tracker.
 ///
 /// - Drops no-op `K` datagrams (`!buttons_changed && wheel == 0`) so neutral/duplicate reports
 ///   never waste a Reverse Event TCP RTT.
-/// - Expands non-zero `wheel` into discrete `±1` detent ticks carrying the *previous* button state
-///   strictly before any button/D-pad edge so fast spins stream at full hardware detent rate
-///   without multi-click `+N` clamping or RTT stalls.
+/// - Emits a single clamped signed wheel delta (`[-127, +127]`, matching the USB HID wheel
+///   descriptor's Logical Min/Max) carrying the *previous* button state strictly before any
+///   button/D-pad edge, avoiding both per-tick heap/lock churn and idle-channel 1-in-flight RTT
+///   splits while preserving spin-before-button TCP byte order.
 #[derive(Debug, Clone, Default)]
 pub struct KnobCoalescer {
     active_buttons: KnobButtons,
@@ -39,36 +67,27 @@ impl KnobCoalescer {
         Self::default()
     }
 
-    /// Clears tracked button state when an outbound knob report could not be queued (e.g. no
-    /// active session or channel closed during teardown) so stale button edges never leak.
-    pub fn on_send_failed(&mut self) {
-        self.active_buttons = KnobButtons::default();
-    }
-
+    /// Clears tracked button state (on session reset or failed send) so stale button edges never
+    /// suppress a subsequent press.
     pub fn reset(&mut self) {
         self.active_buttons = KnobButtons::default();
     }
 
-    /// Feeds one `K` report:
+    /// Feeds one `K` report and returns 0..=2 stack-allocated 4-byte HID reports:
     /// - Drops neutral/duplicate no-op datagrams (`!buttons_changed && wheel == 0`).
-    /// - Expands non-zero `wheel` into discrete `±1` detent reports (capped at
-    ///   [`MAX_PIPELINED_WHEEL_STEPS`]) carrying the *previous* button state FIRST so rapid
-    ///   rotary spins never suffer multi-click `+N` clamping, and "spin + Select" strictly
-    ///   preserves wheel-before-button TCP byte order.
-    /// - Emits any button/D-pad change strictly AFTER the wheel ticks.
-    pub fn feed(&mut self, buttons: KnobButtons, wheel: i8) -> Vec<[u8; 4]> {
+    /// - Emits one signed wheel delta report (clamped to `-127..=127`) carrying the *previous*
+    ///   button state FIRST when `wheel != 0`.
+    /// - Emits any button/D-pad edge strictly AFTER the wheel delta.
+    pub fn feed(&mut self, buttons: KnobButtons, wheel: i8) -> KnobReports {
         let buttons_changed = buttons != self.active_buttons;
+        let mut out = KnobReports::default();
         if !buttons_changed && wheel == 0 {
-            return Vec::new();
+            return out;
         }
-        let steps = usize::from(wheel.unsigned_abs()).min(MAX_PIPELINED_WHEEL_STEPS);
-        let mut out = Vec::with_capacity(steps + usize::from(buttons_changed));
-        if steps > 0 {
-            let step: i8 = if wheel > 0 { 1 } else { -1 };
-            let rep = self.active_buttons.encode_with_wheel(step);
-            for _ in 0..steps {
-                out.push(rep);
-            }
+        if wheel != 0 {
+            // Clamp `i8::MIN` (-128) to `-127` to match USB HID descriptor Logical Minimum `0x81`.
+            let clamped = wheel.max(-127);
+            out.push(self.active_buttons.encode_with_wheel(clamped));
         }
         if buttons_changed {
             self.active_buttons = buttons;
@@ -83,7 +102,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn neutral_noop_is_dropped_and_pipelined_emits_discrete_unit_detents_before_buttons() {
+    fn neutral_noop_is_dropped_and_signed_wheel_delta_precedes_buttons() {
         let mut kc = KnobCoalescer::new();
         let neutral = KnobButtons::default();
         let select_down = KnobButtons {
@@ -93,41 +112,29 @@ mod tests {
 
         assert!(kc.feed(neutral, 0).is_empty());
 
-        // Multi-click delta expands into discrete +1 ticks (zero multi-click +N clamping).
-        assert_eq!(
-            kc.feed(neutral, 4),
-            vec![[0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1], [0, 0, 0, 1]]
-        );
+        // Multi-click delta emits one signed report instead of exploding into ±1 ticks.
+        assert_eq!(kc.feed(neutral, 4).as_slice(), &[[0, 0, 0, 4]]);
 
         // Spin + Select edge preserves strict wheel-before-button order with previous buttons.
         assert_eq!(
-            kc.feed(select_down, -3),
-            vec![
-                [0, 0, 0, 0xFF],
-                [0, 0, 0, 0xFF],
-                [0, 0, 0, 0xFF],
-                [1, 0, 0, 0],
-            ]
+            kc.feed(select_down, -3).as_slice(),
+            &[[0, 0, 0, (-3i8) as u8], [1, 0, 0, 0]]
         );
         // Duplicate Select hold with wheel=0 is a no-op; releasing Select emits neutral once.
         assert!(kc.feed(select_down, 0).is_empty());
-        assert_eq!(kc.feed(neutral, 0), vec![[0, 0, 0, 0]]);
+        assert_eq!(kc.feed(neutral, 0).as_slice(), &[[0, 0, 0, 0]]);
         assert!(kc.feed(neutral, 0).is_empty());
 
-        // Extreme deltas (including i8::MIN = -128) are cleanly capped at MAX_PIPELINED_WHEEL_STEPS.
-        let max_cw = kc.feed(neutral, i8::MAX);
-        assert_eq!(max_cw.len(), MAX_PIPELINED_WHEEL_STEPS);
-        assert!(max_cw.iter().all(|&r| r == [0, 0, 0, 1]));
+        // Valid ±127 bounds pass through; i8::MIN (-128) clamps cleanly to -127 (0x81).
+        assert_eq!(kc.feed(neutral, i8::MAX).as_slice(), &[[0, 0, 0, 127]]);
+        assert_eq!(
+            kc.feed(neutral, i8::MIN).as_slice(),
+            &[[0, 0, 0, (-127i8) as u8]]
+        );
 
-        let max_ccw = kc.feed(neutral, i8::MIN);
-        assert_eq!(max_ccw.len(), MAX_PIPELINED_WHEEL_STEPS);
-        assert!(max_ccw.iter().all(|&r| r == [0, 0, 0, 0xFF]));
-
-        // Failed send resets tracked button state so subsequent press re-emits cleanly.
-        assert_eq!(kc.feed(select_down, 0), vec![[1, 0, 0, 0]]);
-        kc.on_send_failed();
-        assert_eq!(kc.feed(select_down, 0), vec![[1, 0, 0, 0]]);
+        // Reset clears tracked button state so subsequent press re-emits cleanly.
+        assert_eq!(kc.feed(select_down, 0).as_slice(), &[[1, 0, 0, 0]]);
         kc.reset();
-        assert_eq!(kc.feed(select_down, 0), vec![[1, 0, 0, 0]]);
+        assert_eq!(kc.feed(select_down, 0).as_slice(), &[[1, 0, 0, 0]]);
     }
 }

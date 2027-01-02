@@ -3,7 +3,12 @@
 use super::*;
 
 #[test]
-fn fallback_period_bounds_and_stage_errors_preserve_kind_and_context() {
+fn fallback_period_bounds_card_dev_parsing_and_stage_errors_preserve_context() {
+    assert_eq!(parse_alsa_card_dev("hw:0,0"), (0, 0));
+    assert_eq!(parse_alsa_card_dev("plughw:1,2"), (1, 2));
+    assert_eq!(parse_alsa_card_dev("default"), (0, 0));
+    assert_eq!(ALSA_PLAYBACK_PERIOD_FRAMES, 480);
+    assert_eq!(ALSA_PLAYBACK_PERIODS, 6);
     assert_eq!(fallback_period_bounds(480), (240, 1024));
     assert_eq!(fallback_period_bounds(128), (128, 1024));
     assert_eq!(fallback_period_bounds(768), (384, 1536));

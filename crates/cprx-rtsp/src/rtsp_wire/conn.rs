@@ -191,7 +191,7 @@ impl RtspConn {
             }
         };
         if n > 0 {
-            set_tcp_quickack(self.stream.as_raw_fd());
+            set_tcp_quickack(self.stream.as_raw_fd()).map_err(HapError::Io)?;
         }
         Ok(n)
     }

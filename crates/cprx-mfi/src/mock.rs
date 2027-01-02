@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-//! Deterministic in-memory MFi coprocessor mock for host unit tests.
+//! Deterministic in-memory MFi coprocessor stub for host unit tests without physical silicon.
 
 use crate::{MFI_CHALLENGE_MAX_BYTES, MfiChipInfo, MfiError, MfiProvider};
-use std::sync::{Arc, Mutex};
 
-/// Deterministic in-memory MFi coprocessor mock for host unit tests.
+/// Deterministic in-memory MFi coprocessor stub for host unit tests.
 #[derive(Debug, Clone)]
 pub struct MockMfiProvider {
     pub info: MfiChipInfo,
     pub cert_der: Vec<u8>,
     pub fixed_sig: Vec<u8>,
-    pub sign_calls: Arc<Mutex<Vec<Vec<u8>>>>,
 }
 
 impl MockMfiProvider {
@@ -26,28 +24,23 @@ impl MockMfiProvider {
             },
             cert_der,
             fixed_sig,
-            sign_calls: Arc::new(Mutex::new(Vec::new())),
         }
     }
 }
 
 impl MfiProvider for MockMfiProvider {
-    fn chip_info(&self) -> MfiChipInfo {
-        self.info.clone()
+    fn chip_info(&self) -> Result<MfiChipInfo, MfiError> {
+        Ok(self.info.clone())
     }
 
-    fn certificate_der(&self) -> &[u8] {
-        &self.cert_der
+    fn certificate_der(&self) -> Result<&[u8], MfiError> {
+        Ok(&self.cert_der)
     }
 
     fn sign_challenge(&self, challenge: &[u8]) -> Result<Vec<u8>, MfiError> {
         if challenge.is_empty() || challenge.len() > MFI_CHALLENGE_MAX_BYTES {
             return Err(MfiError::InvalidChallengeLength(challenge.len()));
         }
-        self.sign_calls
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .push(challenge.to_vec());
         Ok(self.fixed_sig.clone())
     }
 }

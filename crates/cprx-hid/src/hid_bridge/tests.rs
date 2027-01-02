@@ -346,7 +346,7 @@ fn hid_bridge_flushes_pre_up_move_before_up_on_touch_flick() {
 }
 
 #[test]
-fn pipelined_knob_mode_streams_discrete_detents_and_drops_noop() {
+fn knob_bridge_forwards_signed_wheel_delta_before_buttons_and_drops_noop() {
     let dir = std::env::temp_dir().join(format!(
         "cprx-hid-pipe-{}-{}",
         std::process::id(),
@@ -378,7 +378,7 @@ fn pipelined_knob_mode_streams_discrete_detents_and_drops_noop() {
         client.send_to(msg.as_bytes(), &sock_path).unwrap();
     }
 
-    wait_for_len(&st.knob_attempts, 5);
+    wait_for_len(&st.knob_attempts, 3);
     thread::sleep(Duration::from_millis(20));
 
     let sent: Vec<[u8; 4]> = st
@@ -391,16 +391,7 @@ fn pipelined_knob_mode_streams_discrete_detents_and_drops_noop() {
             *r
         })
         .collect();
-    assert_eq!(
-        sent,
-        vec![
-            [0, 0, 0, 1],
-            [0, 0, 0, 1],
-            [0, 0, 0, 1],
-            [1, 0, 0, 0],
-            [0, 0, 0, 0],
-        ]
-    );
+    assert_eq!(sent, vec![[0, 0, 0, 3], [1, 0, 0, 0], [0, 0, 0, 0]]);
 
     stop.store(true, Ordering::SeqCst);
     wake.signal();

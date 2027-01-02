@@ -3,9 +3,7 @@
 //! RFCOMM server channels) on `PairingStore`.
 
 use super::format::{is_valid_controller_id, normalize_bt_mac};
-use super::{
-    MAX_PAIRED_CONTROLLERS, MAX_RFCOMM_CHANNEL, MIN_RFCOMM_CHANNEL, PairingStore, StoreFormat,
-};
+use super::{MAX_PAIRED_CONTROLLERS, MAX_RFCOMM_CHANNEL, MIN_RFCOMM_CHANNEL, PairingStore};
 use crate::HapError;
 use serde::{Deserialize, Serialize};
 
@@ -121,6 +119,7 @@ impl PairingStore {
         self.prune_empty_peers();
     }
 
+    #[cfg(test)]
     pub(super) fn clear_all_peer_controller_bindings(&mut self) {
         for peer in &mut self.bt_peers {
             peer.controller_id = None;
@@ -239,7 +238,6 @@ impl PairingStore {
         self.last_bt_mac = Some(norm.clone());
         let slot = self.ensure_peer_slot(&norm);
         slot.last_used_seq = Some(seq);
-        self.format = StoreFormat::Json;
         self.save_and_finalize()?;
         Ok(true)
     }
@@ -284,7 +282,6 @@ impl PairingStore {
         if !self.set_rfcomm_channel_in_mem(&norm, channel) {
             return Ok(false);
         }
-        self.format = StoreFormat::Json;
         self.save_and_finalize()?;
         Ok(true)
     }
@@ -336,7 +333,6 @@ impl PairingStore {
         if outcome != BindControllerMacOutcome::Bound {
             return Ok(outcome);
         }
-        self.format = StoreFormat::Json;
         self.save_and_finalize()?;
         Ok(outcome)
     }
@@ -403,7 +399,6 @@ impl PairingStore {
         slot.controller_id = Some(cid.to_string());
         slot.bt_mac_verified = true;
         self.prune_empty_peers();
-        self.format = StoreFormat::Json;
         self.save_and_finalize()?;
         Ok(ReconcileControllerMacOutcome {
             changed: true,

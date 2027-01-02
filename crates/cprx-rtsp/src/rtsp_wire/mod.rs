@@ -15,8 +15,9 @@ pub use conn::{
 pub use liveness::{
     SessionLiveness, SessionLivenessSnapshot, SessionStopSignal, StopReason, normalize_ip,
 };
+pub(crate) use socket::bind_dual_stack_udp_qos;
 pub use socket::{
     EventTcpInfo, TCP_KEEPCNT_PROBES, TCP_KEEPIDLE_SECS, TCP_KEEPINTVL_SECS, TCP_USER_TIMEOUT_MS,
-    bind_dual_stack_tcp, bind_dual_stack_tcp_qos, query_event_tcp_info, set_socket_qos,
-    set_tcp_keepalive, set_tcp_quickack,
+    bind_dual_stack_tcp_qos, query_event_tcp_info, set_socket_qos, set_tcp_keepalive,
+    set_tcp_quickack,
 };

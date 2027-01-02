@@ -64,4 +64,17 @@ fn trigger_connect_with_pairing_exit_applies_300ms_glare_settle_when_exiting_pai
     assert!(s3.pager().is_event_triggered());
     assert!(!s3.pager().is_due(t0 + Duration::from_millis(150)));
     assert!(s3.pager().is_due(t0 + CONNECTED_SETTLE_DELAY));
+
+    // 4) Target has an open post-0x5703 tainted BR/EDR ACL -> MUST ALSO apply CONNECTED_SETTLE_DELAY
+    //    (regression guard against the old CredsSentAclOpen variant lookup miss).
+    let mut s4 = BtTransportState::new(t0);
+    assert!(s4.try_begin_rfcomm(mac_b));
+    let _ = s4.on_rfcomm_wifi_creds_sent(mac_b, false, Duration::from_secs(30));
+    s4.release_active_rfcomm();
+    assert!(s4.peers().is_creds_tainted(mac_b));
+    assert_eq!(s4.peers().acl_state(mac_b), Some(PeerAclState::Connected));
+    s4.trigger_connect_with_pairing_exit(Some(mac_b.into()), t0, false);
+    assert!(s4.pager().is_event_triggered());
+    assert!(!s4.pager().is_due(t0 + Duration::from_millis(150)));
+    assert!(s4.pager().is_due(t0 + CONNECTED_SETTLE_DELAY));
 }

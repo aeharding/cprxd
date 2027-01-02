@@ -241,61 +241,71 @@ pub fn encrypt_rtp_packet(key: &[u8; 32], hdr: RtpPacketHeader, payload: &[u8], 
 }
 
 pub(super) fn bind_dual_stack_udp() -> io::Result<UdpSocket> {
+    use std::os::unix::io::{AsRawFd, OwnedFd};
+
     // SAFETY: `libc::socket` creates a new unbound UDP/IPv6 socket fd with standard constants.
     #[cfg(target_os = "linux")]
-    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
+    let raw = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0) };
     // SAFETY: `libc::socket` creates a new unbound UDP/IPv6 socket fd with standard constants.
     #[cfg(not(target_os = "linux"))]
-    let fd = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
+    let raw = unsafe { libc::socket(libc::AF_INET6, libc::SOCK_DGRAM, 0) };
 
-    if fd >= 0 {
+    if raw >= 0 {
+        // SAFETY: `raw` is a freshly created, uniquely owned socket descriptor.
+        let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+        let raw = fd.as_raw_fd();
         #[cfg(not(target_os = "linux"))]
-        // SAFETY: `fd` is a valid open socket fd owned exclusively by this function.
-        unsafe {
-            let flags = libc::fcntl(fd, libc::F_GETFD);
-            if flags >= 0 {
-                libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
-            }
-        }
+        // SAFETY: `raw` is a valid open socket fd owned exclusively by `fd`.
+        let cloexec_ok = unsafe {
+            let flags = libc::fcntl(raw, libc::F_GETFD);
+            flags >= 0 && libc::fcntl(raw, libc::F_SETFD, flags | libc::FD_CLOEXEC) >= 0
+        };
+        #[cfg(target_os = "linux")]
+        let cloexec_ok = true;
+
         // IPV6_V6ONLY=0 MUST be set BEFORE bind() (post-bind returns EINVAL on Linux/macOS).
         let zero: libc::c_int = 0;
         let rcvbuf: libc::c_int = 262_144;
-        // SAFETY: `fd` is an open IPv6 socket fd and both option pointers point to valid `c_int`s
+        // SAFETY: `raw` is an open IPv6 socket fd and both option pointers point to valid `c_int`s
         // of exact length `size_of::<libc::c_int>()`.
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::IPPROTO_IPV6,
-                libc::IPV6_V6ONLY,
-                (&raw const zero).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_RCVBUF,
-                (&raw const rcvbuf).cast::<libc::c_void>(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            );
+        let v6only_ok = cloexec_ok
+            && unsafe {
+                libc::setsockopt(
+                    raw,
+                    libc::IPPROTO_IPV6,
+                    libc::IPV6_V6ONLY,
+                    (&raw const zero).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                ) == 0
+            };
+        if v6only_ok {
+            // Best-effort receive buffer enlargement (kernel may clamp to rmem_max).
+            // SAFETY: `raw` is an open socket fd and `&rcvbuf` is a valid `c_int`.
+            let _ = unsafe {
+                libc::setsockopt(
+                    raw,
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&raw const rcvbuf).cast::<libc::c_void>(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            };
+            // SAFETY: `libc::sockaddr_in6` is a plain-old-data C struct where all-zero bits are valid.
+            let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
+            addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
+            addr.sin6_port = 0;
+            // SAFETY: `raw` is an open IPv6 socket fd and `&addr` points to a valid `sockaddr_in6`.
+            if unsafe {
+                libc::bind(
+                    raw,
+                    (&raw const addr).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+                )
+            } == 0
+            {
+                return Ok(UdpSocket::from(fd));
+            }
         }
-        // SAFETY: `libc::sockaddr_in6` is a plain-old-data C struct where all-zero bits are valid.
-        let mut addr: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-        addr.sin6_family = libc::AF_INET6 as libc::sa_family_t;
-        addr.sin6_port = 0;
-        // SAFETY: `fd` is an open IPv6 socket fd and `&addr` points to a valid `sockaddr_in6`.
-        if unsafe {
-            libc::bind(
-                fd,
-                (&raw const addr).cast::<libc::sockaddr>(),
-                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
-            )
-        } == 0
-        {
-            // SAFETY: `fd` is a freshly created, bound UDP socket whose ownership transfers here.
-            return Ok(unsafe { UdpSocket::from_raw_fd(fd) });
-        }
-        // SAFETY: `bind()` failed and `fd` is still owned exclusively here; close to avoid leak.
-        unsafe { libc::close(fd) };
     }
     UdpSocket::bind("0.0.0.0:0")
 }

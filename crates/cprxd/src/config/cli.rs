@@ -2,8 +2,8 @@
 //! CLI argument parser and derived-path resolution for [`EnvConfig`].
 
 use super::{
-    EnvConfig, MAX_HEIGHT, MAX_WIDTH, MIN_HEIGHT, MIN_WIDTH, default_mfi_cert_cache_path,
-    default_soft_home_xy, env_var, parse_bool_str, parse_dimension,
+    EnvConfig, MAX_HEIGHT, MAX_PHYSICAL_MM, MAX_WIDTH, MIN_HEIGHT, MIN_PHYSICAL_MM, MIN_WIDTH,
+    default_soft_home_xy, env_var, parse_bool_str, parse_dimension, parse_optional_gpio,
 };
 use std::path::PathBuf;
 
@@ -56,7 +56,6 @@ impl<'a> CliCursor<'a> {
 #[derive(Default)]
 struct CliOverrides {
     sockets: u8,
-    paths: u8,
     dims_overridden: bool,
     explicit_soft_home: bool,
 }
@@ -67,9 +66,6 @@ impl CliOverrides {
     const HID_SOCK: u8 = 1 << 2;
     const GPS_SOCK: u8 = 1 << 3;
     const VPU_SOCK: u8 = 1 << 4;
-
-    const HOMEKIT: u8 = 1 << 0;
-    const MFI_CERT_CACHE: u8 = 1 << 1;
 
     fn from_env() -> Self {
         let mut sockets = 0u8;
@@ -85,13 +81,8 @@ impl CliOverrides {
         if env_var("CPRX_VPU_SOCK").is_some() {
             sockets |= Self::VPU_SOCK;
         }
-        let mut paths = 0u8;
-        if env_var("CPRX_MFI_CERT_CACHE").is_some() {
-            paths |= Self::MFI_CERT_CACHE;
-        }
         Self {
             sockets,
-            paths,
             dims_overridden: false,
             explicit_soft_home: env_var("CPRX_SOFT_HOME_XY").is_some(),
         }
@@ -134,26 +125,15 @@ impl EnvConfig {
             "--mfi-bus" => {
                 self.mfi_bus = cursor.next_val(inline_val, "--mfi-bus")?;
             }
+            "--mfi-reset-gpio" => {
+                let v = cursor.next_val(inline_val, "--mfi-reset-gpio")?;
+                self.mfi_reset_gpio = parse_optional_gpio(&v, "--mfi-reset-gpio")?;
+            }
             "--homekit" => {
                 self.homekit_path = PathBuf::from(cursor.next_val(inline_val, "--homekit")?);
-                ov.paths |= CliOverrides::HOMEKIT;
-            }
-            "--bt-cache" => {
-                self.bt_cache_path = PathBuf::from(cursor.next_val(inline_val, "--bt-cache")?);
             }
             "--bt-lib-dir" => {
                 self.bt_lib_dir = PathBuf::from(cursor.next_val(inline_val, "--bt-lib-dir")?);
-            }
-            "--mfi-cert-cache" => {
-                let v = cursor.next_val(inline_val, "--mfi-cert-cache")?;
-                self.mfi_cert_cache = if v.trim().eq_ignore_ascii_case("none")
-                    || v.trim().eq_ignore_ascii_case("off")
-                {
-                    None
-                } else {
-                    Some(PathBuf::from(v))
-                };
-                ov.paths |= CliOverrides::MFI_CERT_CACHE;
             }
             "--oem-icon-dir" => {
                 self.oem_icon_dir = PathBuf::from(cursor.next_val(inline_val, "--oem-icon-dir")?);
@@ -186,11 +166,28 @@ impl EnvConfig {
                 self.display.height = parse_dimension(&v, MIN_HEIGHT, MAX_HEIGHT, "--height")?;
                 ov.dims_overridden = true;
             }
-            "--bose-split" => {
-                self.audio.bose_nav_split =
-                    inline_val.map(|v| parse_bool_str(v, true)).unwrap_or(true);
+            "--width-mm" => {
+                let v = cursor.next_val(inline_val, "--width-mm")?;
+                self.display.width_mm = Some(parse_dimension(
+                    &v,
+                    MIN_PHYSICAL_MM,
+                    MAX_PHYSICAL_MM,
+                    "--width-mm",
+                )?);
             }
-            "--no-bose-split" => self.audio.bose_nav_split = false,
+            "--height-mm" => {
+                let v = cursor.next_val(inline_val, "--height-mm")?;
+                self.display.height_mm = Some(parse_dimension(
+                    &v,
+                    MIN_PHYSICAL_MM,
+                    MAX_PHYSICAL_MM,
+                    "--height-mm",
+                )?);
+            }
+            "--nav-split" => {
+                self.audio.nav_split = inline_val.map(|v| parse_bool_str(v, true)).unwrap_or(true);
+            }
+            "--no-nav-split" => self.audio.nav_split = false,
             "--iface" => self.iface = cursor.next_val(inline_val, "--iface")?,
             "--hci" => self.hci = cursor.next_val(inline_val, "--hci")?,
             "--ssid" => self.ssid = cursor.next_val(inline_val, "--ssid")?,
@@ -251,10 +248,6 @@ impl EnvConfig {
             if (ov.sockets & CliOverrides::VPU_SOCK) == 0 {
                 self.vpu_stream_sock = self.run_dir.join("vpu-stream.sock");
             }
-        }
-        if (ov.paths & CliOverrides::HOMEKIT) != 0 && (ov.paths & CliOverrides::MFI_CERT_CACHE) == 0
-        {
-            self.mfi_cert_cache = Some(default_mfi_cert_cache_path(&self.homekit_path));
         }
         if ov.dims_overridden && !ov.explicit_soft_home {
             self.display.soft_home_xy = default_soft_home_xy(

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Unit tests for pure BlueZ transport state (`AdapterPairingTracker`, `PagingPause`,
-//! `PeerLinkMap`, `AllowAllBtPolicy`, and `LegacyFileBtPeerCache`).
+//! `PeerLinkMap` and `AllowAllBtPolicy`).
 
 use super::super::*;
 use std::time::{Duration, Instant};
@@ -209,7 +209,7 @@ fn peer_link_map_tracks_acl_lifecycle_taint_and_stale_epoch_guards() {
     assert!(!peers.is_confirmed_disconnected(other));
 
     // Starting an outbound page clears `Disconnected`, enters `Paging`, and bumps `acl_epoch`.
-    let page_ep = peers.on_page_started(mac_lower, t0);
+    let page_ep = peers.on_page_started(mac_lower);
     assert!(!peers.is_confirmed_disconnected(mac));
     assert!(peers.is_paging_or_recent(mac, t0));
     assert_eq!(peers.recent_paging_macs(t0), vec![mac.to_string()]);
@@ -219,17 +219,12 @@ fn peer_link_map_tracks_acl_lifecycle_taint_and_stale_epoch_guards() {
     assert!(peers.is_paging_or_recent(mac, t0));
     assert!(!peers.is_confirmed_disconnected(mac));
 
-    // Sending 0x5703 marks the ACL tainted; taint survives subsequent paging attempts until
-    // an actual `Connected=false` or matching confirmed disconnect clears it.
-    let creds_ep = peers.on_wifi_creds_sent(mac, false);
+    // Sending 0x5703 marks the ACL `Connected` + tainted; taint survives subsequent paging attempts
+    // until an actual `Connected=false` or matching confirmed disconnect clears it.
+    let creds_ep = peers.on_wifi_creds_sent(mac);
     assert!(peers.is_creds_tainted(mac));
-    assert_eq!(
-        peers.acl_state(mac),
-        Some(PeerAclState::CredsSentAclOpen {
-            paired_at_creds: false
-        })
-    );
-    let retry_ep = peers.on_page_started(mac, t0 + Duration::from_secs(1));
+    assert_eq!(peers.acl_state(mac), Some(PeerAclState::Connected));
+    let retry_ep = peers.on_page_started(mac);
     assert!(peers.is_creds_tainted(mac));
     peers.on_page_finished(mac, t0 + Duration::from_secs(2));
     assert!(peers.is_creds_tainted(mac));
@@ -266,8 +261,8 @@ fn peer_link_map_evicts_idle_entries_before_active_or_tainted_peers() {
     let mut cap_peers = PeerLinkMap::default();
     let active_paging = "AA:BB:CC:DD:EE:10";
     let active_tainted = "AA:BB:CC:DD:EE:11";
-    cap_peers.on_page_started(active_paging, t0);
-    cap_peers.on_wifi_creds_sent(active_tainted, false);
+    cap_peers.on_page_started(active_paging);
+    cap_peers.on_wifi_creds_sent(active_tainted);
     for idx in 1u8..=10 {
         let idle = format!("02:00:00:00:00:{idx:02X}");
         cap_peers.on_device_disconnected(&idle, false);
@@ -277,7 +272,7 @@ fn peer_link_map_evicts_idle_entries_before_active_or_tainted_peers() {
 }
 
 #[test]
-fn transport_defaults_allow_all_policy_and_legacy_file_cache_roundtrip() {
+fn transport_default_allow_all_policy_permits_all_events() {
     let now = Instant::now();
     let policy = AllowAllBtPolicy;
     assert!(!policy.is_explicit_pairing_active(now));
@@ -288,19 +283,4 @@ fn transport_defaults_allow_all_policy_and_legacy_file_cache_roundtrip() {
     );
     assert!(policy.on_device_connected(Some("AA:BB:CC:DD:EE:01"), now, false));
     assert!(policy.on_inbound_profile_connection(Some("AA:BB:CC:DD:EE:01"), now, false));
-
-    let dir = std::env::temp_dir().join(format!("cprx-iap2-peer-cache-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    let cache = LegacyFileBtPeerCache::new(dir.join("bt-last.txt"));
-    assert_eq!(cache.last_bt_mac(), None);
-    cache.set_last_bt_mac("aa:bb:cc:dd:ee:01").unwrap();
-    assert_eq!(cache.last_bt_mac().as_deref(), Some("AA:BB:CC:DD:EE:01"));
-    cache.set_rfcomm_channel("aa:bb:cc:dd:ee:01", 19).unwrap();
-    assert_eq!(cache.rfcomm_channel("AA:BB:CC:DD:EE:01"), Some(19));
-    cache.remove_rfcomm_channel("AA:BB:CC:DD:EE:01").unwrap();
-    assert_eq!(cache.rfcomm_channel("AA:BB:CC:DD:EE:01"), None);
-    cache.clear_last_bt_mac();
-    assert_eq!(cache.last_bt_mac(), None);
-    let _ = std::fs::remove_dir_all(&dir);
 }

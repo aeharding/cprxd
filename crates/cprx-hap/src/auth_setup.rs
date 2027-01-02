@@ -46,7 +46,7 @@ pub fn handle_auth_setup(body: &[u8], mfi: &dyn MfiProvider) -> Result<Vec<u8>, 
     let iv_d = iv_h.finalize();
     shared_bytes.zeroize();
 
-    let info = mfi.chip_info();
+    let info = mfi.chip_info()?;
     let challenge: Vec<u8> = if info.proto_major >= 3 {
         let mut h = Sha256::new();
         h.update(server_pub);
@@ -64,7 +64,7 @@ pub fn handle_auth_setup(body: &[u8], mfi: &dyn MfiProvider) -> Result<Vec<u8>, 
         .map_err(|_| HapError::Crypto("AES-128-CTR init failed"))?;
     cipher.apply_keystream(&mut sig);
 
-    let cert = mfi.certificate_der();
+    let cert = mfi.certificate_der()?;
     let mut out = Vec::with_capacity(32 + 4 + cert.len() + 4 + sig.len());
     out.extend_from_slice(&server_pub);
     out.extend_from_slice(&(cert.len() as u32).to_be_bytes());

@@ -3,12 +3,11 @@
 //!
 //! Priority order (highest first):
 //! 1. CLI flags (`--run-dir`, `--control-sock`, `--hid-sock`, `--gps-sock`, `--vpu-sock`,
-//!    `--width`, `--height`, `--bose-split`, ...)
+//!    `--width`, `--height`, `--nav-split`, ...)
 //! 2. `CPRX_*` environment variables
 //! 3. Head-unit-agnostic Linux defaults (`/run/cprxd/{control,hid,gps}.sock`, `800x480`)
 //!
-//! Redacts Wi-Fi passphrase in `Debug` and fails closed on `CPRX_BENCH_GPS`
-//! (only exact `"1"` enables bench mock GNSS).
+//! Redacts Wi-Fi passphrase in `Debug`.
 
 mod cli;
 #[cfg(test)]
@@ -19,7 +18,7 @@ use cprx_rtsp::info::DISPLAY_FEATURES_DEFAULT;
 use cprx_rtsp::timesync::TimeSyncConfig;
 use std::env;
 use std::fmt;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 pub const DEFAULT_RUN_DIR: &str = "/run/cprxd";
@@ -29,6 +28,8 @@ pub const MIN_WIDTH: u16 = 320;
 pub const MAX_WIDTH: u16 = 3840;
 pub const MIN_HEIGHT: u16 = 240;
 pub const MAX_HEIGHT: u16 = 2160;
+pub const MIN_PHYSICAL_MM: u16 = 50;
+pub const MAX_PHYSICAL_MM: u16 = 600;
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct SecretString(String);
@@ -43,6 +44,12 @@ impl SecretString {
     }
 }
 
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("\"[REDACTED]\"")
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PrimaryInput {
     TouchScreen = 1,
@@ -54,6 +61,8 @@ pub enum PrimaryInput {
 pub struct DisplayConfig {
     pub width: u16,
     pub height: u16,
+    pub width_mm: Option<u16>,
+    pub height_mm: Option<u16>,
     pub features: u32,
     pub max_fps: u8,
     pub primary_input: PrimaryInput,
@@ -73,6 +82,12 @@ impl DisplayConfig {
         let height = env_var("CPRX_HEIGHT")
             .and_then(|s| parse_dimension(&s, MIN_HEIGHT, MAX_HEIGHT, "CPRX_HEIGHT").ok())
             .unwrap_or(DEFAULT_HEIGHT);
+        let width_mm = env_var("CPRX_WIDTH_MM").and_then(|s| {
+            parse_dimension(&s, MIN_PHYSICAL_MM, MAX_PHYSICAL_MM, "CPRX_WIDTH_MM").ok()
+        });
+        let height_mm = env_var("CPRX_HEIGHT_MM").and_then(|s| {
+            parse_dimension(&s, MIN_PHYSICAL_MM, MAX_PHYSICAL_MM, "CPRX_HEIGHT_MM").ok()
+        });
         let features = env_var("CPRX_DISPLAY_FEATURES")
             .and_then(|s| parse_display_features(&s))
             .unwrap_or(DISPLAY_FEATURES_DEFAULT);
@@ -98,6 +113,8 @@ impl DisplayConfig {
         Self {
             width,
             height,
+            width_mm,
+            height_mm,
             features,
             max_fps,
             primary_input,
@@ -119,7 +136,7 @@ impl DisplayConfig {
 pub struct AudioConfig {
     pub alsa_dev: String,
     pub mic_tx_sndbuf: u32,
-    pub bose_nav_split: bool,
+    pub nav_split: bool,
     pub start_audio_output_unready: bool,
     pub telephony_aec: bool,
 }
@@ -131,7 +148,7 @@ impl AudioConfig {
             mic_tx_sndbuf: env_var("CPRX_MIC_TX_SNDBUF")
                 .and_then(|s| s.parse::<u32>().ok())
                 .unwrap_or(32_768),
-            bose_nav_split: parse_bool_env("CPRX_BOSE_SPLIT", false),
+            nav_split: parse_bool_env("CPRX_NAV_SPLIT", false),
             start_audio_output_unready: parse_bool_env("CPRX_START_AUDIO_OUTPUT_UNREADY", false),
             telephony_aec: parse_bool_env("CPRX_TELEPHONY_AEC", true),
         }
@@ -179,7 +196,7 @@ pub struct SimConfig {
     pub auto_attach: bool,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct EnvConfig {
     pub run_dir: PathBuf,
     pub control_sock: PathBuf,
@@ -197,49 +214,17 @@ pub struct EnvConfig {
     pub oem_icon_dir: PathBuf,
     pub oem_icon_label: String,
     pub homekit_path: PathBuf,
-    pub bt_cache_path: PathBuf,
     pub bt_lib_dir: PathBuf,
-    pub mfi_cert_cache: Option<PathBuf>,
     pub hci: String,
     pub bt_mac: Option<String>,
     pub bt_alias: String,
     pub bssid: Option<String>,
     pub channel: u8,
     pub mfi_bus: String,
+    pub mfi_reset_gpio: Option<u32>,
     pub timesync_cfg: TimeSyncConfig,
-    pub bench_gps: bool,
     pub verbose: bool,
     pub rtsp_port: u16,
-}
-
-impl fmt::Debug for EnvConfig {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("EnvConfig")
-            .field("run_dir", &self.run_dir)
-            .field("control_sock", &self.control_sock)
-            .field("hid_sock", &self.hid_sock)
-            .field("gps_sock", &self.gps_sock)
-            .field("vpu_stream_sock", &self.vpu_stream_sock)
-            .field("display", &self.display)
-            .field("audio", &self.audio)
-            .field("iap2", &self.iap2)
-            .field("options", &self.options)
-            .field("sim", &self.sim)
-            .field("iface", &self.iface)
-            .field("ssid", &self.ssid)
-            .field("pass", &"[REDACTED]")
-            .field("oem_icon_dir", &self.oem_icon_dir)
-            .field("homekit_path", &self.homekit_path)
-            .field("bt_cache_path", &self.bt_cache_path)
-            .field("bt_lib_dir", &self.bt_lib_dir)
-            .field("mfi_cert_cache", &self.mfi_cert_cache)
-            .field("bt_alias", &self.bt_alias)
-            .field("channel", &self.channel)
-            .field("mfi_bus", &self.mfi_bus)
-            .field("bench_gps", &self.bench_gps)
-            .field("verbose", &self.verbose)
-            .finish()
-    }
 }
 
 pub(super) fn env_var(name: &str) -> Option<String> {
@@ -260,9 +245,14 @@ fn parse_bool_env(name: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
-/// Fail-closed GNSS bench opt-in: ONLY exact `"1"` returns `true`.
-pub fn bench_gps_enabled_from(val: Option<&str>) -> bool {
-    val == Some("1")
+pub(super) fn parse_optional_gpio(raw: &str, name: &str) -> Result<Option<u32>, String> {
+    let s = raw.trim();
+    if s.eq_ignore_ascii_case("none") || s.eq_ignore_ascii_case("off") {
+        return Ok(None);
+    }
+    s.parse::<u32>()
+        .map(Some)
+        .map_err(|_| format!("invalid {name} '{raw}' (expected GPIO number or 'none')"))
 }
 
 pub(super) fn default_soft_home_xy(width: u16, height: u16, right_hand_drive: bool) -> (u16, u16) {
@@ -291,14 +281,6 @@ pub(super) fn parse_dimension(raw: &str, min: u16, max: u16, name: &str) -> Resu
         return Err(format!("{name} {v} out of range ({min}..={max})"));
     }
     Ok(v)
-}
-
-/// Returns the default MFi factory certificate cache sibling path alongside `homekit.bin`.
-pub fn default_mfi_cert_cache_path(homekit_path: &Path) -> PathBuf {
-    match homekit_path.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.join("mfi-cert.bin"),
-        _ => PathBuf::from("mfi-cert.bin"),
-    }
 }
 
 /// Parses `CPRX_DISPLAY_FEATURES` (decimal or `0x`-prefixed hex bitmask in `1..=0xFFFF`).
@@ -344,18 +326,6 @@ fn timesync_from_env() -> TimeSyncConfig {
     .sanitized()
 }
 
-fn mfi_cert_cache_from_env(homekit_path: &Path) -> Option<PathBuf> {
-    match env_var("CPRX_MFI_CERT_CACHE") {
-        Some(v)
-            if v.trim().eq_ignore_ascii_case("none") || v.trim().eq_ignore_ascii_case("off") =>
-        {
-            None
-        }
-        Some(v) => Some(PathBuf::from(v)),
-        None => Some(default_mfi_cert_cache_path(homekit_path)),
-    }
-}
-
 impl EnvConfig {
     pub fn from_env() -> Self {
         let run_dir = PathBuf::from(
@@ -384,7 +354,9 @@ impl EnvConfig {
         let homekit_path = PathBuf::from(
             env_var("CPRX_HOMEKIT").unwrap_or_else(|| "/var/lib/cprxd/homekit.bin".into()),
         );
-        let mfi_cert_cache = mfi_cert_cache_from_env(&homekit_path);
+        let mfi_reset_gpio = env_var("CPRX_MFI_RESET_GPIO")
+            .and_then(|s| parse_optional_gpio(&s, "CPRX_MFI_RESET_GPIO").ok())
+            .flatten();
 
         Self {
             run_dir,
@@ -405,21 +377,17 @@ impl EnvConfig {
             ),
             oem_icon_label: env_var("CPRX_OEM_ICON_LABEL").unwrap_or_else(|| "Car".into()),
             homekit_path,
-            bt_cache_path: PathBuf::from(
-                env_var("CPRX_BT_CACHE").unwrap_or_else(|| "/var/lib/cprxd/bt-last.txt".into()),
-            ),
             bt_lib_dir: PathBuf::from(
                 env_var("CPRX_BT_LIB_DIR").unwrap_or_else(|| "/var/lib/bluetooth".into()),
             ),
-            mfi_cert_cache,
             hci: env_var("CPRX_HCI").unwrap_or_else(|| "hci0".into()),
             bt_mac: env_var("CPRX_BT_MAC").filter(|s| !s.trim().is_empty()),
             bt_alias: env_var("CPRX_NAME").unwrap_or_else(|| "CarPlay".into()),
             bssid: env_var("CPRX_BSSID").filter(|s| !s.trim().is_empty()),
             channel,
             mfi_bus: env_var("CPRX_MFI_BUS").unwrap_or_else(|| "/dev/i2c-2".into()),
+            mfi_reset_gpio,
             timesync_cfg: timesync_from_env(),
-            bench_gps: bench_gps_enabled_from(env::var("CPRX_BENCH_GPS").ok().as_deref()),
             verbose: parse_bool_env("CPRX_VERBOSE", false),
             rtsp_port: env_var("CPRX_RTSP_PORT")
                 .and_then(|s| s.parse::<u16>().ok())
