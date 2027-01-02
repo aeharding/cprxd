@@ -168,13 +168,18 @@ where
         let reannounce_delay = idle.then(|| {
             REANNOUNCE_INTERVAL.saturating_sub(now.saturating_duration_since(self.last_reannounce))
         });
-        let poll_ms =
+        let wake_fd = self.ctl.wake_fd();
+        let mut poll_ms =
             mdns_next_poll_timeout_ms(periodic_delay, addr_refresh_delay, reannounce_delay);
+        if wake_fd < 0 {
+            // Bounded fallback polling if `WakeNotifier` could not be allocated.
+            poll_ms = poll_ms.min(100);
+        }
         poll_mdns_and_netlink(
             self.sock_v6.as_ref().map_or(-1, AsRawFd::as_raw_fd),
             self.sock_v4.as_ref().map_or(-1, AsRawFd::as_raw_fd),
             self.nl_sock.as_ref().map_or(-1, OwnedNlFd::as_raw_fd),
-            self.ctl.wake_fd(),
+            wake_fd,
             poll_ms,
         )
     }
@@ -403,9 +408,14 @@ where
     FIdle: Fn() -> bool + Send + 'static,
     FTrace: Fn(&str) + Send + 'static,
 {
-    let ctl = MdnsControl::new();
+    let (ctl, wake_err) = MdnsControl::new();
     let ctl_thread = ctl.clone();
     let trace_cb: TraceCallback = Arc::new(Mutex::new(Box::new(on_trace)));
+    if let Some(e) = wake_err
+        && let Ok(mut cb) = trace_cb.lock()
+    {
+        cb(&format!("ev=wake_err err={e}"));
+    }
     let trace_err = Arc::clone(&trace_cb);
 
     if let Err(e) = thread::Builder::new()
@@ -487,17 +497,22 @@ where
             (rt.on_announced)(&info);
 
             let mut buf = [0u8; 2048];
-            while !stop.load(Ordering::Relaxed) {
+            while !stop.load(Ordering::Acquire) {
                 rt.ctl.drain_wake();
                 let tick_now = Instant::now();
                 rt.handle_control_flags(tick_now);
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Acquire) {
                     break;
                 }
                 let nl_revents = rt.poll_sockets(tick_now);
-                if stop.load(Ordering::Relaxed) {
+                if stop.load(Ordering::Acquire) {
                     break;
                 }
+                // Apply control actions woken out of `poll(2)` strictly before Netlink/UDP
+                // drain and periodic timers so `boost_discovery()` cannot double-transmit and
+                // `send_goodbye()`/`clear_peer_cache()` cannot ingest stale packets.
+                rt.ctl.drain_wake();
+                rt.handle_control_flags(Instant::now());
                 let nl_wake = rt.drain_netlink_and_handle_neighbor(nl_revents);
                 rt.drain_udp_packets(true, &mut buf);
                 rt.drain_udp_packets(false, &mut buf);
@@ -563,7 +578,7 @@ mod tests {
 
         let mut rt = ResponderRuntime {
             cfg: test_service_cfg(),
-            ctl: MdnsControl::new(),
+            ctl: MdnsControl::new().0,
             cur_if_index: 3,
             cur_ipv4: Some(ap_ip),
             cur_ipv6: Some(ll_v6),

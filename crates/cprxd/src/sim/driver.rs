@@ -19,9 +19,9 @@ pub(super) struct SimHidDgram {
 
 impl SimHidDgram {
     pub(super) fn bind(path: &Path) -> io::Result<Self> {
-        let sock = bind_unix_dgram_safe(path)?;
+        let (sock, sock_guard) = bind_unix_dgram_safe(path)?;
         Ok(Self {
-            _sock_guard: SocketPathGuard::new(path.to_path_buf()),
+            _sock_guard: sock_guard,
             sock,
         })
     }

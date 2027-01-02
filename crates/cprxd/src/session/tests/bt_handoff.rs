@@ -89,6 +89,7 @@ fn mdns_ctrl_found_defers_coex_and_duplicate_disconnect_during_post_creds_detach
     assert_eq!(throttled.bt_acl_disconnect_dispatched, None);
 
     stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -147,6 +148,7 @@ fn post_creds_handoff_completes_after_deferred_mdns_and_rtsp_and_session_live_ov
     assert!(st.policy.is_wifi_priority());
 
     stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -197,6 +199,7 @@ fn pair_verify_during_post_creds_detach_immediately_applies_wifi_coex_on_bootstr
     )));
 
     stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -276,6 +279,7 @@ fn rtsp_accept_pauses_ctrl_inviter_during_post_creds_detach_and_deferred_radio_s
     assert!(!inviter.is_paused());
 
     stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -429,6 +433,7 @@ fn post_creds_coex_off_reboosts_mdns_when_idle_and_respects_active_or_suppressed
     assert_eq!(st.mdns_boost_count.load(Ordering::Relaxed), 3);
 
     stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -507,6 +512,7 @@ fn active_call_mid_wifi_handoff_defers_ctrl_invite_and_mdns_until_ready_or_call_
     );
 
     stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -555,6 +561,7 @@ fn unpaired_post_creds_handoff_keeps_balanced_coex_until_mdns_arrival_cancels_ho
     );
 
     stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -641,6 +648,7 @@ fn direct_rtsp_unpaired_connect_cancels_hold_and_disconnects_acl_only_on_pair_ve
     assert!(st.bt_acl_disconnect_calls.lock().unwrap().is_empty());
 
     stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -680,5 +688,6 @@ fn bt_wifi_creds_target_mismatch_cancels_hold_and_skips_prewarm_while_target_pro
     assert!(!st.is_bt_bootstrap_in_flight());
 
     stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
     let _ = std::fs::remove_dir_all(&dir);
 }

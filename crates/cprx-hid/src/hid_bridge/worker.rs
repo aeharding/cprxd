@@ -29,8 +29,8 @@ fn configure_hid_thread_priority() {
 }
 
 struct HidWorker<S: HidOutputSink> {
-    sock: UnixDatagram,
     _sock_guard: SocketPathGuard,
+    sock: UnixDatagram,
     touch_cfg: TouchConfig,
     pulses: Arc<HidPulseQueue>,
     sink: S,
@@ -42,16 +42,16 @@ struct HidWorker<S: HidOutputSink> {
 
 impl<S: HidOutputSink> HidWorker<S> {
     fn new(
-        sock: UnixDatagram,
         sock_guard: SocketPathGuard,
+        sock: UnixDatagram,
         touch_cfg: TouchConfig,
         pulses: Arc<HidPulseQueue>,
         sink: S,
         stop: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            sock,
             _sock_guard: sock_guard,
+            sock,
             touch_cfg,
             pulses,
             sink,
@@ -228,12 +228,11 @@ pub fn spawn_hid_bridge<S: HidOutputSink>(
     sink: S,
     stop: Arc<AtomicBool>,
 ) -> io::Result<thread::JoinHandle<()>> {
-    let sock = bind_unix_dgram_safe(unix_path)?;
-    let sock_guard = SocketPathGuard::new(unix_path.to_path_buf());
+    let (sock, sock_guard) = bind_unix_dgram_safe(unix_path)?;
 
     thread::Builder::new()
         .name("cprx-hid-dgram".into())
         .spawn(move || {
-            HidWorker::new(sock, sock_guard, touch_cfg, pulses, sink, stop).run();
+            HidWorker::new(sock_guard, sock, touch_cfg, pulses, sink, stop).run();
         })
 }

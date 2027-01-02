@@ -158,9 +158,9 @@ pub struct ControlServer {
 
 impl ControlServer {
     pub fn bind(path: &Path) -> io::Result<Self> {
-        let listener = bind_unix_stream_safe(path)?;
+        let (listener, sock_guard) = bind_unix_stream_safe(path)?;
         Ok(Self {
-            _sock_guard: SocketPathGuard::new(path.to_path_buf()),
+            _sock_guard: sock_guard,
             listener,
             clients: Vec::with_capacity(MAX_CONTROL_CLIENTS),
             invalid_cmd_log: LogRateLimiter::default(),
@@ -333,9 +333,9 @@ pub struct GpsDgramServer {
 
 impl GpsDgramServer {
     pub fn bind(path: &Path) -> io::Result<Self> {
-        let sock = bind_unix_dgram_safe(path)?;
+        let (sock, sock_guard) = bind_unix_dgram_safe(path)?;
         Ok(Self {
-            _sock_guard: SocketPathGuard::new(path.to_path_buf()),
+            _sock_guard: sock_guard,
             sock,
             recv_err_log: LogRateLimiter::default(),
         })

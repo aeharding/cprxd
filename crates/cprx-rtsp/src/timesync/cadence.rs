@@ -161,7 +161,7 @@ impl TimeSyncBoostHandle {
             .inner
             .boost_until_ms
             .fetch_max(target_ms, Ordering::AcqRel);
-        if prev <= now_ms
+        if prev <= now_ms.saturating_add(1)
             && let Some(ref wake) = self.inner.wake
         {
             wake.signal();

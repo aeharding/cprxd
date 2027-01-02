@@ -5,7 +5,7 @@
 use std::fs;
 use std::io;
 use std::net::{IpAddr, TcpListener, UdpSocket};
-use std::os::unix::fs::{FileTypeExt, PermissionsExt};
+use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::net::{UnixDatagram, UnixListener};
 use std::path::{Path, PathBuf};
@@ -274,38 +274,56 @@ fn prepare_socket_path(path: &Path, kind_label: &str) -> io::Result<()> {
 }
 
 /// Binds a non-blocking Unix `SOCK_STREAM` listener at `path` (`0660`), refusing to traverse
-/// symlinked parent directories or unlink symlinks/non-socket files.
-pub fn bind_unix_stream_safe(path: &Path) -> io::Result<UnixListener> {
+/// symlinked parent directories or unlink symlinks/non-socket files. Returns the listener paired
+/// with an inode-verified [`SocketPathGuard`] so post-bind setup errors never leak the socket path.
+pub fn bind_unix_stream_safe(path: &Path) -> io::Result<(UnixListener, SocketPathGuard)> {
     prepare_socket_path(path, "stream")?;
     let listener = UnixListener::bind(path)?;
+    let guard = SocketPathGuard::capture(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
     listener.set_nonblocking(true)?;
-    Ok(listener)
+    Ok((listener, guard))
 }
 
 /// Binds a non-blocking Unix `SOCK_DGRAM` socket at `path` (`0660`), refusing to traverse
-/// symlinked parent directories or unlink symlinks/non-socket files.
-pub fn bind_unix_dgram_safe(path: &Path) -> io::Result<UnixDatagram> {
+/// symlinked parent directories or unlink symlinks/non-socket files. Returns the socket paired
+/// with an inode-verified [`SocketPathGuard`] so post-bind setup errors never leak the socket path.
+pub fn bind_unix_dgram_safe(path: &Path) -> io::Result<(UnixDatagram, SocketPathGuard)> {
     prepare_socket_path(path, "datagram")?;
     let sock = UnixDatagram::bind(path)?;
+    let guard = SocketPathGuard::capture(path)?;
     fs::set_permissions(path, fs::Permissions::from_mode(0o660))?;
     sock.set_nonblocking(true)?;
-    Ok(sock)
+    Ok((sock, guard))
 }
 
-/// RAII guard that unlinks a Unix domain socket path on drop iff it is still a real socket.
-pub struct SocketPathGuard(PathBuf);
+/// RAII guard that unlinks a bound Unix domain socket path on drop strictly when the path still
+/// refers to the exact `(st_dev, st_ino)` socket inode bound by this instance.
+pub struct SocketPathGuard {
+    path: PathBuf,
+    dev: u64,
+    ino: u64,
+}
 
 impl SocketPathGuard {
-    pub fn new(path: PathBuf) -> Self {
-        Self(path)
+    fn capture(path: &Path) -> io::Result<Self> {
+        let meta = fs::symlink_metadata(path)?;
+        Ok(Self {
+            path: path.to_path_buf(),
+            dev: meta.dev(),
+            ino: meta.ino(),
+        })
     }
 }
 
 impl Drop for SocketPathGuard {
     fn drop(&mut self) {
-        if fs::symlink_metadata(&self.0).is_ok_and(|m| m.file_type().is_socket()) {
-            let _ = fs::remove_file(&self.0);
+        if let Ok(meta) = fs::symlink_metadata(&self.path)
+            && meta.file_type().is_socket()
+            && meta.dev() == self.dev
+            && meta.ino() == self.ino
+        {
+            let _ = fs::remove_file(&self.path);
         }
     }
 }
@@ -350,8 +368,7 @@ mod tests {
 
         let sock_path = dir.join("test.sock");
         {
-            let _sock = bind_unix_dgram_safe(&sock_path).unwrap();
-            let _guard = SocketPathGuard::new(sock_path.clone());
+            let (_sock, _guard) = bind_unix_dgram_safe(&sock_path).unwrap();
             let mode = fs::symlink_metadata(&sock_path)
                 .unwrap()
                 .permissions()
@@ -360,6 +377,21 @@ mod tests {
             assert_eq!(mode, 0o660);
         }
         assert!(!sock_path.exists());
+
+        // Replacing the socket path with a newer socket (distinct inode) must NOT be unlinked
+        // when the older SocketPathGuard drops.
+        let replaced_path = dir.join("replaced.sock");
+        let (old_sock, old_guard) = bind_unix_dgram_safe(&replaced_path).unwrap();
+        let (new_sock, new_guard) = bind_unix_dgram_safe(&replaced_path).unwrap();
+        drop(old_guard);
+        drop(old_sock);
+        assert!(
+            replaced_path.exists(),
+            "old guard must not unlink replacement socket inode"
+        );
+        drop(new_guard);
+        drop(new_sock);
+        assert!(!replaced_path.exists());
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -378,6 +378,28 @@ fn mdns_event_driven_poll_timeout_tracks_exact_deadlines_without_idle_spinning()
         ),
         50
     );
+
+    // Sub-millisecond remainders ceiling-round so poll(2) never wakes 1 ms early.
+    assert_eq!(
+        mdns_next_poll_timeout_ms(Some(Duration::ZERO), Duration::from_secs(1), None),
+        0
+    );
+    assert_eq!(
+        mdns_next_poll_timeout_ms(
+            Some(Duration::from_micros(400)),
+            Duration::from_secs(1),
+            None
+        ),
+        1
+    );
+    assert_eq!(
+        mdns_next_poll_timeout_ms(
+            Some(Duration::from_micros(1_200)),
+            Duration::from_secs(1),
+            None,
+        ),
+        2
+    );
 }
 
 #[test]

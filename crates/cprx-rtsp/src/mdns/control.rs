@@ -4,6 +4,7 @@
 use super::discovery::MDNS_BOOST_WINDOW;
 use crate::netinfo::{IfaceNetInfo, query_iface};
 use cprx_os::wake::WakeNotifier;
+use std::io;
 use std::os::unix::io::RawFd;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -41,13 +42,20 @@ pub struct MdnsControl {
 }
 
 impl MdnsControl {
-    pub(super) fn new() -> Self {
-        Self {
-            shared: Arc::new(MdnsControlShared {
-                state: Mutex::new(MdnsControlState::default()),
-                wake: WakeNotifier::new().ok(),
-            }),
-        }
+    pub(super) fn new() -> (Self, Option<io::Error>) {
+        let (wake, wake_err) = match WakeNotifier::new() {
+            Ok(w) => (Some(w), None),
+            Err(e) => (None, Some(e)),
+        };
+        (
+            Self {
+                shared: Arc::new(MdnsControlShared {
+                    state: Mutex::new(MdnsControlState::default()),
+                    wake,
+                }),
+            },
+            wake_err,
+        )
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MdnsControlState> {
@@ -142,7 +150,7 @@ impl MdnsControl {
 
 pub(super) fn wait_for_initial_iface(iface: &str, stop: &AtomicBool) -> Option<IfaceNetInfo> {
     loop {
-        if stop.load(Ordering::Relaxed) {
+        if stop.load(Ordering::Acquire) {
             return None;
         }
         let q = query_iface(iface);

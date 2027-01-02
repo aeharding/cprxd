@@ -421,7 +421,8 @@ pub(crate) fn mdns_next_poll_timeout_ms(
     if wait.is_zero() {
         return 0;
     }
-    wait.as_millis().clamp(1, libc::c_int::MAX as u128) as i32
+    let ms = wait.as_nanos().saturating_add(999_999) / 1_000_000;
+    ms.min(libc::c_int::MAX as u128) as i32
 }
 
 /// Computes the periodic `query_iface()` fallback refresh cadence.

@@ -191,7 +191,20 @@ where
                 continue;
             }
 
-            if self.is_externally_suppressed() {
+            // Evaluate external suppression (`ActiveSessionControl` + caller closure) strictly
+            // outside `self.shared.state` to prevent AB-BA or reentrant lock inversion.
+            drop(st);
+            let externally_suppressed = self.is_externally_suppressed();
+            st = self.shared.lock();
+            if self.stop.load(Ordering::Acquire) {
+                return None;
+            }
+            let now = Instant::now();
+            st.prune_expired(now);
+            if st.peers.is_empty() || st.pause_until.is_some_and(|until| now < until) {
+                continue;
+            }
+            if externally_suppressed {
                 let (next_st, _) = self
                     .shared
                     .cv
