@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Read-only policy queries and Wi-Fi/mDNS/RTSP peer access gates on [`ConnectionPolicy`].
 
-use super::{ConnectionPolicy, SuppressionKind, VerifiedRejectInfo};
+use super::{ConnectionPolicy, SuppressionKind, VerifiedRejectReason};
 use cprx_iap2::bt_cache::normalize_mac;
 use cprx_rtsp::mdns::CarPlayCtrlPeer;
 use cprx_rtsp::rtsp_wire::normalize_ip;
@@ -24,6 +24,10 @@ impl ConnectionPolicy {
 
     pub fn is_bt_pairing(&self) -> bool {
         self.lock().is_bt_pairing(Instant::now())
+    }
+
+    pub fn is_suspended(&self) -> bool {
+        self.lock().is_suspended()
     }
 
     pub fn is_user_disconnected(&self) -> bool {
@@ -154,11 +158,14 @@ impl ConnectionPolicy {
         controller_id: &str,
         mapped_mac: Option<&str>,
         peer_ip: IpAddr,
-    ) -> Result<(), VerifiedRejectInfo> {
+    ) -> Result<(), VerifiedRejectReason> {
         let now = Instant::now();
         let norm_ip = normalize_ip(peer_ip);
         let mut st = self.lock();
         st.prune_expired(now);
+        if st.is_suspended() {
+            return Err(VerifiedRejectReason::Suspended);
+        }
         let target_mac = st.active_connect_target(now).map(|(m, _)| m.to_string());
         let mismatch_provisional = st.pending_first_pair.as_ref().is_some_and(|p| {
             p.provisional_cid
@@ -182,7 +189,7 @@ impl ConnectionPolicy {
                     persist_after_pairing_exit: true,
                 },
             );
-            return Err(VerifiedRejectInfo {
+            return Err(VerifiedRejectReason::PeerSuppressed {
                 target_mac,
                 mismatch_target,
                 suppressed_cid,

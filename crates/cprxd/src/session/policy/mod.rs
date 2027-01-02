@@ -17,7 +17,9 @@ mod transitions;
 pub use first_pair::{DisableBtPolicyVerdict, RevokedProvisional};
 #[cfg(test)]
 pub use transitions::ForgetPolicyOutcome;
-pub use transitions::ForgetSessionRelation;
+pub use transitions::{
+    BtAclRejectReason, ForgetSessionRelation, PostCredsRejectReason, SetSuspendedOutcome,
+};
 
 use self::first_pair::PendingFirstPair;
 use self::suppressed::{SuppressedPeer, SuppressionKind};
@@ -176,18 +178,33 @@ pub struct BootstrapCompleteOutcome {
     pub watchdog_gen: Option<u32>,
 }
 
-/// Details returned when a HAP Pair-Verify authenticated controller is rejected by policy.
+/// Disposition when a HAP Pair-Verify authenticated controller is rejected by policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedRejectInfo {
-    pub target_mac: Option<String>,
-    pub mismatch_target: bool,
-    pub suppressed_cid: bool,
-    pub suppressed_mac: bool,
+pub enum VerifiedRejectReason {
+    Suspended,
+    PeerSuppressed {
+        target_mac: Option<String>,
+        mismatch_target: bool,
+        suppressed_cid: bool,
+        suppressed_mac: bool,
+    },
+}
+
+/// Orthogonal power/lifecycle suspend state (`SetSuspended { suspended: bool }`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum SuspendState {
+    #[default]
+    Active,
+    Suspended,
 }
 
 #[derive(Default)]
 pub(super) struct ConnectionPolicyInner {
     pub(super) hold: HoldMode,
+    /// Orthogonal power/lifecycle suspend gate (`SetSuspended { suspended: true }`): suppresses
+    /// all inbound/outbound reconnects without latching `UserDisconnected` or wiping underlying
+    /// hold / paired-peer state.
+    pub(super) suspend: SuspendState,
     /// Orthogonal explicit pairing deadline: cleared ONLY by explicit transitions or natural
     /// expiry (never by incidental `Device1.Connected` / `Profile1.NewConnection` signals).
     pub(super) explicit_pairing_until: Option<Instant>,
@@ -227,8 +244,16 @@ impl ConnectionPolicyInner {
         self.explicit_pairing_until.is_some_and(|u| now < u)
     }
 
+    pub(super) fn is_suspended(&self) -> bool {
+        self.suspend == SuspendState::Suspended
+    }
+
     pub(super) fn is_bt_pairing(&self, now: Instant) -> bool {
         self.adapter_pairing || self.is_explicit_pairing_active(now)
+    }
+
+    pub(super) fn is_coex_suppressed(&self, now: Instant) -> bool {
+        self.is_suspended() || self.is_bt_pairing(now)
     }
 
     pub(super) fn is_pairing_hold_active(&self, now: Instant) -> bool {
@@ -251,11 +276,11 @@ impl ConnectionPolicyInner {
     }
 
     pub(super) fn is_paging_suppressed(&self, now: Instant) -> bool {
-        self.is_user_disconnected() || self.is_pairing_hold_active(now)
+        self.is_suspended() || self.is_user_disconnected() || self.is_pairing_hold_active(now)
     }
 
     pub(super) fn is_autoconnect_suppressed(&self, now: Instant) -> bool {
-        self.is_bt_pairing(now) || self.is_user_disconnected()
+        self.is_suspended() || self.is_bt_pairing(now) || self.is_user_disconnected()
     }
 
     pub(super) fn active_connect_target(&self, now: Instant) -> Option<(&str, bool)> {

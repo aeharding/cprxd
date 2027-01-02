@@ -284,3 +284,49 @@ fn transport_default_allow_all_policy_permits_all_events() {
     assert!(policy.on_device_connected(Some("AA:BB:CC:DD:EE:01"), now, false));
     assert!(policy.on_inbound_profile_connection(Some("AA:BB:CC:DD:EE:01"), now, false));
 }
+
+#[test]
+fn transport_state_suspend_aborts_pages_preserves_cache_and_resume_rearms_cleanly() {
+    let t0 = Instant::now();
+    let phone_a = "02:AA:BB:CC:DD:01";
+    let phone_b = "02:AA:BB:CC:DD:02";
+    let mut st = BtTransportState::new(t0);
+    st.set_last_connected_mac(Some(phone_a.into()));
+    st.record_refused_rfcomm(phone_a, 12);
+    st.pause_paging_for_post_creds(Some(phone_a), t0, Duration::from_secs(30));
+
+    // Start an in-flight outbound page to Phone A and latch Phone B as previously disconnected.
+    let active = st
+        .begin_direct_boot_page(phone_a, 7)
+        .expect("direct boot page should begin");
+    assert_eq!(active.peer_mac, phone_a);
+    let gen_before = st.pager().gen_id();
+
+    // Suspend while BlueZ is online: cancels active page, queues disconnect for active Wi-Fi peer,
+    // bumps pager gen, clears stale post-creds pause, and preserves last_connected_mac + refused cache.
+    let plan = st.on_suspended(Some(phone_b), Some(phone_a.into()), true, t0);
+    assert!(plan.cancel_rfcomm_hold);
+    assert!(plan.abort_pages);
+    assert!(plan.immediate_disconnects.is_empty());
+    assert_eq!(st.last_connected_mac(), Some(phone_a));
+    assert!(st.is_refused_rfcomm(phone_a, 12));
+    assert!(!st.is_paging_paused(t0));
+    assert_ne!(st.pager().gen_id(), gen_before);
+
+    // Enqueue a cache-clearing forget disconnect while suspended; rapid resume MUST keep the
+    // cache-clearing forget disconnect while dropping the undrained non-cache-clearing suspend ones.
+    let _ = st.request_disconnect(Some(phone_b.into()), None, true, true, t0);
+
+    // Resume when policy_suppressed=true (e.g. UserDisconnected preserved): MUST NOT arm pager.
+    let t1 = t0 + Duration::from_millis(5);
+    assert!(!st.resume_from_suspend(t1, true, false));
+
+    // Resume when policy_suppressed=false and idle: immediately re-arms pager at 0 ms delay.
+    assert!(st.resume_from_suspend(t1, false, false));
+    assert!(!st.is_paging_paused(t1));
+    assert!(st.pager().is_due(t1));
+    assert_eq!(st.pager().attempts(), 0);
+    let remaining_disc = st.take_pending_disconnects(None);
+    assert_eq!(remaining_disc.len(), 1);
+    assert_eq!(remaining_disc[0].peer_mac, phone_b);
+}

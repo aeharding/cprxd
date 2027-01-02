@@ -46,6 +46,15 @@ pub(super) struct SimAudioState {
     pub(super) media_muted: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum SimPowerState {
+    #[default]
+    Running,
+    Suspended {
+        reattach_on_resume: bool,
+    },
+}
+
 pub(super) struct SimState {
     pub(super) opts: SimOptions,
     pub(super) active_peer: Option<SimActivePeer>,
@@ -54,6 +63,8 @@ pub(super) struct SimState {
     pub(super) last_device_name: String,
     pub(super) last_bt_mac: String,
     pub(super) paired_macs: Vec<String>,
+    pub(super) power: SimPowerState,
+    pub(super) user_disconnected: bool,
     pub(super) wifi_priority: bool,
     pub(super) audio: SimAudioState,
     pub(super) location: SimLocationState,
@@ -80,6 +91,8 @@ impl SimState {
             last_device_name: DEFAULT_DEVICE_NAME.into(),
             last_bt_mac: DEFAULT_BT_MAC.into(),
             paired_macs: Vec::new(),
+            power: SimPowerState::Running,
+            user_disconnected: false,
             wifi_priority: false,
             audio: SimAudioState {
                 alt_audio_active: false,
@@ -200,6 +213,8 @@ impl SimState {
         }
         self.last_device_name = device_name.clone();
         self.last_bt_mac = bt_mac.clone();
+        self.user_disconnected = false;
+        self.power = SimPowerState::Running;
         if !self
             .paired_macs
             .iter()

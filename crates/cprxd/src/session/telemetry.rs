@@ -269,7 +269,12 @@ impl SharedRuntimeState {
             .last_suppress_log
             .allow(Duration::from_secs(1), true)
         {
-            if self.policy.is_bt_pairing() {
+            if self.policy.is_suspended() {
+                cprx_life!(
+                    "SUSPEND_SUPPRESS",
+                    "suspended=true: suppressing CarPlay auto-reconnect source={source} peer={peer}"
+                );
+            } else if self.policy.is_bt_pairing() {
                 cprx_life!(
                     "PAIRING_MODE_SUPPRESS",
                     "pairing_mode=true: suppressing CarPlay auto-reconnect source={source} peer={peer}"

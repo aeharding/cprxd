@@ -172,6 +172,66 @@ impl BtTransportState {
         immediate
     }
 
+    /// Tears down in-flight outbound pages, active RFCOMM hold, and active/known peer ACLs for
+    /// `SetSuspended { suspended: true }` without clearing `last_connected_mac`, `last_bt_mac`,
+    /// or `refused_rfcomm` peer caches.
+    pub fn on_suspended(
+        &mut self,
+        active_peer_mac: Option<&str>,
+        fallback_cached: Option<String>,
+        bluez_online: bool,
+        now: Instant,
+    ) -> RequestDisconnectPlan {
+        let cancel_macs = self.collect_active_or_recent_paging_macs(now);
+        self.pager.on_pairing_started();
+        self.pause_paging.clear();
+
+        let mut disconnect_macs: Vec<String> = Vec::new();
+        let mut push_disconnect = |mac: String| {
+            let already_queued = cancel_macs
+                .iter()
+                .chain(disconnect_macs.iter())
+                .any(|m| m.eq_ignore_ascii_case(&mac));
+            if !already_queued {
+                disconnect_macs.push(mac);
+            }
+        };
+        if let Some(mac) = self
+            .active_rfcomm
+            .as_ref()
+            .and_then(|r| normalize_mac(&r.peer_mac))
+        {
+            push_disconnect(mac);
+        }
+        if let Some(mac) = active_peer_mac.and_then(normalize_mac) {
+            push_disconnect(mac);
+        }
+        if let Some(mac) = self.resolve_target_mac(None, fallback_cached) {
+            push_disconnect(mac);
+        }
+
+        let mut immediate_disconnects = Vec::new();
+        self.enqueue_or_plan_cancel_pages(cancel_macs, bluez_online, &mut immediate_disconnects);
+        for mac in disconnect_macs {
+            if bluez_online {
+                self.enqueue_disconnect_req(DisconnectRequest {
+                    target_mac: Some(mac),
+                    clear_scope: None,
+                    clear_cache: false,
+                    mode: DisconnectMode::Cached,
+                });
+            } else {
+                immediate_disconnects
+                    .push(self.make_pending_disconnect(mac, DisconnectMode::Cached));
+            }
+        }
+        RequestDisconnectPlan {
+            cancel_rfcomm_hold: true,
+            abort_pages: true,
+            immediate_disconnects,
+        }
+    }
+
     pub fn request_disconnect(
         &mut self,
         norm_mac: Option<String>,

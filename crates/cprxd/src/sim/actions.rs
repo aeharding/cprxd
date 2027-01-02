@@ -3,7 +3,7 @@
 
 use super::dsl::SimAction;
 use super::ingress::SimLocationState;
-use super::state::SimState;
+use super::state::{SimPowerState, SimState};
 use crate::cprx_life;
 use crate::ipc::{
     CallStatus, CarPlayHidAction, CarPlayManeuverType, CarPlayRouteState, ContinuityCommand,
@@ -83,13 +83,28 @@ impl SimState {
                     }
                 }
             }
-            ContinuityCommand::SendLocation { nmea_sentences, .. } => {
+            ContinuityCommand::SendLocation { nmea_sentences } => {
                 self.handle_ipc_location(&nmea_sentences, Instant::now());
             }
             ContinuityCommand::DisconnectSession { .. } => {
+                self.user_disconnected = true;
+                if let SimPowerState::Suspended {
+                    ref mut reattach_on_resume,
+                } = self.power
+                {
+                    *reattach_on_resume = false;
+                }
                 self.disconnect(server, "ipc_command");
             }
             ContinuityCommand::ConnectSession { bt_mac } => {
+                if matches!(self.power, SimPowerState::Suspended { .. }) {
+                    cprx_life!(
+                        "CONNECT_SESSION_IGNORED",
+                        "sim=true reason=suspended bt_mac={bt_mac:?}"
+                    );
+                    return;
+                }
+                self.user_disconnected = false;
                 if !self.is_connected() {
                     let mac = bt_mac.unwrap_or_else(|| self.last_bt_mac.clone());
                     let name = self.last_device_name.clone();
@@ -99,11 +114,21 @@ impl SimState {
             ContinuityCommand::SetPairingMode { active } => {
                 self.handle_pairing_mode(server, active)
             }
+            ContinuityCommand::SetSuspended { suspended } => {
+                self.handle_set_suspended(server, suspended);
+            }
             ContinuityCommand::ForgetDevice { bt_mac, .. } => {
                 self.handle_forget_device(server, bt_mac);
             }
             ContinuityCommand::ClearPairings => {
                 self.paired_macs.clear();
+                self.user_disconnected = false;
+                if let SimPowerState::Suspended {
+                    ref mut reattach_on_resume,
+                } = self.power
+                {
+                    *reattach_on_resume = false;
+                }
                 if self.is_connected() {
                     self.disconnect(server, "clear_pairings");
                 }
@@ -150,6 +175,13 @@ impl SimState {
     }
 
     fn handle_pairing_mode(&mut self, server: &mut ControlServer, active: bool) {
+        if active && matches!(self.power, SimPowerState::Suspended { .. }) {
+            cprx_life!(
+                "SET_PAIRING_MODE_IGNORED",
+                "sim=true active=true reason=suspended"
+            );
+            return;
+        }
         cprx_life!("SET_PAIRING_MODE", "sim=true active={active}");
         if !active {
             return;
@@ -167,6 +199,45 @@ impl SimState {
         }
     }
 
+    fn handle_set_suspended(&mut self, server: &mut ControlServer, suspended: bool) {
+        let was_suspended = matches!(self.power, SimPowerState::Suspended { .. });
+        cprx_life!(
+            "SET_SUSPENDED",
+            "sim=true suspended={suspended} was_suspended={was_suspended} user_disconnected={}",
+            self.user_disconnected
+        );
+        if suspended {
+            if !was_suspended {
+                self.power = SimPowerState::Suspended {
+                    reattach_on_resume: self.is_connected(),
+                };
+            }
+            if self.is_connected() {
+                self.disconnect(server, "suspended");
+            } else if self.wifi_priority {
+                self.wifi_priority = false;
+                self.emit(
+                    server,
+                    ContinuityEvent::RadioPriority {
+                        wifi_priority: false,
+                    },
+                );
+            }
+        } else {
+            let prev = std::mem::replace(&mut self.power, SimPowerState::Running);
+            if let SimPowerState::Suspended {
+                reattach_on_resume: true,
+            } = prev
+                && !self.user_disconnected
+                && !self.is_connected()
+            {
+                let name = self.last_device_name.clone();
+                let mac = self.last_bt_mac.clone();
+                self.attach(server, name, mac);
+            }
+        }
+    }
+
     fn handle_forget_device(&mut self, server: &mut ControlServer, bt_mac: Option<String>) {
         if let Some(ref mac) = bt_mac {
             self.paired_macs.retain(|m| !m.eq_ignore_ascii_case(mac));
@@ -177,6 +248,19 @@ impl SimState {
             self.active_bt_mac()
                 .is_some_and(|cur| cur.eq_ignore_ascii_case(m))
         });
+        let matches_resume = bt_mac
+            .as_deref()
+            .is_none_or(|m| self.last_bt_mac.eq_ignore_ascii_case(m));
+        if matches_resume
+            && let SimPowerState::Suspended {
+                ref mut reattach_on_resume,
+            } = self.power
+        {
+            *reattach_on_resume = false;
+        }
+        if matches_active || !self.is_connected() {
+            self.user_disconnected = !self.paired_macs.is_empty();
+        }
         if self.is_connected() && matches_active {
             self.disconnect(server, "forget_device");
         }

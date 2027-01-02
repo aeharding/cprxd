@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Radio coexistence, pairing mode, pre-ACC call-hijack deferral, and Bluetooth->Wi-Fi handoff.
 
-use super::policy::{CallHijackEdge, CallHijackTransition, CoexEnterOutcome, DisplacedPeer};
+use super::policy::{
+    CallHijackEdge, CallHijackTransition, CoexEnterOutcome, DisplacedPeer, PostCredsRejectReason,
+};
 use super::{
     CONNECT_WATCHDOG_DUR, POST_CREDS_CONNECT_WATCHDOG_DUR, SharedRuntimeState,
     post_creds_paging_pause_duration,
@@ -28,6 +30,8 @@ pub struct MdnsCtrlHandoffAction {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum PostCredsHandoffOutcome {
+    /// Rejected because `cprxd` is suspended (`SetSuspended { suspended: true }`).
+    Suspended,
     /// Rejected because an explicit targeted connect is active for a different Bluetooth peer.
     TargetMismatch,
     /// First-time unpaired peer: RFCOMM stays passively open for iOS consent and `wifi_priority`
@@ -126,25 +130,29 @@ impl SharedRuntimeState {
     ///   no pre-existing indefinite `user_disconnected` hold is active.
     pub fn set_pairing_mode_for(&self, active: bool, timeout: Duration) {
         if active {
-            cprx_life!(
-                "SET_PAIRING_MODE",
-                "active=true timeout_s={} pairing_mode=true: suppressing CarPlay auto-reconnect",
-                timeout.as_secs()
-            );
             // Record any currently active CarPlay peer as displaced BEFORE tearing down the
             // session so a premature `SetPairingMode(false)` (e.g. right after bare SSP Bonded=true)
             // cannot re-invite the old phone over mDNS and slam `BT_COEX: state=0` mid-SDP!
             let (displaced, displaced_mac) = self.resolve_displaced_pairing_peer();
-            let transition = self.policy.enter_pairing_mode(
+            let outcome = self.policy.enter_pairing_mode(
                 Instant::now(),
                 timeout,
                 displaced,
                 self.session_ctl.is_active(),
                 &self.stop,
             );
+            if !outcome.entered {
+                cprx_life!("SET_PAIRING_MODE_IGNORED", "active=true reason=suspended");
+                return;
+            }
+            cprx_life!(
+                "SET_PAIRING_MODE",
+                "active=true timeout_s={} pairing_mode=true: suppressing CarPlay auto-reconnect",
+                timeout.as_secs()
+            );
             self.drain_revoked_provisional_controllers("pairing_mode_entered");
             self.cancel_coex_watchdog();
-            if let Some(wifi_priority) = transition {
+            if let Some(wifi_priority) = outcome.wifi_priority_transition {
                 self.emit_radio_priority(wifi_priority);
             }
             self.teardown_wifi_discovery(None);
@@ -179,6 +187,11 @@ impl SharedRuntimeState {
     #[cfg(test)]
     pub fn is_user_disconnected(&self) -> bool {
         self.policy.is_user_disconnected()
+    }
+
+    #[cfg(test)]
+    pub fn is_suspended(&self) -> bool {
+        self.policy.is_suspended()
     }
 
     #[cfg(test)]
@@ -418,7 +431,14 @@ impl SharedRuntimeState {
             is_hap_paired,
         ) {
             Ok(gen_opt) => gen_opt,
-            Err(target_mac) => {
+            Err(PostCredsRejectReason::Suspended) => {
+                cprx_life!(
+                    "BT_HANDOFF_SUPPRESSED",
+                    "peer_mac={norm_mac:?} reason=suspended source=wifi_creds_sent"
+                );
+                return PostCredsHandoffOutcome::Suspended;
+            }
+            Err(PostCredsRejectReason::TargetMismatch(target_mac)) => {
                 if let Some(ref m) = norm_mac {
                     cprx_life!(
                         "BT_PEER_MISMATCH_IGNORED",
@@ -446,7 +466,7 @@ impl SharedRuntimeState {
     pub fn on_bt_wifi_credentials_sent(&self, peer_mac: &str) -> PostCredsHandoffOutcome {
         let outcome = self.begin_post_creds_handoff(Some(peer_mac.to_string()));
         match outcome {
-            PostCredsHandoffOutcome::TargetMismatch => {
+            PostCredsHandoffOutcome::Suspended | PostCredsHandoffOutcome::TargetMismatch => {
                 self.cancel_bt_post_creds_rfcomm_hold();
             }
             PostCredsHandoffOutcome::UnpairedHold | PostCredsHandoffOutcome::PairedCoexGen(_) => {

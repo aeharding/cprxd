@@ -216,6 +216,27 @@ impl BtTransportState {
         }
     }
 
+    /// Clears stale paging pauses after exiting `SetSuspended` and immediately re-arms background
+    /// outbound BT paging when idle and not suppressed by `BtTransportPolicy` (respecting any
+    /// pre-existing `UserDisconnected` hold). Drops undrained non-cache-clearing suspend
+    /// disconnects so a rapid suspend->resume transition cannot tear down the fresh wake.
+    pub fn resume_from_suspend(
+        &mut self,
+        now: Instant,
+        policy_suppressed: bool,
+        wifi_active: bool,
+    ) -> bool {
+        self.pause_paging.clear();
+        if !policy_suppressed && !wifi_active {
+            self.disconnect_queue.retain(|r| r.clear_cache);
+            self.peers.clear_all_disconnected_latches();
+            self.pager.reset_and_arm(now, Duration::ZERO);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn trigger_connect(&mut self, valid_target: Option<String>, now: Instant) {
         self.trigger_connect_with_pairing_exit(valid_target, now, false);
     }

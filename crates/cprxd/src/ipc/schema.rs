@@ -126,30 +126,6 @@ pub struct OemIconDescriptor {
     pub path: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-pub enum GnssFixQuality {
-    Invalid,
-    GpsFix,
-    DgpsFix,
-    DeadReckoning,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
-#[cfg_attr(test, derive(Serialize))]
-pub struct GnssFix {
-    pub timestamp_utc_ms: u64,
-    pub latitude_deg: f64,
-    pub longitude_deg: f64,
-    pub altitude_m: f32,
-    pub geoid_separation_m: f32,
-    pub speed_kph: f32,
-    pub heading_deg: f32,
-    pub satellites: u8,
-    pub hdop: f32,
-    pub fix_quality: GnssFixQuality,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[cfg_attr(test, derive(Deserialize))]
 pub struct PositionSentenceMask {
@@ -260,31 +236,31 @@ pub enum CarPlayManeuverType {
 pub struct CarPlayRouteGuidance {
     pub route_state: CarPlayRouteState,
     pub maneuver: CarPlayManeuverType,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub distance_to_maneuver_m: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub distance_units: Option<DistanceUnits>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub road_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub current_road_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub destination_name: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub speed_limit_kph: Option<u16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub eta_seconds: Option<u32>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub distance_display: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub maneuver_state: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub driving_side_left: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub junction_type: Option<u8>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub junction_exit_angle_deg: Option<i16>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub maneuver_raw_code: Option<u16>,
 }
 

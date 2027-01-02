@@ -313,6 +313,31 @@ fn sim_auto_attach_interactive_eof_stays_alive_and_handles_pairing_and_disconnec
     send_cmd(&mut writer, r#"{"type":"connect_session"}"#);
     expect_session_state_within(&mut reader, true, "connect_session must re-attach");
 
+    // SetSuspended(true) tears down cleanly without latching user_disconnected; resume re-attaches.
+    send_cmd(&mut writer, r#"{"type":"set_suspended","suspended":true}"#);
+    expect_session_state_within(&mut reader, false, "set_suspended(true) must disconnect");
+    send_cmd(&mut writer, r#"{"type":"set_suspended","suspended":false}"#);
+    expect_session_state_within(
+        &mut reader,
+        true,
+        "set_suspended(false) must re-attach when not user-disconnected",
+    );
+
+    // Explicit disconnect followed by suspend/resume MUST stay disconnected.
+    send_cmd(
+        &mut writer,
+        r#"{"type":"disconnect_session","clear_bt_last":false}"#,
+    );
+    expect_session_state_within(&mut reader, false, "disconnect_session must disconnect");
+    send_cmd(&mut writer, r#"{"type":"set_suspended","suspended":true}"#);
+    send_cmd(&mut writer, r#"{"type":"set_suspended","suspended":false}"#);
+    send_cmd(&mut writer, r#"{"type":"connect_session"}"#);
+    expect_session_state_within(
+        &mut reader,
+        true,
+        "explicit connect_session must re-attach after user_disconnected",
+    );
+
     send_cmd(&mut writer, r#"{"type":"forget_device"}"#);
     expect_session_state_within(&mut reader, false, "forget_device must disconnect");
 

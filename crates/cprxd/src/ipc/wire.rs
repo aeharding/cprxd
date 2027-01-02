@@ -2,9 +2,8 @@
 //! NDJSON wire framing, command/event envelopes, and fail-closed command validation.
 
 use super::schema::{
-    CarPlayCallState, CarPlayHidAction, CarPlayRouteGuidance, GnssFix, HidInputMode,
-    ModeChangeRequest, ModeStateSnapshot, NmeaSentenceMask, OemIconDescriptor,
-    TimeObservationSource,
+    CarPlayCallState, CarPlayHidAction, CarPlayRouteGuidance, HidInputMode, ModeChangeRequest,
+    ModeStateSnapshot, NmeaSentenceMask, OemIconDescriptor, TimeObservationSource,
 };
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -67,8 +66,6 @@ pub enum ContinuityCommand {
         icons: Vec<OemIconDescriptor>,
     },
     SendLocation {
-        #[serde(default)]
-        fix: Option<GnssFix>,
         nmea_sentences: Vec<String>,
     },
     SetNavGain {
@@ -78,7 +75,6 @@ pub enum ContinuityCommand {
     /// post-prompt hold (`hold`, keeping Ch 0 Left clear of Media until released).
     SetNavSplit {
         enabled: bool,
-        #[serde(default)]
         hold: bool,
     },
     /// Synchronizes head-unit entertainment mute state into `cprxd`'s `Media` mixer lane
@@ -88,30 +84,30 @@ pub enum ContinuityCommand {
         muted: bool,
     },
     /// Informs `cprxd` whether vehicle speakers / audio output are currently powered and ready
-    /// (`ready = true` by default for backward compatibility; `ready = false` defers CarPlay
-    /// handoff while an active Bluetooth phone call is detected via iAP2 `0x4154`/`0x4155`).
+    /// (defaults to `true` at daemon startup; `ready = false` defers CarPlay handoff while an
+    /// active Bluetooth phone call is detected via iAP2 `0x4154`/`0x4155`).
     SetAudioOutputReady {
         ready: bool,
     },
     DisconnectSession {
-        #[serde(default)]
         clear_bt_last: bool,
-        #[serde(default)]
         bt_mac: Option<String>,
     },
     /// Explicitly clears user-disconnect / pairing-mode suppression and resumes CarPlay discovery
     /// & Bluetooth paging (optionally prioritizing `bt_mac`).
     ConnectSession {
-        #[serde(default)]
         bt_mac: Option<String>,
     },
     SetPairingMode {
         active: bool,
     },
+    /// Suspends or resumes CarPlay transport lifecycle (e.g. host ACC-OFF quiesce / cancelled
+    /// shutdown wake) orthogonally to explicit `UserDisconnected` holds and paired peer state.
+    SetSuspended {
+        suspended: bool,
+    },
     ForgetDevice {
-        #[serde(default)]
         bt_mac: Option<String>,
-        #[serde(default)]
         controller_id: Option<String>,
     },
     ClearPairings,
@@ -151,10 +147,6 @@ pub enum ContinuityEvent {
     CallState {
         call: CarPlayCallState,
     },
-    #[allow(dead_code)]
-    OemIconRequested {
-        sizes_px: Vec<u16>,
-    },
     LocationControl {
         active: bool,
         mask: NmeaSentenceMask,
@@ -179,7 +171,6 @@ pub enum ContinuityEvent {
         uptime_ms: u64,
         errors: u32,
         audio_trims: u32,
-        #[serde(default, skip_serializing_if = "is_zero_u32")]
         alsa_xruns: u32,
         coex_watchdogs: u32,
         sessions_connected: u32,
@@ -204,10 +195,6 @@ pub enum ContinuityEvent {
         #[serde(skip_serializing_if = "Option::is_none")]
         uncertainty_ms: Option<u32>,
     },
-}
-
-fn is_zero_u32(v: &u32) -> bool {
-    *v == 0
 }
 
 #[cfg(test)]
@@ -239,6 +226,7 @@ pub fn hello_event() -> ContinuityEvent {
             "oem_icons".into(),
             "radio_priority".into(),
             "pairing_control".into(),
+            "suspend".into(),
             "diag".into(),
         ],
     }
@@ -351,7 +339,7 @@ fn validate_command(cmd: &ContinuityCommand) -> io::Result<()> {
             Ok(())
         }
         ContinuityCommand::SetOemIcons { label, icons } => validate_oem_icons(label, icons),
-        ContinuityCommand::SendLocation { nmea_sentences, .. } => {
+        ContinuityCommand::SendLocation { nmea_sentences } => {
             if nmea_sentences.len() > cprx_iap2::nmea::MAX_SENTENCES_PER_BATCH {
                 return Err(invalid_data("too many nmea_sentences in send_location"));
             }
@@ -388,6 +376,7 @@ fn validate_command(cmd: &ContinuityCommand) -> io::Result<()> {
         | ContinuityCommand::SetMediaMuted { .. }
         | ContinuityCommand::SetAudioOutputReady { .. }
         | ContinuityCommand::SetPairingMode { .. }
+        | ContinuityCommand::SetSuspended { .. }
         | ContinuityCommand::ClearPairings
         | ContinuityCommand::DumpDiag => Ok(()),
     }

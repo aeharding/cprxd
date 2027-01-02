@@ -496,3 +496,174 @@ fn unified_store_serves_lookups_in_memory_and_syncs_mutations() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn assert_suspended_runtime_suppression(
+    st: &Arc<SharedRuntimeState>,
+    dir: &std::path::Path,
+    mac_a: &str,
+    rtsp_port: u16,
+    inviter: &CarPlayCtrlInviter,
+    peer: &CarPlayCtrlPeer,
+    invite_hits: &AtomicU32,
+) {
+    assert!(st.is_suspended());
+    assert!(!st.is_user_disconnected());
+    assert!(st.is_mdns_autoconnect_suppressed());
+    assert!(!st.can_advertise_mdns());
+    assert!(!dir.join("carplay-incoming").exists());
+    assert_eq!(st.mdns_goodbye_count.load(Ordering::Relaxed), 1);
+    assert_eq!(st.ctrl_inviter_clear_count.load(Ordering::Relaxed), 1);
+    assert_eq!(st.disconnect_active_count.load(Ordering::Relaxed), 1);
+    let evs = st.continuity_out.drain_all();
+    assert!(evs.contains(&ContinuityEvent::RadioPriority {
+        wifi_priority: false
+    }));
+
+    // PairingStore + BT peer hints MUST stay completely intact across suspend.
+    {
+        let store = st.store.lock().unwrap();
+        assert_eq!(store.paired_count(), 1);
+        assert_eq!(store.last_bt_mac(), Some(mac_a));
+        assert_eq!(store.rfcomm_channel(mac_a), Some(19));
+    }
+
+    // Duplicate SetSuspended(true) is idempotent; ConnectSession & SetPairingMode(true) ignored.
+    st.handle_continuity_command(ContinuityCommand::SetSuspended { suspended: true });
+    assert_eq!(st.mdns_goodbye_count.load(Ordering::Relaxed), 1);
+    assert_eq!(st.disconnect_active_count.load(Ordering::Relaxed), 1);
+    st.handle_continuity_command(ContinuityCommand::ConnectSession {
+        bt_mac: Some(mac_a.into()),
+    });
+    st.handle_continuity_command(ContinuityCommand::SetPairingMode { active: true });
+    assert!(st.is_suspended());
+    assert!(!st.policy.is_bt_pairing());
+
+    // Racing BT WifiCredentialsSent while suspended is rejected and cancels RFCOMM hold.
+    let before_cancel = st.bt_rfcomm_hold_cancel_count.load(Ordering::Relaxed);
+    assert_eq!(
+        st.on_bt_wifi_credentials_sent(mac_a),
+        crate::session::PostCredsHandoffOutcome::Suspended
+    );
+    assert_eq!(
+        st.bt_rfcomm_hold_cancel_count.load(Ordering::Relaxed),
+        before_cancel + 1
+    );
+    assert!(!dir.join("carplay-incoming").exists());
+
+    // Real RTSP TCP and CarPlayCtrlInviter are suppressed while suspended.
+    inviter.on_peer(peer.clone());
+    assert_rtsp_options_refused(rtsp_port, "RTSP must refuse reconnect while suspended");
+    assert_eq!(invite_hits.load(Ordering::SeqCst), 0);
+    let diag = log::snapshot_diag(0, 0);
+    assert!(
+        diag.lines
+            .iter()
+            .any(|l| l.contains("suspended=true: suppressing CarPlay auto-reconnect source=rtsp")),
+        "expected SUSPEND_SUPPRESS marker in flight recorder: {:?}",
+        diag.lines
+    );
+}
+
+#[test]
+fn set_suspended_tears_down_rtsp_and_inviter_preserves_store_and_respects_user_disconnect() {
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let mac_a = "02:AA:BB:CC:DD:01";
+    let (dir, st, stop) = make_test_state_with("set-suspended-e2e", |dir, _cfg, store| {
+        let pk_a = PairingStore::generate_fresh(dir.join("ka.bin"))
+            .unwrap()
+            .public_key_bytes();
+        store.upsert_controller(cid_a.into(), pk_a).unwrap();
+        store.bind_unmapped_controller_mac(mac_a, cid_a).unwrap();
+        store.set_last_bt_mac(mac_a).unwrap();
+        store.set_rfcomm_channel(mac_a, 19).unwrap();
+    });
+
+    let (ctrl_port, invite_hits) = spawn_mock_ctrl_http_listener(Arc::clone(&stop));
+    let st_sup = Arc::clone(&st);
+    let inviter = CarPlayCtrlInviter::spawn(
+        [2, 0x11, 0x22, 0x33, 0x44, 0x57],
+        0,
+        st.session_ctl.clone(),
+        Arc::clone(&stop),
+        move || st_sup.should_suppress_ctrl_invite(),
+        |_| {},
+    );
+    st.set_ctrl_inviter(inviter.clone());
+    let rtsp_port = spawn_test_rtsp_server(&st, &stop);
+
+    let peer = CarPlayCtrlPeer {
+        instance: "PhoneA._carplay-ctrl._tcp.local".into(),
+        bt_id: Some(mac_a.into()),
+        port: ctrl_port,
+        addrs: vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+    };
+
+    assert!(st.policy.enter_coex_session_live_for_test(&stop));
+    st.touch_carplay_incoming();
+    assert!(dir.join("carplay-incoming").exists());
+    inviter.pause_for(Duration::from_millis(50));
+    inviter.on_peer(peer.clone());
+
+    // 1) SetSuspended(true): tears down discovery, restores coex, preserves PairingStore.
+    st.handle_continuity_command(ContinuityCommand::SetSuspended { suspended: true });
+    assert_suspended_runtime_suppression(
+        &st,
+        &dir,
+        mac_a,
+        rtsp_port,
+        &inviter,
+        &peer,
+        &invite_hits,
+    );
+
+    // 2) SetSuspended(false): resumes auto-connect, boosts mDNS, accepts RTSP, invites peer!
+    let boosts_before = st.mdns_boost_count.load(Ordering::Relaxed);
+    st.handle_continuity_command(ContinuityCommand::SetSuspended { suspended: false });
+    assert!(!st.is_suspended());
+    assert!(!st.is_user_disconnected());
+    assert!(!st.is_mdns_autoconnect_suppressed());
+    assert!(st.can_advertise_mdns());
+    assert_eq!(
+        st.mdns_boost_count.load(Ordering::Relaxed),
+        boosts_before + 1
+    );
+    assert_rtsp_options_ok(rtsp_port, "RTSP must accept OPTIONS after resume");
+
+    inviter.on_peer(peer);
+    for _ in 0..40 {
+        if invite_hits.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        thread::sleep(Duration::from_millis(15));
+    }
+    assert!(
+        invite_hits.load(Ordering::SeqCst) > 0,
+        "CarPlayCtrlInviter must resume inviting after SetSuspended(false)"
+    );
+
+    // 3) Pre-existing explicit DisconnectSession MUST be respected across SetSuspended(true -> false)!
+    st.handle_continuity_command(ContinuityCommand::DisconnectSession {
+        clear_bt_last: false,
+        bt_mac: Some(mac_a.into()),
+    });
+    assert!(st.is_user_disconnected());
+    st.handle_continuity_command(ContinuityCommand::SetSuspended { suspended: true });
+    let boosts_while_held = st.mdns_boost_count.load(Ordering::Relaxed);
+    st.handle_continuity_command(ContinuityCommand::SetSuspended { suspended: false });
+    assert!(!st.is_suspended());
+    assert!(st.is_user_disconnected());
+    assert!(st.is_mdns_autoconnect_suppressed());
+    assert_eq!(
+        st.mdns_boost_count.load(Ordering::Relaxed),
+        boosts_while_held,
+        "resume MUST NOT boost mDNS when pre-existing UserDisconnected hold is active"
+    );
+    assert_rtsp_options_refused(
+        rtsp_port,
+        "RTSP must remain suppressed after resume when UserDisconnected was set before suspend",
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    st.signal_shutdown_wakes();
+    let _ = std::fs::remove_dir_all(&dir);
+}

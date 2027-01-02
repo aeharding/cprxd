@@ -519,9 +519,9 @@ impl ConnectionPolicy {
     ) -> (bool, bool) {
         let now = Instant::now();
         let mut st = self.lock();
-        let pairing_active = st.is_bt_pairing(now);
+        let coex_suppressed = st.is_coex_suppressed(now);
         st.coex
-            .set_off_for_handoff(my_gen, "post_wifi_creds", pairing_active, stop, is_active)
+            .set_off_for_handoff(my_gen, "post_wifi_creds", coex_suppressed, stop, is_active)
     }
 
     pub fn allocate_handoff_gen_for_test(&self) -> u32 {
@@ -534,8 +534,8 @@ impl ConnectionPolicy {
     pub fn enter_coex_session_live_for_test(&self, stop: &AtomicBool) -> bool {
         let now = Instant::now();
         let mut st = self.lock();
-        let pairing_active = st.is_bt_pairing(now);
-        st.coex.enter_session_live(pairing_active, stop)
+        let coex_suppressed = st.is_coex_suppressed(now);
+        st.coex.enter_session_live(coex_suppressed, stop)
     }
 
     pub fn set_user_disconnected(&self, active: bool) {
@@ -621,4 +621,340 @@ fn unrelated_forgotten_peer_never_defeats_unscoped_user_disconnected_hold() {
     assert!(policy.on_device_connected(Some(phone_b), t4, false));
     assert!(!policy.is_user_disconnected());
     assert!(!policy.on_device_connected(Some(phone_a), t4, false));
+}
+
+fn assert_suspended_gates_block_peer(
+    policy: &ConnectionPolicy,
+    stop: &AtomicBool,
+    t0: Instant,
+    phone_a: &str,
+    cid_a: &str,
+    ip_a: IpAddr,
+    peer: &cprx_rtsp::mdns::CarPlayCtrlPeer,
+) {
+    assert!(policy.is_suspended());
+    assert!(!policy.is_user_disconnected());
+    assert!(!policy.is_wifi_priority());
+    assert!(policy.is_paging_suppressed(t0));
+    assert!(policy.is_autoconnect_suppressed());
+    assert!(
+        policy
+            .filter_paging_candidates(vec![phone_a.into()], t0)
+            .is_empty()
+    );
+    assert!(!policy.on_device_connected(Some(phone_a), t0, false));
+    assert!(!policy.on_device_connected(Some(phone_a), t0, true));
+    assert!(!policy.on_inbound_profile_connection(Some(phone_a), t0, false));
+    assert!(!policy.on_inbound_profile_connection(Some(phone_a), t0, true));
+    assert!(!policy.should_invite_mdns_peer(peer, &[cid_a.into()], false));
+    assert!(!policy.is_pair_setup_allowed());
+    assert_eq!(
+        policy.on_bt_acl_connected(t0, phone_a, Some(cid_a)),
+        Err(BtAclRejectReason::Suspended)
+    );
+    assert_eq!(
+        policy.begin_post_creds_handoff(t0, Some(phone_a), Some(cid_a), true),
+        Err(PostCredsRejectReason::Suspended)
+    );
+    assert_eq!(
+        policy.enter_coex_off_if_needed("late_rtsp", stop, || false),
+        CoexEnterOutcome::Unchanged
+    );
+    assert!(!policy.on_session_live(2, stop));
+    assert!(!policy.is_wifi_priority());
+
+    // Racing Pair-Verify while suspended fails closed WITHOUT falsely marking peer Displaced.
+    assert_eq!(
+        policy.should_allow_verified_controller(cid_a, Some(phone_a), ip_a),
+        Err(VerifiedRejectReason::Suspended)
+    );
+    assert!(!policy.has_suppressed_peers());
+}
+
+#[test]
+fn set_suspended_suppresses_all_bt_wifi_and_resumes_without_latching_user_disconnected() {
+    let stop = AtomicBool::new(false);
+    let policy = ConnectionPolicy::new(true);
+    let t0 = Instant::now();
+    let phone_a = "02:AA:BB:CC:DD:01";
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let ip_a: IpAddr = "198.51.100.10".parse().unwrap();
+    let peer = cprx_rtsp::mdns::CarPlayCtrlPeer {
+        instance: "PhoneA._carplay-ctrl._tcp.local".into(),
+        bt_id: Some(phone_a.into()),
+        port: 7000,
+        addrs: vec![ip_a],
+    };
+
+    assert!(policy.on_session_live(1, &stop));
+    assert!(policy.is_wifi_priority());
+
+    // Enter suspend from live Open state: restores coex without latching UserDisconnected.
+    assert_eq!(
+        policy.set_suspended(t0, true, true),
+        SetSuspendedOutcome::Suspended {
+            changed: true,
+            wifi_priority_restored: true,
+        }
+    );
+    assert_suspended_gates_block_peer(&policy, &stop, t0, phone_a, cid_a, ip_a, &peer);
+
+    // Adapter discoverable updates still track hardware state without ever flipping wifi_priority.
+    assert_eq!(policy.set_adapter_pairing(true, &stop), None);
+    assert_eq!(policy.set_adapter_pairing(false, &stop), None);
+    assert!(!policy.is_wifi_priority());
+
+    // Duplicate SetSuspended(true) is idempotent.
+    assert_eq!(
+        policy.set_suspended(t0 + Duration::from_secs(1), true, false),
+        SetSuspendedOutcome::Suspended {
+            changed: false,
+            wifi_priority_restored: false,
+        }
+    );
+
+    // Resume exits suspend cleanly and re-enables auto-connect immediately.
+    let t1 = t0 + Duration::from_secs(10);
+    assert_eq!(
+        policy.set_suspended(t1, false, false),
+        SetSuspendedOutcome::Resumed {
+            changed: true,
+            can_resume_autoconnect: true,
+        }
+    );
+    assert!(!policy.is_suspended());
+    assert!(!policy.is_user_disconnected());
+    assert!(!policy.is_paging_suppressed(t1));
+    assert!(!policy.is_autoconnect_suppressed());
+    assert_eq!(
+        policy.filter_paging_candidates(vec![phone_a.into()], t1),
+        vec![phone_a.to_string()]
+    );
+    assert!(policy.on_device_connected(Some(phone_a), t1, false));
+    assert!(policy.on_inbound_profile_connection(Some(phone_a), t1, false));
+    assert!(policy.should_invite_mdns_peer(&peer, &[cid_a.into()], false));
+    assert!(
+        policy
+            .should_allow_verified_controller(cid_a, Some(phone_a), ip_a)
+            .is_ok()
+    );
+
+    // Duplicate SetSuspended(false) is an idempotent no-op.
+    assert_eq!(
+        policy.set_suspended(t1, false, false),
+        SetSuspendedOutcome::Resumed {
+            changed: false,
+            can_resume_autoconnect: true,
+        }
+    );
+}
+
+#[test]
+fn set_suspended_preserves_user_disconnected_across_resume_and_aborted_pairing() {
+    let stop = AtomicBool::new(false);
+    let policy = ConnectionPolicy::new(true);
+    let t0 = Instant::now();
+    let phone_a = "02:AA:BB:CC:DD:01";
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let ip_a: IpAddr = "198.51.100.10".parse().unwrap();
+
+    // 1) Explicit UserDisconnected before ACC-OFF MUST survive SetSuspended(true -> false).
+    policy.on_disconnect_session(
+        t0,
+        Some(phone_a.into()),
+        Some(cid_a.into()),
+        Some(ip_a),
+        true,
+    );
+    let t1 = t0 + Duration::from_secs(5);
+    assert_eq!(
+        policy.set_suspended(t1, true, false),
+        SetSuspendedOutcome::Suspended {
+            changed: true,
+            wifi_priority_restored: false,
+        }
+    );
+    assert!(policy.is_suspended());
+    assert!(policy.is_user_disconnected());
+
+    let t2 = t1 + Duration::from_secs(5);
+    assert_eq!(
+        policy.set_suspended(t2, false, false),
+        SetSuspendedOutcome::Resumed {
+            changed: true,
+            can_resume_autoconnect: false,
+        }
+    );
+    assert!(!policy.is_suspended());
+    assert!(policy.is_user_disconnected());
+    assert!(policy.is_paging_suppressed(t2));
+    assert!(!policy.on_device_connected(Some(phone_a), t2, false));
+    assert!(!policy.on_inbound_profile_connection(Some(phone_a), t2, false));
+
+    // 2) Pre-existing UserDisconnected + SetPairingMode(true) + SetSuspended(true -> false):
+    //    pairing window cancels on suspend, and UserDisconnected is preserved across resume!
+    assert!(
+        policy
+            .enter_pairing_mode(t2, Duration::from_secs(180), None, false, &stop)
+            .entered
+    );
+    let t3 = t2 + Duration::from_secs(2);
+    policy.set_suspended(t3, true, false);
+    assert!(!policy.is_explicit_pairing_active(t3));
+    assert!(policy.is_user_disconnected());
+    let t4 = t3 + Duration::from_secs(2);
+    assert_eq!(
+        policy.set_suspended(t4, false, false),
+        SetSuspendedOutcome::Resumed {
+            changed: true,
+            can_resume_autoconnect: false,
+        }
+    );
+    assert!(policy.is_user_disconnected());
+    assert!(!policy.on_inbound_profile_connection(Some(phone_a), t4, false));
+}
+
+#[test]
+fn set_suspended_aborts_open_pairing_cleanly_and_preserves_forgotten_peers() {
+    let stop = AtomicBool::new(false);
+    let t0 = Instant::now();
+    let t1 = t0 + Duration::from_secs(5);
+    let t2 = t1 + Duration::from_secs(5);
+    let phone_a = "02:AA:BB:CC:DD:01";
+    let phone_b = "02:AA:BB:CC:DD:02";
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+    let cid_b = "22222222-2222-4222-8222-222222222222";
+    let ip_a: IpAddr = "198.51.100.10".parse().unwrap();
+    let ip_b: IpAddr = "198.51.100.20".parse().unwrap();
+
+    // 1) Open + SetPairingMode(true) displacing Phone A -> SetSuspended(true -> false):
+    //    aborted pairing window clears cleanly and Phone A resumes auto-connect!
+    let p_pair = ConnectionPolicy::new(true);
+    assert!(
+        p_pair
+            .enter_pairing_mode(
+                t0,
+                Duration::from_secs(180),
+                displaced_mac(phone_a),
+                true,
+                &stop,
+            )
+            .entered
+    );
+    p_pair.set_suspended(t1, true, false);
+    assert!(!p_pair.is_explicit_pairing_active(t1));
+    assert!(!p_pair.is_user_disconnected());
+    assert_eq!(
+        p_pair.set_suspended(t2, false, false),
+        SetSuspendedOutcome::Resumed {
+            changed: true,
+            can_resume_autoconnect: true,
+        }
+    );
+    assert!(p_pair.on_device_connected(Some(phone_a), t2, false));
+    assert!(p_pair.on_inbound_profile_connection(Some(phone_a), t2, false));
+
+    // 2) Forgotten Phone A stays Forgotten across suspend/resume while Phone B resumes cleanly.
+    let p_fgt = ConnectionPolicy::new(true);
+    let _ = p_fgt.on_forget_device(
+        t0,
+        Some(phone_a.into()),
+        Some(cid_a.into()),
+        Some(ip_a),
+        1,
+        ForgetSessionRelation::Idle,
+    );
+    assert!(p_fgt.on_session_live(1, &stop));
+    p_fgt.set_suspended(t1, true, true);
+    assert_eq!(
+        p_fgt.set_suspended(t2, false, false),
+        SetSuspendedOutcome::Resumed {
+            changed: true,
+            can_resume_autoconnect: true,
+        }
+    );
+    assert!(!p_fgt.on_device_connected(Some(phone_a), t2, false));
+    assert!(
+        p_fgt
+            .should_allow_verified_controller(cid_a, Some(phone_a), ip_a)
+            .is_err()
+    );
+    assert!(p_fgt.on_device_connected(Some(phone_b), t2, false));
+    assert!(
+        p_fgt
+            .should_allow_verified_controller(cid_b, Some(phone_b), ip_b)
+            .is_ok()
+    );
+}
+
+#[test]
+fn set_suspended_explicit_transitions_with_pairing_connect_disconnect_forget_and_clear() {
+    let stop = AtomicBool::new(false);
+    let policy = ConnectionPolicy::new(true);
+    let t0 = Instant::now();
+    let phone_a = "02:AA:BB:CC:DD:01";
+    let phone_b = "02:AA:BB:CC:DD:02";
+    let cid_a = "11111111-1111-4111-8111-111111111111";
+
+    policy.set_suspended(t0, true, false);
+
+    // While suspended: SetPairingMode(true) and ConnectSession are explicitly rejected.
+    let pair_out = policy.enter_pairing_mode(t0, Duration::from_secs(180), None, false, &stop);
+    assert!(!pair_out.entered);
+    assert!(!policy.is_explicit_pairing_active(t0));
+    assert!(policy.is_suspended());
+
+    let conn_out = policy.begin_connect(t0, Some(phone_a), Some(cid_a), &stop);
+    assert!(!conn_out.accepted);
+    assert!(policy.is_suspended());
+    assert!(policy.active_connect_target_bt_mac().is_none());
+
+    // While suspended: DisconnectSession updates underlying hold to UserDisconnected while
+    // keeping suspended=true; subsequent resume respects UserDisconnected!
+    policy.on_disconnect_session(t0, Some(phone_a.into()), Some(cid_a.into()), None, false);
+    assert!(policy.is_suspended());
+    assert!(policy.is_user_disconnected());
+    let t_res = t0 + Duration::from_secs(1);
+    assert_eq!(
+        policy.set_suspended(t_res, false, false),
+        SetSuspendedOutcome::Resumed {
+            changed: true,
+            can_resume_autoconnect: false,
+        }
+    );
+    assert!(policy.is_user_disconnected());
+    assert!(!policy.on_inbound_profile_connection(Some(phone_a), t_res, false));
+
+    // Re-suspend -> ForgetDevice while suspended records Forgotten and stays suspended.
+    let t1 = t0 + Duration::from_secs(2);
+    policy.set_suspended(t1, true, false);
+    let _ = policy.on_forget_device(
+        t1,
+        Some(phone_b.into()),
+        None,
+        None,
+        1,
+        ForgetSessionRelation::Idle,
+    );
+    assert!(policy.is_suspended());
+    assert!(policy.is_user_disconnected());
+
+    // ClearPairings while suspended clears UserDisconnected -> Open while staying suspended!
+    policy.on_clear_pairings(false, Vec::new());
+    assert!(policy.is_suspended());
+    assert!(!policy.is_user_disconnected());
+    assert!(policy.is_paging_suppressed(t1));
+    assert!(!policy.on_inbound_profile_connection(Some(phone_a), t1, false));
+
+    // Resuming after ClearPairings opens auto-connect cleanly without leaving a blank trap.
+    let t2 = t1 + Duration::from_secs(1);
+    assert_eq!(
+        policy.set_suspended(t2, false, false),
+        SetSuspendedOutcome::Resumed {
+            changed: true,
+            can_resume_autoconnect: true,
+        }
+    );
+    assert!(!policy.is_suspended());
+    assert!(policy.on_inbound_profile_connection(Some(phone_a), t2, false));
 }

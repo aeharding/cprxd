@@ -3,10 +3,12 @@
 //! [`ConnectionPolicy`].
 
 use super::super::{BT_HANDOFF_AUTH_WINDOW, CONNECT_TARGET_WINDOW};
-use super::{ConnectionPolicy, ConnectionPolicyInner, DisplacedPeer, HoldMode, SuppressionKind};
+use super::{
+    ConnectionPolicy, ConnectionPolicyInner, DisplacedPeer, HoldMode, SuppressionKind, SuspendState,
+};
 use cprx_iap2::bt_cache::normalize_mac;
 use std::net::IpAddr;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 /// Relation between a `ForgetDevice` command and any currently active CarPlay session.
@@ -25,11 +27,46 @@ pub struct ForgetPolicyOutcome {
     pub teardown_transport: bool,
 }
 
+/// Outcome of [`ConnectionPolicy::enter_pairing_mode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnterPairingOutcome {
+    pub entered: bool,
+    pub wifi_priority_transition: Option<bool>,
+}
+
 /// Outcome of [`ConnectionPolicy::begin_connect`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BeginConnectOutcome {
+    pub accepted: bool,
     pub wifi_priority_transition: Option<bool>,
     pub exited_pairing: bool,
+}
+
+/// Outcome of [`ConnectionPolicy::set_suspended`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SetSuspendedOutcome {
+    Suspended {
+        changed: bool,
+        wifi_priority_restored: bool,
+    },
+    Resumed {
+        changed: bool,
+        can_resume_autoconnect: bool,
+    },
+}
+
+/// Reason [`ConnectionPolicy::on_bt_acl_connected`] rejected an inbound Bluetooth ACL event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BtAclRejectReason {
+    Suspended,
+    TargetMismatch(String),
+}
+
+/// Reason [`ConnectionPolicy::begin_post_creds_handoff`] rejected a Bluetooth Wi-Fi handoff.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PostCredsRejectReason {
+    Suspended,
+    TargetMismatch(String),
 }
 
 fn target_matches_forget(
@@ -75,6 +112,75 @@ fn apply_forget_hold(
 }
 
 impl ConnectionPolicy {
+    pub fn set_suspended(
+        &self,
+        now: Instant,
+        suspended: bool,
+        session_active: bool,
+    ) -> SetSuspendedOutcome {
+        let mut st = self.lock();
+        st.prune_expired(now);
+        if suspended {
+            let changed = !st.is_suspended();
+            st.suspend = SuspendState::Suspended;
+            st.explicit_pairing_until = None;
+            st.clear_pending_first_pair();
+            st.bt_call_active = false;
+            if session_active {
+                st.disconnect_cmd_active = true;
+            }
+            match st.hold {
+                HoldMode::UserDisconnected { .. } => {}
+                HoldMode::PairingWindow {
+                    restore_user_disconnect: Some(scoped_to_mac),
+                    ..
+                } => {
+                    st.suppressed_peers.retain(|p| match p.kind {
+                        SuppressionKind::Forgotten | SuppressionKind::Cleared => true,
+                        SuppressionKind::Displaced {
+                            persist_after_pairing_exit,
+                            ..
+                        } => persist_after_pairing_exit,
+                    });
+                    st.pin_displaced_peers_indefinitely();
+                    st.hold = HoldMode::UserDisconnected { scoped_to_mac };
+                }
+                HoldMode::Open
+                | HoldMode::PairingWindow {
+                    restore_user_disconnect: None,
+                    ..
+                }
+                | HoldMode::TargetedConnect { .. } => {
+                    st.suppressed_peers.retain(|p| {
+                        matches!(
+                            p.kind,
+                            SuppressionKind::Forgotten | SuppressionKind::Cleared
+                        )
+                    });
+                    st.hold = HoldMode::Open;
+                }
+            }
+            let wifi_priority_restored = st.coex.restore_unconditional("set_suspended");
+            SetSuspendedOutcome::Suspended {
+                changed,
+                wifi_priority_restored,
+            }
+        } else {
+            let changed = st.is_suspended();
+            st.suspend = SuspendState::Active;
+            let call_deferred =
+                !self.audio_output_ready.load(Ordering::Acquire) && st.bt_call_active;
+            let can_resume_autoconnect = !st.is_autoconnect_suppressed(now) && !call_deferred;
+            if can_resume_autoconnect {
+                st.disconnect_cmd_active = false;
+            }
+            SetSuspendedOutcome::Resumed {
+                changed,
+                can_resume_autoconnect,
+            }
+        }
+    }
+
     pub fn enter_pairing_mode(
         &self,
         now: Instant,
@@ -82,9 +188,15 @@ impl ConnectionPolicy {
         displaced: Option<DisplacedPeer>,
         session_active: bool,
         stop: &AtomicBool,
-    ) -> Option<bool> {
+    ) -> EnterPairingOutcome {
         let mut st = self.lock();
         st.prune_expired(now);
+        if st.is_suspended() {
+            return EnterPairingOutcome {
+                entered: false,
+                wifi_priority_transition: None,
+            };
+        }
         let restore_user_disconnect = st.user_disconnected_scope();
         let prev_scoped = match st.hold {
             HoldMode::PairingWindow { scoped_to_mac, .. } => scoped_to_mac,
@@ -120,7 +232,10 @@ impl ConnectionPolicy {
                 },
             );
         }
-        st.coex.on_pairing_changed(true, true, stop)
+        EnterPairingOutcome {
+            entered: true,
+            wifi_priority_transition: st.coex.on_pairing_changed(true, true, stop),
+        }
     }
 
     pub fn exit_pairing_mode(&self, stop: &AtomicBool) -> Option<bool> {
@@ -145,8 +260,8 @@ impl ConnectionPolicy {
                 None => HoldMode::Open,
             };
         }
-        let pairing_active = st.is_bt_pairing(now);
-        st.coex.on_pairing_changed(pairing_active, false, stop)
+        let coex_suppressed = st.is_coex_suppressed(now);
+        st.coex.on_pairing_changed(coex_suppressed, false, stop)
     }
 
     pub fn on_disconnect_session_peers(
@@ -325,6 +440,13 @@ impl ConnectionPolicy {
     ) -> BeginConnectOutcome {
         let mut st = self.lock();
         st.prune_expired(now);
+        if st.is_suspended() {
+            return BeginConnectOutcome {
+                accepted: false,
+                wifi_priority_transition: None,
+                exited_pairing: false,
+            };
+        }
         let exited_pairing = st.is_bt_pairing(now);
         st.explicit_pairing_until = None;
         st.disconnect_cmd_active = false;
@@ -349,9 +471,10 @@ impl ConnectionPolicy {
             st.suppressed_peers.clear();
             st.hold = HoldMode::Open;
         }
-        let pairing_active = st.is_bt_pairing(now);
-        let wifi_priority_transition = st.coex.on_pairing_changed(pairing_active, false, stop);
+        let coex_suppressed = st.is_coex_suppressed(now);
+        let wifi_priority_transition = st.coex.on_pairing_changed(coex_suppressed, false, stop);
         BeginConnectOutcome {
+            accepted: true,
             wifi_priority_transition,
             exited_pairing,
         }
@@ -362,13 +485,16 @@ impl ConnectionPolicy {
         now: Instant,
         norm_mac: &str,
         mapped_cid: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<(), BtAclRejectReason> {
         let mut st = self.lock();
         st.prune_expired(now);
+        if st.is_suspended() {
+            return Err(BtAclRejectReason::Suspended);
+        }
         if let Some((target_mac, _)) = st.active_connect_target(now)
             && target_mac != norm_mac
         {
-            return Err(target_mac.to_string());
+            return Err(BtAclRejectReason::TargetMismatch(target_mac.to_string()));
         }
         st.release_peer(Some(norm_mac), mapped_cid);
         if let HoldMode::TargetedConnect {
@@ -389,15 +515,20 @@ impl ConnectionPolicy {
         norm_mac: Option<&str>,
         mapped_cid: Option<&str>,
         arm_coex_handoff: bool,
-    ) -> Result<Option<u32>, String> {
+    ) -> Result<Option<u32>, PostCredsRejectReason> {
         let mut st = self.lock();
         st.prune_expired(now);
+        if st.is_suspended() {
+            return Err(PostCredsRejectReason::Suspended);
+        }
         if !st.is_bt_pairing(now)
             && let Some(m) = norm_mac
             && let Some((target_mac, _)) = st.active_connect_target(now)
             && target_mac != m
         {
-            return Err(target_mac.to_string());
+            return Err(PostCredsRejectReason::TargetMismatch(
+                target_mac.to_string(),
+            ));
         }
         st.explicit_pairing_until = None;
         st.adapter_pairing = false;
@@ -448,6 +579,9 @@ impl ConnectionPolicy {
         let now = Instant::now();
         let mut st = self.lock();
         st.prune_expired(now);
+        if st.is_suspended() {
+            return false;
+        }
         if session_id != 0 && session_id < st.latest_session_id {
             return false;
         }
@@ -472,7 +606,7 @@ impl ConnectionPolicy {
                 )
             });
         }
-        let pairing_active = st.is_bt_pairing(now);
-        st.coex.enter_session_live(pairing_active, stop)
+        let coex_suppressed = st.is_coex_suppressed(now);
+        st.coex.enter_session_live(coex_suppressed, stop)
     }
 }

@@ -218,6 +218,14 @@ impl RtspCallbacks for DaemonRtspCallbacks {
             );
             return;
         }
+        if self.state.policy.is_suspended() {
+            cprx_life!(
+                "SESSION_LIVE_SUSPENDED",
+                "session_id={session_id} device={device_name:?}"
+            );
+            self.state.disconnect_active_session();
+            return;
+        }
         log::inc_sessions_connected();
         let (peer_ip, bt_mac) = self
             .state
